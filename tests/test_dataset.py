@@ -86,6 +86,28 @@ def test_exposure_groups_for_hdr(tmp_path, fake_headers):
     assert [g.exptime for g in fs.hdr_groups()] == [15.0, 60.0]
 
 
+def test_every_exposure_is_used_and_tiered(tmp_path, fake_headers):
+    """B 33 (2026-11-16): 30 / 60 / 90 s nights.  The 60 s group (ratio 1.5 to the 90 s dataset) was left out; now every
+    exposure is a group, 60 + 90 s stacked together and 30 s blended."""
+    d, heads = _install(tmp_path, fake_headers, "dwarf_headers.json", "a")           # 15 s subs
+    names = list(heads.items())
+
+    def night(tag, exp, n, gain=None):
+        dd = tmp_path / tag
+        for i, (_, cards) in enumerate(names[:n]):
+            nm = f"M 42_{exp}s60_Duo-Band_2026101{tag[-1]}04130{i}000_41C.fits"
+            touch(str(dd / nm))
+            fake_headers[nm] = {**cards, "EXPTIME": float(exp), "DATE-OBS": f"2026-10-1{tag[-1]}T05:00:0{i}",
+                                **({"GAIN": gain} if gain is not None else {})}
+        return str(dd)
+    d2, d3 = night("n2", 20, 4), night("n3", 60, 3)
+    fs = dataset.scan([d, d2, d3])
+    assert fs.other_groups == []
+    assert [g.exptime for g in fs.hdr_groups()] == [15.0, 20.0, 60.0]
+    assert fs.blend_tiers() == [0, 0, 1]                 # 20 s within 2x of 15 s; 60 s 4x: its own tier
+    assert len(fs.all_frames) == len(heads) + 7
+
+
 def test_a_lone_sub_of_another_exposure_is_no_hdr_group(tmp_path, fake_headers):
     """Sh2-132 (2026-10-18): one 60 s sub beside the 30 s set (the DWARF had rejected the other 60 s subs as
     failed_) became an HDR group of one frame, a calibration unit Siril cannot make a sequence of."""
@@ -172,3 +194,18 @@ def test_binned_and_unbinned_subs_of_one_sensor_are_one_set():
     fs = dataset.FrameSet(folders=["/x"], frames=[b_, a])
     assert fs.mixed_binning and fs.finest_binning == 1
     assert abs(fs.pixel_scale - 206.265 * 2.9 / 250.0) < 1e-9          # the full-resolution grid's, not the first frame's
+
+
+def test_exposure_combine_tiers_rows(tmp_path, fake_headers):
+    """Rows get the tier of their exposure under ``blend``; ``joint`` (or the old ``hdr: false``) puts all in tier 0."""
+    from sirilpipe import session as sess
+    d, heads = _install(tmp_path, fake_headers, "dwarf_headers.json", "a")
+    d2 = _sixty(tmp_path, fake_headers, heads, 3)
+    s = sess.Session([d, d2], str(tmp_path / "out"))
+    s.scan()
+    rows = [{"exptime": f.exptime, "gain": f.gain} for f in s.fs.all_frames]
+    assert s._assign_tiers(rows, {}) and {r["tier"] for r in rows if r["exptime"] == 60.0} == {1}
+    assert not s._assign_tiers(rows, {"exposure_combine": "joint"}) and {r["tier"] for r in rows} == {0}
+    assert s._exposure_combine({"hdr": False}) == "joint" and s._exposure_combine({}) == "blend"
+    units = s._make_units(debayer=False)
+    assert sorted({u.frames[0].exptime for u in units}) == [15.0, 60.0]   # each exposure its own calibration unit

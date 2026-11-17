@@ -20,6 +20,12 @@ up in its Jobs panel.  No authentication: it is meant for a private network (Tai
     GET    /api/v1/jobs/{id}/files/{name}   download an output (jpg / tif / json)
     GET    /api/v1/queue                    running + queued jobs in order, with positions and ETAs
     POST   /api/v1/queue/move               move a queued job to another position
+    POST   /api/v1/agent/tasks              queue a processing-agent task on a session (idempotent per client_ref)
+    GET    /api/v1/agent/tasks?state=&client_ref=   agent tasks, newest first
+    GET    /api/v1/agent/tasks/{id}         one task: state, queue position, summary, final outputs
+    POST   /api/v1/agent/tasks/{id}/message guidance for the agent (it reads it at its next step)
+    POST   /api/v1/agent/tasks/{id}/cancel  stop the task and the jobs it queued
+    GET    /api/v1/agent/tasks/{id}/files/{name}   download an output of the task
 
 Paths are relative to the server's images folder (``--images``) or, with ``"source": "uploads"``,
 to its uploads folder (``<workdir>/uploads``, or ``ASTROPHOTO_UPLOADS``).  Absolute paths are
@@ -208,7 +214,19 @@ def info():
         "profiles": _profiles(), "presets": srv.PRESETS, "stack_defaults": STACK_DEFAULTS,
         "backend": "siril", "tools": srv.tools_summary(),
         "queue": {"running": sum(j["state"] in ("running", "paused") for j in srv.JOBS.values()),
-                  "queued": len(srv.QUEUE)}})
+                  "queued": len(srv.QUEUE)},
+        "agent": _agent_info()})
+
+
+def _agent_info() -> dict:
+    """Can agent tasks be submitted here (POST /api/v1/agent/tasks)?"""
+    try:
+        m = _agent()
+        s = m.settings()
+        return {"enabled": bool(s.get("enabled")), "configured": bool(s.get("base_url") and s.get("model")), "model": s.get("model") or None,
+                "working": m.working_count(), "queued": len(m.queued()), "max_working": s.get("max_working")}
+    except Exception as e:                                         # noqa: BLE001
+        return {"enabled": False, "error": str(e)}
 
 
 @router.get("/profiles")
@@ -460,3 +478,117 @@ def move(body: dict = Body(...)):
         order = list(srv.QUEUE)
     srv._save_jobs(force=True)
     return {"queue": order}
+
+
+# ------------------------------------------------------------------ the processing agent
+
+AGENT_TERMINAL = ("done", "cancelled", "error")
+
+
+def _agent():
+    from webui.agent.routes import manager
+    return manager()
+
+
+def _agent_view(t: dict) -> dict:
+    """An agent task for API clients: state (queued | starting | working | waiting | done | cancelled | stopped | error), queue position,
+    the outputs with download URLs (the final one flagged), and the agent's summary when done."""
+    outs = []
+    for o in t.get("outputs") or []:
+        for kind in ("jpg", "tif"):
+            f = o.get(kind)
+            if isinstance(f, str) and os.path.isfile(f):
+                outs.append({"kind": kind, "name": os.path.basename(f), "final": bool(o.get("final")), "label": o.get("name"),
+                             "bytes": os.path.getsize(f), "url": f"/api/v1/agent/tasks/{t['id']}/files/{os.path.basename(f)}"})
+    v = {k: t.get(k) for k in ("id", "title", "folder", "object", "goal", "state", "state_detail", "position", "created", "started", "finished",
+                               "summary", "origin", "client_ref", "unattended", "jobs_active")}
+    v["folders"] = srv.split_folders(t.get("folder") or "")
+    v["outputs"] = outs
+    v["terminal"] = t.get("state") in AGENT_TERMINAL
+    v["chat_url"] = f"/?agent={t['id']}"
+    return srv.clean_json(v)
+
+
+@router.post("/agent/tasks")
+def submit_agent_task(body: dict = Body(...)):
+    """Queue a processing-agent task: the agent processes the session end to end (inspect, calibrate, stack, restore, finish,
+    compare with references, iterate) and delivers a final picture.  Tasks wait in the agent queue (the Agent settings' tasks
+    at once) and the agent's heavy steps go through the job queue.
+
+    body: path | paths, source (images | uploads), goal (guidance for the agent, optional), title / label, client_ref (submitting
+    it again returns the task already queued or done instead of a second one), unattended (default true: the agent never stops
+    to ask), origin."""
+    m = _agent()
+    ref = body.get("client_ref")
+    if ref:
+        prior = [t for t in m.list() if t.get("client_ref") == ref and t.get("state") not in ("cancelled", "error")]
+        if prior:
+            return JSONResponse(_agent_view(prior[0]) | {"duplicate": True})
+    s = m.settings()
+    if not s.get("enabled"):
+        raise HTTPException(409, "the processing agent is switched off on this server (Agent settings)")
+    if not s.get("base_url") or not s.get("model"):
+        raise HTTPException(409, "the processing agent has no LLM endpoint configured (Agent settings)")
+    folders = _dataset(body)
+    seen = _describe(folders)
+    if not seen["exists"]:
+        raise HTTPException(404, f"folder not found on the server: {', '.join(f for f in folders if not os.path.isdir(f))}")
+    if not seen["n_fits"]:
+        raise HTTPException(422, f"no FITS subs in {', '.join(folders)}")
+    try:
+        t = m.create(os.pathsep.join(folders), str(body.get("goal") or ""), body.get("title") or body.get("label"),
+                     origin=str(body.get("origin") or "api"), client_ref=ref, unattended=bool(body.get("unattended", True)))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from None
+    return JSONResponse(_agent_view(t) | {"duplicate": False, "dataset_info": srv.clean_json(seen)})
+
+
+@router.get("/agent/tasks")
+def agent_tasks(state: str | None = None, client_ref: str | None = None, limit: int = 50):
+    states = set(state.split(",")) if state else None
+    refs = set(client_ref.split(",")) if client_ref else None
+    out = [t for t in _agent().list() if (not states or t.get("state") in states) and (not refs or t.get("client_ref") in refs)]
+    return {"tasks": [_agent_view(t) for t in out[:limit]]}
+
+
+def _agent_task(tid: str) -> dict:
+    try:
+        return _agent().public(tid)
+    except KeyError:
+        raise HTTPException(404, f"no agent task {tid}") from None
+
+
+@router.get("/agent/tasks/{tid}")
+def agent_task(tid: str):
+    return _agent_view(_agent_task(tid))
+
+
+@router.post("/agent/tasks/{tid}/message")
+def agent_message(tid: str, body: dict = Body(...)):
+    _agent_task(tid)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "empty message")
+    try:
+        _agent().send(tid, text, mode=body.get("mode") or "auto")
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from None
+    return _agent_view(_agent_task(tid))
+
+
+@router.post("/agent/tasks/{tid}/cancel")
+def agent_cancel(tid: str):
+    _agent_task(tid)
+    _agent().cancel(tid)
+    return _agent_view(_agent_task(tid))
+
+
+@router.get("/agent/tasks/{tid}/files/{name}")
+def agent_file(tid: str, name: str, inline: bool = False):
+    t = _agent_task(tid)
+    for o in t.get("outputs") or []:
+        for kind in ("jpg", "tif"):
+            f = o.get(kind)
+            if isinstance(f, str) and os.path.basename(f) == name and os.path.isfile(f):
+                return FileResponse(f, filename=None if inline else name)
+    raise HTTPException(404, f"agent task {tid} has no output {name}")

@@ -412,7 +412,7 @@ function stackParams() {
   return {
     mode: g("mode").value, scale: parseFloat(g("scale").value), sensitivity: parseFloat(g("sensitivity").value),
     sigma_low: parseFloat(g("sigma_low").value), sigma_high: parseFloat(g("sigma_high").value),
-    rejection: g("rejection").value, stack_weighting: g("stack_weighting").value,
+    rejection: g("rejection").value, stack_weighting: g("stack_weighting").value, exposure_combine: g("exposure_combine").value,
     drizzle_pixfrac: parseFloat(g("drizzle_pixfrac").value) || 0, drizzle_kernel: g("drizzle_kernel").value,
     local_norm: g("local_norm").checked, pattern_correction: g("pattern_correction").checked,
     deconv_method: g("deconv_method").value, deconv_stars_method: g("deconv_stars_method").value, ai_deconvolution: on,
@@ -756,6 +756,7 @@ function switchTab(name) {
   if (name === "lab" && typeof Lab !== "undefined") Lab.show();
   if (name === "jobs") Jobs.show();
   if (name === "explore") setTimeout(() => Explore.show(), 30);
+  if (name === "agent" && typeof Agent !== "undefined") Agent.show();
 }
 
 /* ------------------------------------------------------------ bindings */

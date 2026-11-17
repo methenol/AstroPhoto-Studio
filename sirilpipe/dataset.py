@@ -28,6 +28,10 @@ from astropy.io import fits
 
 FITS_EXT = (".fit", ".fits", ".fts")
 MIN_STACK_SUBS = 3          # the fewest subs a stack (or an HDR exposure group) is made of (session.stack_and_finish)
+# Exposure groups whose exposures differ by this factor or more are stacked apart and HDR-blended; closer ones are one
+# stack (additive + scale normalisation puts their frames on one scale, their clip levels too close to need a blend)
+HDR_RATIO = 2.0
+EXPOSURE_COMBINE = ("blend", "joint")     # stack parameter ``exposure_combine`` (session._exposure_combine)
 
 # Names that are never lights.  ``stack`` is matched as a prefix only: a sub of "Stacking test"
 # would otherwise vanish (the old pipeline matched it anywhere).
@@ -117,7 +121,7 @@ class FrameSet:
     """The classified dataset."""
     folders: list[str]
     frames: list[Frame]                         # the dominant group, sorted by time
-    exposure_groups: list[ExposureGroup] = field(default_factory=list)   # HDR candidates (other exposures)
+    exposure_groups: list[ExposureGroup] = field(default_factory=list)   # the target's other exposure / gain groups
     skipped: dict = field(default_factory=dict)  # reason -> count
     other_groups: list[dict] = field(default_factory=list)  # groups left out (other object/filter/size)
     kind: str = "generic"
@@ -198,13 +202,34 @@ class FrameSet:
         return d[:10] if d else None
 
     def hdr_groups(self) -> list[ExposureGroup]:
-        """All exposure groups to stack for an HDR blend, shortest exposure first (dataset included);
-        only when another group has a clearly different exposure (ratio >= 2)."""
+        """Every exposure group of the target (the dataset's included), shortest exposure first; [] when the
+        dataset has one exposure and gain.  Each is calibrated on its own (its own darks); ``blend_tiers`` says
+        which of them are stacked together."""
         if not self.exposure_groups:
             return []
         main = ExposureGroup(self.exptime, self.gain, self.frames)
         groups = [main] + list(self.exposure_groups)
-        return sorted(groups, key=lambda g: g.exptime)
+        return sorted(groups, key=lambda g: (g.exptime, g.gain))
+
+    def blend_tiers(self) -> list[int]:
+        """The stack each of ``hdr_groups()`` goes into: groups within ``HDR_RATIO`` of the tier's shortest exposure
+        are one stack (60 s and 90 s), a group ``HDR_RATIO`` x longer or more starts the next (30 s | 60 + 90 s), and
+        the tiers are HDR-blended.  Same exposure at another gain: the same tier."""
+        tiers: list[int] = []
+        lo = None
+        for g in self.hdr_groups():
+            if lo is None or g.exptime >= HDR_RATIO * lo:
+                lo = g.exptime
+                tiers.append(len(set(tiers)))
+            else:
+                tiers.append(tiers[-1])
+        return tiers
+
+    @property
+    def all_frames(self) -> list[Frame]:
+        """The frames of every exposure group, by time."""
+        fr = self.frames + [f for g in self.exposure_groups for f in g.frames]
+        return sorted(fr, key=lambda f: (f.timestamp, f.name)) if self.exposure_groups else fr
 
 
 def _norm(s) -> str:
@@ -418,16 +443,16 @@ def scan(folders: list[str], limit: int | None = None, progress=None, workers: i
             continue
         same_target = (k[0], k[1], k[4], k[5], k[6]) == (best_key[0], best_key[1], best_key[4], best_key[5], best_key[6])
         eg = ExposureGroup(g[0].exptime, g[0].gain, sorted(g, key=lambda f: (f.timestamp, f.name)), key=k)
-        ratio = max(eg.exptime, ref.exptime) / max(min(eg.exptime, ref.exptime), 1e-6)
-        # an HDR group is stacked on its own: it needs the stack's minimum of subs (a single 60 s sub beside
-        # the 30 s set - the DWARF rejected the others as failed_ - made a one-frame unit Siril cannot calibrate)
-        if same_target and ratio >= 2.0 and len(g) >= MIN_STACK_SUBS:
+        # every exposure / gain of the target is used (B 33, 2026-11-16: 60 s beside 90 s and 30 s - a ratio under 2 - was
+        # left out, 242 of its 804 minutes); each group is its own calibration unit, so it needs the stack's minimum of subs
+        # (a single 60 s sub beside the 30 s set - the DWARF rejected the others as failed_ - made a one-frame unit Siril
+        # cannot calibrate)
+        if same_target and len(g) >= MIN_STACK_SUBS:
             hdr.append(eg)
         else:
-            other.append({"object": g[0].object, "filter": g[0].filter, "exptime": g[0].exptime, "n": len(g),
+            other.append({"object": g[0].object, "filter": g[0].filter, "exptime": g[0].exptime, "gain": g[0].gain, "n": len(g),
                           "size": [g[0].width, g[0].height],
-                          **({"reason": f"fewer than {MIN_STACK_SUBS} subs for an HDR group"}
-                             if same_target and ratio >= 2.0 else {})})
+                          **({"reason": f"fewer than {MIN_STACK_SUBS} subs of this exposure / gain"} if same_target else {})})
     if limit:
         best = _limit_per_folder(best, limit)
     _unique_names(best + [f for g in hdr for f in g.frames])

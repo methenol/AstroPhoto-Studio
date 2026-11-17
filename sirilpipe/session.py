@@ -11,6 +11,7 @@ runner while it streams output; it kills the child process through ``Cancelled``
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import glob
 import hashlib
@@ -308,16 +309,42 @@ class Session:
         return self.set_calib_prefs(prefs)
 
     # ------------------------------------------------------------------ units & masters
-    def _hdr_wanted(self, stack_params: dict | None = None) -> bool:
-        """HDR (several exposure times of the same target) unless switched off with ``hdr: false``."""
+    @staticmethod
+    def _exposure_combine(stack_params: dict | None) -> str:
+        """How the exposure groups of a dataset are combined (stack parameter ``exposure_combine``):
+
+        * ``blend`` (default): groups within ``dataset.HDR_RATIO`` of each other are one Siril stack, groups that far
+          apart or more are stacked apart and HDR-blended (``stackpost.hdr_blend``: A. Knagg-Baugh's HDR_Blender, the
+          inverse-variance MLE in radiance, which keeps the star cores the long subs clip);
+        * ``joint``: every exposure in one Siril stack (additive + scale normalisation onto the reference frame; the
+          long subs' clipped cores are averaged with the short subs' measured ones).
+        ``hdr: false`` (the old key) means ``joint``."""
         sp = stack_params or {}
-        return bool(self.fs and self.fs.exposure_groups and sp.get("hdr", True) not in (False, 0, "false", "off"))
+        v = str(sp.get("exposure_combine") or "").lower()
+        if v in dataset.EXPOSURE_COMBINE:
+            return v
+        return "joint" if sp.get("hdr", True) in (False, 0, "false", "off") else "blend"
+
+    def _hdr_wanted(self, stack_params: dict | None = None) -> bool:
+        """An HDR blend: the dataset's exposures span more than one blend tier and ``exposure_combine`` is ``blend``."""
+        return bool(self.fs and len(set(self.fs.blend_tiers())) > 1 and self._exposure_combine(stack_params) == "blend")
+
+    def _assign_tiers(self, rows: list[dict], stack_params: dict | None) -> bool:
+        """Set every row's ``tier`` (the stack it goes into) from its exposure; True when there is more than one (HDR)."""
+        tier_of: dict[tuple, int] = {}
+        if self._hdr_wanted(stack_params):
+            for g, t in zip(self.fs.hdr_groups(), self.fs.blend_tiers()):
+                tier_of[(round(g.exptime, 2), round(g.gain, 1))] = t
+        for r in rows:
+            r["tier"] = tier_of.get((round(r.get("exptime") or 0.0, 2), round(r.get("gain") or 0.0, 1)), 0)
+        return len({r["tier"] for r in rows}) > 1
 
     def _make_units(self, debayer: bool, hdr: bool = False) -> list[workflow.Unit]:
         """One unit per (exposure group x night folder), each with its own calibration masters (a 60 s dark
-        for the 60 s subs).  A single unit works in the process dir itself."""
+        for the 60 s subs), whether the groups are later blended or stacked together.  A single unit works in the
+        process dir itself.  (``hdr`` is kept for the callers; the units do not depend on it.)"""
         fs = self.fs
-        groups = fs.hdr_groups() if hdr else [None]
+        groups = fs.hdr_groups() or [None]
         spec: list[tuple[int, str, list[Frame]]] = []
         for gi, g in enumerate(groups):
             frames = g.frames if g is not None else fs.frames
@@ -748,19 +775,20 @@ class Session:
                 raise RuntimeError(f"only {len(inc)} usable frames of {len(rows)} after selection; need at least 3 ("
                                    + "; ".join(f"{v} x {k}" for k, v in sorted(why.items(), key=lambda kv: -kv[1])) + ")")
             hdr_dropped = None
-            if state.get("hdr"):
+            hdr_on = self._assign_tiers(rows, sp)
+            if hdr_on:
                 # an exposure group is stacked on its own and needs 3+ usable frames; when fewer than two groups have
                 # them there is nothing to blend: the stack is the viable group's alone (Sh2-132: of the 60 s night's
                 # six subs, most of them live-stack rejects, too few registered), the other frames are left out
                 n_of: dict[int, int] = {}
                 for i in inc:
-                    n_of[rows[i].get("group", 0)] = n_of.get(rows[i].get("group", 0), 0) + 1
+                    n_of[rows[i].get("tier", 0)] = n_of.get(rows[i].get("tier", 0), 0) + 1
                 viable = [g for g, c in n_of.items() if c >= 3]
                 if len(viable) < 2 and viable:
                     keep_g = max(viable, key=lambda g: n_of[g])
-                    hdr_dropped = [{"group": g, "exptime": rows[next(i for i in inc if rows[i].get("group", 0) == g)]["exptime"],
+                    hdr_dropped = [{"group": g, "exptime": rows[next(i for i in inc if rows[i].get("tier", 0) == g)]["exptime"],
                                     "n": c, "why": "fewer than 3 usable frames: no HDR blend"} for g, c in n_of.items() if g != keep_g]
-                    inc = [i for i in inc if rows[i].get("group", 0) == keep_g]
+                    inc = [i for i in inc if rows[i].get("tier", 0) == keep_g]
                     log.warning("HDR: only one exposure group has 3+ usable frames; stacking it alone (%s left out)", hdr_dropped)
                 if len(inc) < 3:
                     raise RuntimeError(f"no exposure group has 3 usable frames after selection")
@@ -794,10 +822,10 @@ class Session:
                            label="Applying registration")
             self._time("apply_registration", time.time() - t0)
             t0 = time.time()
-            groups = sorted({rows[i].get("group", 0) for i in inc})
+            groups = sorted({rows[i].get("tier", 0) for i in inc})
             hdr_info = None
-            if state.get("hdr") and len(groups) > 1:
-                arr, hdr, hdr_info = self._stack_hdr(runner, seq, rows, inc, groups, rs, rej, progress)
+            if hdr_on and len(groups) > 1:
+                arr, hdr, hdr_info = self._stack_hdr(runner, seq, rows, inc, groups, rs, rej, progress, weight=workflow.weighting(sp))
             else:
                 runner.run(workflow.stack_script(self.process, seq, rej, len(inc), weight=workflow.weighting(sp)), "stack", expect=["stack_raw.fit"],
                            label="Stacking")
@@ -862,6 +890,7 @@ class Session:
                 self.analysis = {**(self.analysis or {}), "sensitivity": sens}
                 write_json(self._p("analysis.json"), self.analysis)
             rows = self._load_rows()
+            hdr_on = self._assign_tiers(rows, sp)
             seq, n = state["seq"], state["n"]
             inc = [i for i, r in enumerate(rows) if r["included"]]
             medf = statistics.median([rows[i]["fwhm"] for i in inc if rows[i].get("fwhm")] or [0.0]) or None
@@ -897,9 +926,10 @@ class Session:
                         raise RuntimeError(f"subset {name}: {len(members)} registered frames, need 3")
                     mset = set(members)
                     o = f"stack_sub_{name}"
-                    groups = sorted({rows[i].get("group", 0) for i in members})
-                    if state.get("hdr") and len(groups) > 1:
-                        a, _, _ = self._stack_hdr(runner, seq, rows, members, groups, rs, rej, progress, only_inc=True)
+                    groups = sorted({rows[i].get("tier", 0) for i in members})
+                    if hdr_on and len(groups) > 1:
+                        a, _, _ = self._stack_hdr(runner, seq, rows, members, groups, rs, rej, progress, only_inc=True,
+                                                  weight=workflow.weighting(sp))
                     else:
                         others = [p_ for i, p_ in pos_all.items() if i not in mset]          # every registered frame not in the subset
                         ref = min(members, key=lambda i: rows[i].get("wfwhm") or rows[i].get("fwhm") or 1e9)
@@ -922,11 +952,14 @@ class Session:
             return out
 
     def _stack_hdr(self, runner: SirilRunner, seq: str, rows: list[dict], inc: list[int], groups: list[int], rs: dict,
-                   rej: dict, progress, only_inc: bool = False):
-        """Stack each exposure group of the one registered sequence, then blend them (workflows.md 9.2).
+                   rej: dict, progress, only_inc: bool = False, weight: str = "wfwhm"):
+        """Stack each blend tier (``dataset.FrameSet.blend_tiers``: the exposure groups within ``HDR_RATIO`` of each
+        other) of the one registered sequence, then blend them (workflows.md 9.2).
 
-        All groups were registered together (one reference, one pixel grid).  Each group is stacked on its own with
-        a reference frame of that group (see ``workflow.group_stack_script``); the group stacks have the canvases of
+        All groups were registered together (one reference, one pixel grid).  Each tier is stacked on its own with
+        a reference frame of its longest exposure (see ``workflow.group_stack_script``: the additive + scale
+        normalisation puts its shorter subs on that frame's scale, so the tier stack is in that exposure's units,
+        the exposure the blend divides by); the tier stacks have the canvases of
         their own frames, so they are placed on the union canvas (offset from the projected frame outlines, refined
         by phase correlation to a whole pixel) and blended with inverse-variance weights."""
         rseq = parse_seq(os.path.join(self.process, f"r_{seq}_.seq"))
@@ -938,25 +971,28 @@ class Session:
         gidx: list[int] = []
         info: dict = {"groups": []}
         for g in groups:
-            members = [i for i in inc if rows[i].get("group", 0) == g]
+            members = [i for i in inc if rows[i].get("tier", 0) == g]
             if len(members) < 3:
                 info.setdefault("dropped", []).append({"group": g, "n": len(members), "why": "fewer than 3 frames"})
                 continue
             # every other frame of the registered sequence left out: the other groups' - and, for a frame subset (only_inc), the frames the
             # subset does not hold, which the sequence carries too (without it each half of an HDR held-out split stacked all its group's frames)
             mem = set(members)
-            others = [p_ for i, p_ in pos_of.items() if i not in mem] if only_inc else [pos_of[i] for i in inc if rows[i].get("group", 0) != g]
-            best = min(members, key=lambda i: rows[i].get("wfwhm") or 1e9)
+            others = [p_ for i, p_ in pos_of.items() if i not in mem] if only_inc else [pos_of[i] for i in inc if rows[i].get("tier", 0) != g]
+            t_ref = max(float(rows[i]["exptime"]) for i in members)
+            best = min((i for i in members if float(rows[i]["exptime"]) == t_ref), key=lambda i: rows[i].get("wfwhm") or 1e9)
+            mix = sorted({float(rows[i]["exptime"]) for i in members})
             out = f"stack_raw_g{g}"
-            runner.run(workflow.group_stack_script(self.process, seq, n_reg, others, pos_of[best], rej, out, len(members)),
+            runner.run(workflow.group_stack_script(self.process, seq, n_reg, others, pos_of[best], rej, out, len(members), weight=weight),
                        f"stack_group{g}", expect=[f"{out}.fit"],
-                       label=f"Stacking ({rows[members[0]]['exptime']:g} s group)")
+                       label=f"Stacking ({' + '.join(f'{t:g}' for t in mix)} s group)")
             a, h = fitsio.read_rgb(os.path.join(self.process, f"{out}.fit"))
             stacks.append(a)
             headers.append(h)
-            exps.append(float(rows[members[0]]["exptime"]))
+            exps.append(t_ref)
             gidx.append(g)
-            info["groups"].append({"group": g, "exptime": exps[-1], "n": len(members), "reference": rows[best]["name"]})
+            info["groups"].append({"group": g, "exptime": t_ref, "exptimes": mix, "n": len(members),
+                                   "live_time": float(sum(rows[i]["exptime"] for i in members)), "reference": rows[best]["name"]})
         return self._blend_groups(stacks, headers, exps, gidx, rows, inc, rs, info)
 
     def _aperture(self, rs: dict) -> float:
@@ -978,7 +1014,7 @@ class Session:
         offs = []
         conv = None
         for g, a in zip(gidx, stacks):
-            hm_g = [rows[i]["H"] for i in inc if rows[i].get("group", 0) == g]
+            hm_g = [rows[i]["H"] for i in inc if rows[i].get("tier", 0) == g]
             dx, dy, conv = stackpost.group_offset(a, hm_g, hm_all, (f0.width, f0.height), scale, conv)
             offs.append([dx, dy])
         canvas = (max(o[1] + a.shape[1] for o, a in zip(offs, stacks)), max(o[0] + a.shape[2] for o, a in zip(offs, stacks)))
@@ -1011,7 +1047,7 @@ class Session:
         info["blend"] = rep
         hdr = headers[ref].copy()
         hdr["STACKCNT"] = sum(g["n"] for g in info["groups"])
-        hdr["LIVETIME"] = float(sum(g["n"] * g["exptime"] for g in info["groups"]))
+        hdr["LIVETIME"] = float(sum(g["live_time"] for g in info["groups"]))
         return blend, hdr, info
 
     def _finish_stack(self, arr: np.ndarray, hdr, sp: dict, rs: dict, rej: dict, inc: list[int], rows: list[dict],
@@ -1025,7 +1061,7 @@ class Session:
         thr = float(sp.get("crop_threshold", 1.0) or 1.0)          # 1.0: the area every frame covers (Siril's minimum framing) - no rim seams
         hgroups = None
         if hdr_info and hdr_info.get("groups"):          # HDR: crop to where every group has data, else a seam (M 45: 15 s group alone) shows
-            hgroups = [[rows[i]["H"] for i in inc if rows[i].get("group", 0) == g["group"] and rows[i].get("H")]
+            hgroups = [[rows[i]["H"] for i in inc if rows[i].get("tier", 0) == g["group"] and rows[i].get("H")]
                        for g in hdr_info["groups"]]
         f0 = self.fs.first
         info: dict = {"method": "off"}
@@ -1075,13 +1111,16 @@ class Session:
             "banding": band,
             "siril_version": "1.4.4", "sirilpipe_version": __version__,
             "params": sp, "local_norm": bool((read_json(os.path.join(self.process, "state.json"), {}) or {}).get("frame_bkg_requested")), "sensor_pattern": None, "split": None,
-            "nights": [{"folder": d, "n": len([i for i in inc if rows[i]["folder"] == d])} for d, _ in self.fs.nights],
+            "nights": [{"folder": d, "n": c} for d in self.fs.folders if (c := sum(1 for i in inc if rows[i]["folder"] == d))],
+            "exposure_combine": self._exposure_combine(sp),
+            "exposures": [{"exptime": t, "gain": gn, "n": c, "tier": tr} for (t, gn, tr), c in sorted(
+                collections.Counter((rows[i]["exptime"], rows[i]["gain"], rows[i].get("tier", 0)) for i in inc).items())],
             "plate_solve": None,
         }
         if hdr_info:
             meta["hdr"] = hdr_info
             meta["exptime"] = max(g["exptime"] for g in hdr_info["groups"])
-            meta["weights"] = "wfwhm (per group); groups blended by inverse variance"
+            meta["weights"] = f"{workflow.weighting(sp) or 'none'} (per group); groups blended by inverse variance"
         return meta
 
     def _write_maps(self, box, inc: list[int], rows: list[dict], sub_size, scale: float, canvas, info: dict) -> None:

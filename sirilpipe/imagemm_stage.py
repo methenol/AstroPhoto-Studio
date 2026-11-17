@@ -62,6 +62,10 @@ OBJECTS_BOUND_SIGMA = 3.0    # the lower bound's margin (latent sigma) when Imag
 # the Lanczos-4 kernel's (4 px)
 SAT_GROW = 7
 SAT_GROW_DRIZZLE = 2         # a square drizzle drop (pixfrac <= 1) reaches the output pixels within 1 px
+# half-width of a drizzle kernel's drop, in input pixels per unit pixfrac (upper bounds: square / turbo / point the
+# drop's half side; gaussian cdrizzle's 2.5 sigma of FWHM = pixfrac; lanczos-n n lobes).  A lanczos3 drop reaches 3 x
+# further than a square one: the fixed 2 px left saturated / edge pixels interpolated against them in the data
+DRIZZLE_KERNEL_REACH = {"point": 0.5, "turbo": 0.5, "square": 0.5, "gaussian": 1.1, "lanczos2": 2.0, "lanczos3": 3.0}
 EDGE_ERODE = 6               # px of each registered frame's footprint edge dropped (Lanczos-4 reach + debayer)
 EDGE_ERODE_DRIZZLE = 2       # drizzle: an edge pixel's partial drops are normalised by their weight
 INTERP = "lanczos4"          # Siril's default registration interpolation (the script's `register`)
@@ -295,6 +299,20 @@ def sequence_placements(seq_file: str, canvas: tuple[int, int], origin: tuple[in
     for (num, w, h), x, y in zip(sizes, tx, ty):
         out[num] = (int(round(x - tx.min())) + origin[0], int(round(ch - h - (y - ty.min()))) + origin[1], w, h)
     return out
+
+
+def reference_box(seq_file: str, ref: int) -> tuple[list[int], list[int]]:
+    """([x, y, w, h] of the reference frame ``ref`` on Siril's ``-framing=max`` box of a registered sequence, [W, H]
+    of that box): where a stack made in the reference frame's framing (Siril's default) sits among the frames.
+    Measured from the sequence itself - a prediction from the source sequence's homographies missed Siril's own
+    rounding of the box by up to 8 px at 2x (C 65, 2026-11-16), beyond the origin search."""
+    pl = sequence_placements(seq_file, (0, 0))
+    W = max(ox + w for ox, oy, w, h in pl.values())
+    H = max(-oy for ox, oy, w, h in pl.values())
+    if ref not in pl:
+        raise RuntimeError(f"{os.path.basename(seq_file)}: the reference frame {ref} is not in the registered sequence")
+    ox, oy, w, h = sequence_placements(seq_file, (W, H))[ref]
+    return [ox, oy, w, h], [W, H]
 
 
 # --------------------------------------------------------------------------- frames
@@ -703,6 +721,16 @@ def write_saturation_masks(process: str, sat: dict[int, np.ndarray], shape: tupl
 
 
 # --------------------------------------------------------------------------- preparation
+def drizzle_reach(dz: dict | None, scale: float) -> int:
+    """Output pixels a drizzled input pixel can touch beyond its own: ceil(kernel half-width x pixfrac x scale) + 1,
+    at least ``SAT_GROW_DRIZZLE`` / ``EDGE_ERODE_DRIZZLE`` (what a square drop needs).  An unknown kernel takes the
+    widest (lanczos3): masking a pixel too many costs a sample, one too few lets a saturated value in."""
+    dz = dz or {}
+    k = DRIZZLE_KERNEL_REACH.get(str(dz.get("kernel") or "square").lower(), max(DRIZZLE_KERNEL_REACH.values()))
+    pf = float(dz.get("pixfrac") or 1.0)
+    return max(SAT_GROW_DRIZZLE, int(np.ceil(k * pf * max(1.0, float(scale or 1.0)) - 1e-9)) + 1)
+
+
 def _remove(pattern: str) -> None:
     for p in glob.glob(pattern):
         try:
@@ -755,6 +783,7 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
     # script's `calibrate -debayer` + interpolation (RCD) mixed the colours of every star - M 31 2026-10-22: ImageMM
     # R/G = 0.32 + 1.28 x the stack's, the colour calibration's fit then off by an intercept of 0.95
     drizzle = meta.get("mode") == "drizzle" and not state.get("debayer") and not subsky
+    reach = drizzle_reach(meta.get("drizzle"), scale) if drizzle else None
     if state.get("debayer") or drizzle:
         sub = base                                                   # (RGB already, or CFA for the drizzle)
     else:
@@ -832,7 +861,7 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
                 layout, l_info = cfa_layout(os.path.join(process, f"{seq}_{probe:05d}.fit"),
                                             os.path.join(process, f"r_{bkg}_{probe:05d}.fit"))
                 sat_info["cfa_layout"] = l_info
-            write_saturation_masks(process, sat, shape, flip=not same, grow=SAT_GROW_DRIZZLE if drizzle else SAT_GROW, layout=layout)
+            write_saturation_masks(process, sat, shape, flip=not same, grow=reach if drizzle else SAT_GROW, layout=layout)
             write_registration(os.path.join(process, "immsat_.seq"), sorted(sat), reg, ref, 3 if layout else 1, name="immsat", mono_layer=True)
             n_sat = len(sat)
 
@@ -846,10 +875,10 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
                 register_masks()
             masks = True
     deferred = {"register_masks": register_masks} if (masks and defer_masks) else {}
-    return {**deferred, "seq": seq, "nums": nums, "frames": {k: os.path.join(process, f"r_{bkg}_{k:05d}.fit") for k in nums},
+    return {**deferred, "seq": seq, "nums": nums, "ref": ref, "frames": {k: os.path.join(process, f"r_{bkg}_{k:05d}.fit") for k in nums},
             "masks": {k: os.path.join(process, f"r_immsat_{k:05d}.fit") for k in nums} if masks else {},
             "stars": {k: os.path.join(process, "cache", f"r_{bkg}_{k:05d}.lst") for k in nums},
-            "seq_file": os.path.join(process, f"r_{bkg}_.seq"), "resampling": "drizzle" if drizzle else INTERP,
+            "seq_file": os.path.join(process, f"r_{bkg}_.seq"), "resampling": "drizzle" if drizzle else INTERP, "drizzle_reach": reach,
             "mask_seq_file": os.path.join(process, "r_immsat_.seq") if masks else None, "saturation": sat_info}
 
 
@@ -878,7 +907,7 @@ def build_store(work: str, prep: dict, keys: list[int], names: list[str], box: t
         # against zeros (attenuated, not missing) and the debayer's edge rows are extrapolated - they were fitted as
         # data and printed bands along the image borders (M 31, 2026-10-22).  Footprint shrunk by EDGE_ERODE px.
         foot = (~bad.all(-1)).astype(np.uint8)
-        e_ = EDGE_ERODE_DRIZZLE if prep.get("resampling") == "drizzle" else EDGE_ERODE
+        e_ = max(EDGE_ERODE_DRIZZLE, int(prep.get("drizzle_reach") or 0)) if prep.get("resampling") == "drizzle" else EDGE_ERODE
         foot = cv2.erode(foot, np.ones((2 * e_ + 1, 2 * e_ + 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=1)
         bad |= (foot == 0)[..., None]
         sat = np.zeros(a.shape, bool)                            # (h, w, 3): per channel (a mono mask: all three)
@@ -1154,7 +1183,20 @@ def run(session_dir: str, stack_meta: dict, stack_params: dict, progress=None, c
             t1 = time.time()
             prep = siril_preprocess(session_dir, meta, inc, rows, say, checkpoint, defer_masks=True, local=local, cosmetic=_flag(sp.get("imagemm_cosmetic", True)),
                                     subsky=_flag(sp.get("imagemm_subsky", False)))
-            best = keys[len(keys) // 2]
+            if meta.get("framing") == "ref":
+                # (a stack in the reference frame's framing - imagemm_siril: the agent's own stacks): its box among the frames,
+                # read from the registered sequence; the origin search below then verifies it to ALIGN_TOLERANCE
+                # (Siril's -framing=max writes the reference frame up to a pixel or two smaller than the reference framing's
+                # stack - C 65 at 2x: 7679 x 4319 against 7680 x 4320 - so the stack keeps its size at the frame's origin)
+                box, canvas_ = reference_box(prep["seq_file"], prep["ref"])
+                if abs(box[2] - crop[2]) > 2 or abs(box[3] - crop[3]) > 2:
+                    raise RuntimeError(f"stack.fits is {crop[2]} x {crop[3]} but the registered reference frame is {box[2]} x {box[3]}")
+                crop = [box[0], box[1], crop[2], crop[3]]
+                canvas = (max(canvas_[0], crop[0] + crop[2]), max(canvas_[1], crop[1] + crop[3]))
+            # the probe that places the frames on the stack: the registration's reference frame (the stack's own grid, and the frame
+            # Siril chose as the best); the middle frame only without it.  A middle frame with a bright trail measured 2198 px of
+            # "residual" on frames that sat on the stack's pixels (C 65 at 2x, 2026-11-16) and the session was refused
+            best = prep.get("ref") if prep.get("ref") in keys else keys[len(keys) // 2]
             origin, ext, flip, flip_info, shift = canvas_origin(prep["seq_file"], prep["frames"][best], best, stack, tuple(crop), canvas)
             # (the frames into the store first, each registered frame deleted as it goes; then the saturation masks are
             # registered into the space that freed and added - side by side they needed ~65 GB for M 31's 299 frames)

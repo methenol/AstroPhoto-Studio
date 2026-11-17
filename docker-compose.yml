@@ -66,6 +66,7 @@ services:
         GRAXPERT_EXTRA: cuda
         STARNET_ACCEPT_LICENSE: "${STARNET_ACCEPT_LICENSE:-}"
         IMAGEMM: "${IMAGEMM:-off}"       # off | cuda | cpu: torch for the optional ImageMM restoration
+        AGENT: "${AGENT:-on}"            # on | off: Oh My Pi, the processing agent's harness
     environment:
       ASTROPHOTO_DEVICE: "${ASTROPHOTO_DEVICE:-auto}"
       PUID: "${PUID:-}"
@@ -77,6 +78,17 @@ services:
       ASTROPHOTO_LOCAL_COPY: "${LOCAL_COPY:-false}"
       ASTROPHOTO_LOCAL_DIR: "${LOCAL_DIR:-}"
       STARNET_ACCEPT_LICENSE: "${STARNET_ACCEPT_LICENSE:-}"
+      # the processing agent: first values of the Agent settings (the web UI's saved settings win); AGENT_ENABLED=false = off for good
+      AGENT_ENABLED: "${AGENT_ENABLED:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      REASONING_EFFORT: "${REASONING_EFFORT:-}"
+      LLM_CONTEXT_WINDOW: "${LLM_CONTEXT_WINDOW:-}"
+      LLM_MAX_TOKENS: "${LLM_MAX_TOKENS:-}"
+      LLM_THINKING_FORMAT: "${LLM_THINKING_FORMAT:-}"
+      LLM_VISION: "${LLM_VISION:-}"
+      AGENT_MAX_WORKING: "${AGENT_MAX_WORKING:-}"
     deploy:
       resources:
         reservations:
@@ -96,6 +108,7 @@ services:
         GRAXPERT_EXTRA: cpuonly
         STARNET_ACCEPT_LICENSE: "${STARNET_ACCEPT_LICENSE:-}"
         IMAGEMM: "${IMAGEMM:-off}"
+        AGENT: "${AGENT:-on}"
     environment:
       ASTROPHOTO_DEVICE: cpu
       PUID: "${PUID:-}"
@@ -107,3 +120,14 @@ services:
       ASTROPHOTO_LOCAL_COPY: "${LOCAL_COPY:-false}"
       ASTROPHOTO_LOCAL_DIR: "${LOCAL_DIR:-}"
       STARNET_ACCEPT_LICENSE: "${STARNET_ACCEPT_LICENSE:-}"
+      # the processing agent: first values of the Agent settings (the web UI's saved settings win); AGENT_ENABLED=false = off for good
+      AGENT_ENABLED: "${AGENT_ENABLED:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      REASONING_EFFORT: "${REASONING_EFFORT:-}"
+      LLM_CONTEXT_WINDOW: "${LLM_CONTEXT_WINDOW:-}"
+      LLM_MAX_TOKENS: "${LLM_MAX_TOKENS:-}"
+      LLM_THINKING_FORMAT: "${LLM_THINKING_FORMAT:-}"
+      LLM_VISION: "${LLM_VISION:-}"
+      AGENT_MAX_WORKING: "${AGENT_MAX_WORKING:-}"

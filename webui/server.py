@@ -86,6 +86,8 @@ STACK_DEFAULTS = {
     "rejection": "auto",       # stack rejection: auto = winsorized (MAD for drizzle > 1x); winsorized | sigma | mad | linear | median | none (workflow.REJECTIONS)
     "roi_crop_percent": 0.0,   # region of interest: keep this percentage of the frame's width and height around its centre, cut after the restoration; 0 = the whole frame
     "stack_weighting": "wfwhm",  # stack -weight=: wfwhm | nbstars | noise | nbstack | none
+    "exposure_combine": "blend",  # several exposures of the target: blend = exposures 2x apart or more stacked apart and HDR-blended
+                                  # (closer ones stacked together); joint = every exposure in one stack (session._exposure_combine)
     "drizzle_pixfrac": 0.0,    # drizzle drop size; 0 = the rule's (1 / scale)
     "drizzle_kernel": "square",  # drizzle kernel: square | point | turbo | gaussian | lanczos2 | lanczos3
     "hypertune": False,        # Run everything: before each stage, an experiment-lab study of that stage on this dataset; the stage then runs with its best trial
@@ -588,7 +590,7 @@ def thumb(folder: str, name: str, size: int = 360):
 
 JOB_KINDS = {"calibrate": "Calibrate", "analyse": "Analyse frames", "stack": "Register & integrate", "denoise": "Restore",
              "starnet": "Train star remover", "autofinish": "Auto-finish", "all": "Run everything & export",
-             "mosaic": "Assemble mosaic", "export": "Export", "tools": "Tools"}
+             "mosaic": "Assemble mosaic", "export": "Export", "tools": "Tools", "agent": "Agent operation"}
 
 ACTIVE = ("running", "paused", "queued")
 QUEUE: list[str] = []                     # queued job ids, first to run first
@@ -892,7 +894,7 @@ def _run_job(job_id: str):
     job = JOBS[job_id]
     kind, folder = job["kind"], job["folder"]
     params, stack_params, export_opts = job.get("params") or {}, job.get("stack_params") or {}, job.get("export_opts") or {}
-    s = get_session(folder) if kind != "tools" else None
+    s = get_session(folder) if kind not in ("tools", "agent") else None
     if s is not None:
         _set_flag(s, "cancel", False)
         _set_flag(s, "pause", False)
@@ -929,6 +931,13 @@ def _run_job(job_id: str):
         try:
             if kind == "tools":
                 job["result"] = _run_tools_job(params, progress)
+            elif kind == "agent":
+                # the processing agent's Siril scripts, external tools and plate solves (webui/agent/ops.py): through the queue like
+                # every heavy job; a failed operation keeps its result (the log tail the agent reads) and ends the job in error
+                from webui.agent import ops as agent_ops
+                job["result"] = agent_ops.run(params, progress, lambda: job_id in CANCELLED)
+                if isinstance(job["result"], dict) and job["result"].get("ok") is False:
+                    raise RuntimeError(str(job["result"].get("error") or "agent operation failed").splitlines()[0][:500])
             else:
                 # ASTROPHOTO_LOCAL_COPY: the copy folder is cleared, and the subs are read from a local copy
                 # (made when a stage first reads them, deleted when the job ends)
@@ -1002,6 +1011,8 @@ def start_job(body: dict = Body(...)):
     if kind == "tools":
         tool = (body.get("params") or {}).get("tool")
         folder, dataset, n_subs = "", f"Tools: {tool}", None
+    elif kind == "agent":
+        folder, dataset, n_subs = "", (body.get("params") or {}).get("label") or "Agent operation", None
     else:
         s = get_session(body["folder"])
         st = s.status()
@@ -1016,7 +1027,7 @@ def start_job(body: dict = Body(...)):
     if kind == "all" and (body.get("stack_params") or {}).get("hypertune"):
         JOBS[job_id]["variant"] = "hypertune"          # its own label, and its own history for the time estimate (hours, not minutes)
     # set by /api/v1 (webui/api.py): who submitted it, which profile, the client's own reference
-    for k in ("origin", "profile", "client_ref", "label"):
+    for k in ("origin", "profile", "client_ref", "label", "agent_task"):
         if body.get(k):
             JOBS[job_id][k] = body[k]
     with QUEUE_LOCK:
@@ -1916,6 +1927,12 @@ from webui import api as _api  # noqa: E402
 
 _api.mount(app, sys.modules[__name__])
 
+# the processing agent (Oh My Pi with vision, driving the studio through MCP tools): /api/agent/* and /mcp/<task>
+from webui import agent as _agent  # noqa: E402
+from webui.agent import routes as _agent_routes  # noqa: E402
+
+_agent.mount(app, sys.modules[__name__])
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1933,7 +1950,9 @@ def main():
         os.environ["ASTROPHOTO_CALIB"] = os.path.abspath(a.calib)
     CONFIG["images"] = os.path.abspath(a.images)
     CONFIG["workdir"] = os.path.abspath(a.workdir)
+    CONFIG["port"] = a.port                     # the agent's omp calls the MCP endpoint back on 127.0.0.1:<port>
     _load_jobs()
+    _agent_routes.manager().start_background()  # the agent's job watcher, queue and reaper: only in the real server, with CONFIG set
     import uvicorn
     print(f"AstroPhoto Studio {__version__} web UI -> http://{a.host}:{a.port}")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")

@@ -16,3 +16,7 @@ services:
         source: ./astrophoto
         target: /app/astrophoto
         read_only: true
+      - type: bind
+        source: ./agent
+        target: /app/agent
+        read_only: true

@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 MAX_SIDE = 32768                  # Siril 1.4 cannot handle an image wider or taller than this
 GRID = 81                         # samples per side of the footprint when measuring its coverage
 COVERED_ENOUGH = 99.0             # % of the footprint: below this the panels next to the holes are shot again
-PANEL_SP_KEYS = ("mode", "sensitivity", "sigma_low", "sigma_high", "rejection", "stack_weighting", "local_norm", "pattern_correction",
+PANEL_SP_KEYS = ("mode", "sensitivity", "sigma_low", "sigma_high", "rejection", "stack_weighting", "exposure_combine", "local_norm", "pattern_correction",
                  "drizzle_pixfrac", "drizzle_kernel", "crop", "crop_threshold")
 
 

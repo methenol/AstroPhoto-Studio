@@ -12,6 +12,7 @@
 #                           ImageMM restoration (deconv_method = imagemm): cuda = the cu128 wheels (~7 GB with the
 #                           NVIDIA libraries), cpu = the CPU wheels (~0.3 GB, slow).  off: the image has no torch and
 #                           a request for ImageMM falls back to BlurXTerminator / Siril RL (recorded in restore_meta.json).
+#   AGENT                   on (default) | off - Oh My Pi (omp), the processing agent's harness (OMP_VERSION pins the release)
 #   vendor/rc-astro-cli-*-linux-x64.sh   user-supplied RC-Astro installer (gitignored); optional.
 # Nothing is taken from the host; no licence/config of any tool is ever baked in.
 
@@ -94,6 +95,17 @@ RUN mkdir -p /opt/rc-bin /opt/rc-astro; \
     else echo "RC-Astro installer not provided: vendor/rc-astro-cli-*-linux-x64.sh missing"; fi; \
     rm -rf /tmp/rcx /tmp/vendor
 
+# ---------------------------------------------------------------- Oh My Pi (the processing agent's harness)
+# the standalone omp binary of the release (Bun-compiled, no runtime needed); AGENT=off builds the image without it (the agent then
+# reports omp missing and stays off).  Pinned: bump OMP_VERSION deliberately (its RPC protocol is what webui/agent/omp.py speaks).
+FROM python:3.12-slim AS omp-dl
+ARG AGENT=on
+ARG OMP_VERSION=18.13.3
+RUN mkdir -p /opt/omp && if [ "${AGENT}" != "off" ]; then \
+      python -c "import urllib.request as u; u.urlretrieve('https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/omp-linux-x64', '/opt/omp/omp')" \
+      && chmod 755 /opt/omp/omp && HOME=/tmp /opt/omp/omp --version; \
+    else echo "AGENT=off: Oh My Pi not installed"; fi
+
 # ---------------------------------------------------------------- runtime
 FROM python:3.12-slim
 ARG GRAXPERT_EXTRA
@@ -163,9 +175,19 @@ RUN case "${IMAGEMM}" in \
       *)    echo "IMAGEMM=off: no torch, Cosmic Clarity unavailable" ;; \
     esac
 
+# the processing agent (late in the build, so changes here never invalidate the large layers above): Oh My Pi, and git / curl /
+# ripgrep / procps for its shell (installing community scripts, searching, inspecting processes)
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates ripgrep procps file \
+ && rm -rf /var/lib/apt/lists/*
+# Python libraries for the agent's own analysis (eval / bash): scikit-learn (isotonic / robust fits, clustering ...)
+RUN pip install "scikit-learn>=1.5" && python -c "import sklearn; print('scikit-learn', sklearn.__version__)"
+COPY --from=omp-dl /opt/omp /opt/omp
+RUN if [ -x /opt/omp/omp ]; then ln -s /opt/omp/omp /usr/local/bin/omp; fi
+
 COPY sirilpipe ./sirilpipe
 COPY astrophoto ./astrophoto
 COPY webui ./webui
+COPY agent ./agent
 COPY tools ./tools
 COPY README.md ./
 

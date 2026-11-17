@@ -38,6 +38,7 @@
         <li id="step-autofinish"><span class="dot"></span><div><b>Auto-finish</b><small>sets the processing settings on the right from measurements of the image</small></div><button class="btn small" data-job="autofinish">Run</button></li>
       </ol>
       <button class="btn primary wide" data-job="all">▶ Run everything &amp; export</button>
+      <button class="btn agentbtn wide" id="agentProcess" hidden title="Hand this dataset to the processing agent: it inspects the data, runs the pipeline and Siril, looks at every result, compares with reference images and iterates until the picture is right. A chat shows what it does; you can guide it at any time.">✦ Process with the agent</button>
       <label class="check small" title="Significantly longer: before each stage of Run everything (registration &amp; integration; restoration - satellite-trail removal, gradient model, deconvolution, noise reduction; star separation; finishing) an experiment of that stage runs on this dataset with the number of trials below (an Experiments-tab study per stage), and the stage then runs with the best trial's settings before the export. Each stage is judged without a ground truth or any reference image: the stack and the restoration against frames held out of them (the error against independent data of the same sky), with star flux conserved and the emission the gradient model kept, the star light left without damaging the nebula, and for the finish how much of the structure your data holds above its noise is made visible, every finishing gate no worse than your settings. Super-resolution, the output scale, the crop, the palette and the colour grade stay yours. A trial replaces your settings only when it is measurably better. With 25 trials a stage, expect a few hours (a stack trial re-stacks the subs)."><input id="sp-hypertune" type="checkbox"> Hyper-tune each stage</label>
       <label class="small hypertune-trials" id="hypertuneTrials" title="Trials of each stage's experiment, the first being your current settings (the baseline to beat). 20-30 is the target; more trials search more of it and take proportionally longer: a stack trial re-stacks the subs (minutes), a restoration trial runs the whole linear stage (about a minute), a finishing trial renders the export (about a minute)." hidden>Trials per stage <input id="sp-hypertune_trials" type="number" min="10" max="500" step="1" value="25"></label>
       <label class="check small" title="Before the export, tune the processing settings and fit a colour grade to reference images of the target (the Auto-finish step). Off: export with the settings on the right as they are."><input id="sp-autofinish" type="checkbox"> Auto-finish before the export</label>
@@ -67,6 +68,7 @@
         <label title="How many of the weakest subs (by weighted FWHM) are dropped: 1.0 keeps the best 90 %, 0.5 keeps 97 %, 2.0 keeps 75 %.">Rejection sensitivity <input id="sp-sensitivity" type="range" min="0.5" max="2" step="0.1" value="1"><output></output></label>
         <label title="Pixel rejection of the stack (Siril stack rej). Auto: winsorized sigma clipping, MAD for drizzle above 1x (Siril's stacking docs: the most effective for the sparse R/B coverage). Linear fit suits large stacks with a sky gradient; median and none keep every pixel. GESDT is left out (Siril bug #1993).">Rejection <select id="sp-rejection"><option value="auto" selected>Auto (winsorized / MAD)</option><option value="winsorized">Winsorized sigma</option><option value="sigma">Sigma clipping</option><option value="mad">MAD clipping</option><option value="linear">Linear fit</option><option value="median">Median</option><option value="none">None</option></select></label>
         <label title="How each sub is weighted in the stack (Siril stack -weight): weighted FWHM (the default), number of stars, noise, number of stacked images, or equal weights.">Frame weighting <select id="sp-stack_weighting"><option value="wfwhm" selected>Weighted FWHM</option><option value="nbstars">Star count</option><option value="noise">Noise</option><option value="nbstack">Images stacked</option><option value="none">Equal</option></select></label>
+        <label title="When the dataset holds subs of several exposure times (or gains) of the target, all of them are used, each calibrated with its own darks. HDR blend (the default): exposures within 2× of each other are stacked together (Siril's additive + scale normalisation puts them on one scale); exposures 2× apart or more are stacked apart and blended by inverse variance in radiance (A. Knagg-Baugh's HDR_Blender), so the star and nebula cores the long subs clip come from the short ones. One stack: every exposure in a single Siril stack, normalised onto the reference frame, with one pixel rejection over all subs; the long subs' clipped cores are averaged in. Weighted FWHM weighting ignores exposure; Noise weighting gives the longer, less noisy subs more weight.">Exposures <select id="sp-exposure_combine"><option value="blend" selected>HDR blend (2× apart)</option><option value="joint">One stack (all exposures)</option></select></label>
         <label>Sigma low <input id="sp-sigma_low" type="number" step="0.5" value="4"></label>
         <label>Sigma high <input id="sp-sigma_high" type="number" step="0.5" value="3"></label>
         <label class="check" title="Per-frame background: each calibrated sub's own gradient is removed (Siril seqsubsky, degree 1 - the official OSC_Preprocessing_BackgroundExtraction script; on the Bayer-drizzle path each Bayer plane separately) before registration, so the stack's rim, built from fewer frames where the field rotated or dithered, carries the same sky as the rest instead of a band."><input id="sp-local_norm" type="checkbox" checked> Per-frame background (local normalisation)</label>
@@ -100,6 +102,7 @@
   <main class="main">
     <nav class="tabs">
       <button class="tab active" data-tab="process">Process</button>
+      <button class="tab" data-tab="agent" id="agentTab">Agent <span id="agentCount" class="pill" hidden></span></button>
       <button class="tab" data-tab="frames">Frames <span id="framesCount" class="pill"></span></button>
       <button class="tab" data-tab="explore">Explore</button>
       <button class="tab" data-tab="export">Export</button>
@@ -296,6 +299,31 @@
         </div>
       </div>
     </section>
+    <!-- AGENT -->
+    <section class="tabpane" id="tab-agent">
+      <div class="agent">
+        <aside class="agent-side">
+          <div class="agent-side-head">
+            <button class="btn small primary" id="agentNew">+ New task</button>
+            <span class="grow"></span>
+            <button class="btn tiny ghost" id="agentGalleryBtn" title="The final images of all agent tasks, with JPG / TIFF downloads">Gallery</button>
+            <button class="btn tiny ghost" id="agentSkillsBtn" title="The agent's skills, notes and system prompt">Skills</button>
+            <button class="btn tiny ghost" id="agentSettingsBtn" title="Agent on / off, LLM endpoint, model, API key">Settings</button>
+          </div>
+          <div id="agentQueueInfo" class="small muted agent-queueinfo"></div>
+          <div id="agentTasks" class="agent-tasks"></div>
+        </aside>
+        <div class="agent-main" id="agentMain">
+          <div class="agent-empty" id="agentEmpty">
+            <div class="big">✦</div>
+            <p>The processing agent runs AstroPhoto Studio end to end: it inspects your data, runs the pipeline and Siril,
+              looks at every result with vision, compares with reference imagery and iterates until the picture is right.</p>
+            <p class="muted small" id="agentEmptyHint"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="tabpane" id="tab-jobs">
       <div class="jobs">
         <div class="card"><h3>Now <span id="jobsServer" class="muted small"></span></h3><div id="jobsActive"></div></div>
@@ -311,5 +339,6 @@
 <script src="/static/explore.js"></script>
 <script src="/static/jobs.js"></script>
 <script src="/static/lab.js"></script>
+<script src="/static/agent.js"></script>
 </body>
 </html>

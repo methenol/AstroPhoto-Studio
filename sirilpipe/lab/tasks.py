@@ -402,6 +402,8 @@ class StackTask(Task):
          "when": {"rejection": ["auto", "winsorized", "sigma", "mad", "linear"]}},
         {"name": "stack_weighting", "label": "Frame weighting (stack -weight)", "type": "categorical", "choices": ["wfwhm", "nbstars", "noise", "nbstack", "none"],
          "default": "wfwhm", "tune": False, "hypertune": True, "pipeline": "stack_weighting"},
+        {"name": "exposure_combine", "label": "Exposures (HDR blend 2x apart / one stack)", "type": "categorical", "choices": ["blend", "joint"],
+         "default": "blend", "tune": False, "hypertune": False, "pipeline": "exposure_combine"},
         {"name": "sensitivity", "label": "Frame rejection sensitivity", "type": "float", "low": 0.5, "high": 2.0, "default": 1.0, "tune": False, "hypertune": True, "pipeline": "sensitivity"},
         {"name": "mode", "label": "Resampling", "type": "categorical", "choices": ["auto", "drizzle", "demosaic"],
          "default": "auto", "tune": False, "hypertune": True, "pipeline": "mode"},
@@ -518,7 +520,7 @@ class StackTask(Task):
         from .. import gates
         s, ds = ctx["session"], ctx["ds"]
         sp = {**(ctx["opts"].get("stack_params") or {}),
-              **{k: p[k] for k in ("rejection", "sigma_low", "sigma_high", "stack_weighting", "sensitivity", "mode", "drizzle_pixfrac", "drizzle_kernel",
+              **{k: p[k] for k in ("rejection", "sigma_low", "sigma_high", "stack_weighting", "exposure_combine", "sensitivity", "mode", "drizzle_pixfrac", "drizzle_kernel",
                                    "scale", "pattern_correction", "local_norm", "crop_threshold") if k in p}}
         apply_calibration(s, {**(ctx["opts"].get("stack_params") or {}), **p})
         t = time.time()

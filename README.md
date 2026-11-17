@@ -136,6 +136,10 @@ server on a private network.
 | `POST /api/v1/jobs/{id}/cancel` | Cancel a job |
 | `GET /api/v1/jobs/{id}/files/{name}` | Download an output (JPEG, TIFF, JSON sidecar) |
 | `GET /api/v1/queue`, `POST /api/v1/queue/move` | Running and queued jobs in order, with start estimates; reorder |
+| `POST /api/v1/agent/tasks` | Queue a **processing-agent task** on a session (idempotent per `client_ref`; unattended by default) |
+| `GET /api/v1/agent/tasks`, `GET /api/v1/agent/tasks/{id}` | Agent tasks: state (`queued`, `working`, `waiting`, `done`, …), queue position, summary, outputs |
+| `POST /api/v1/agent/tasks/{id}/message`, `.../cancel` | Guidance for the agent; stop the task and the jobs it queued |
+| `GET /api/v1/agent/tasks/{id}/files/{name}` | Download an output of the task (the final JPEG / 16-bit TIFF) |
 
 ```bash
 curl -X POST http://server:8000/api/v1/jobs -H 'content-type: application/json' -d '{
@@ -160,6 +164,28 @@ curl -X POST http://server:8000/api/v1/jobs -H 'content-type: application/json' 
   or finished, so a client can safely retry after a lost reply.
 - Uploaded sessions keep their layout, so a DWARF `CALI_FRAME` uploaded beside the session folders
   is found as usual.
+
+### The processing agent
+
+An optional agent with vision processes your data by operating Siril CLI itself (a live siril-cli session per task,
+plus one-shot Siril scripts and the AI tools): it inspects the data, plans, runs every step, looks at every result (and measures it), compares with survey cutouts on its own plate solution and published
+images, and iterates until the picture is right, then delivers it to the dataset's exports. It runs on
+[Oh My Pi](https://github.com/can1357/oh-my-pi) inside the container against any OpenAI-compatible, vision-capable LLM
+endpoint you configure (**Agent** tab → **Settings**: base URL, model, API key; or `LLM_*` in `.env`). Start it with
+**✦ Process with the agent** on a dataset or **+ New task**; the chat shows its thinking, every tool call and every
+image it looks at, and you can guide it at any time. It keeps its own skills (Siril scripting, workflow, data formats,
+mosaics, colour, assessment...) and notes, which it improves as it learns; you can read and edit them in **Skills**.
+Tasks queue (one working at a time by default); `POST /api/v1/agent/tasks` queues one from another program, e.g. the
+telescope controller after a transfer:
+
+```bash
+curl -X POST http://server:8000/api/v1/agent/tasks -H 'content-type: application/json' -d '{
+  "path": "DWARF_RAW_TELE_C 33_EXP_15_GAIN_60_2026-09-30-22-11-12-896",
+  "goal": "natural colour, keep the faint outer dust", "client_ref": "transfer-2026-09-30-c33"}'
+```
+
+Switch it off in the Agent settings, or for good with `AGENT_ENABLED=false` (build without it: `AGENT=off`).
+Details: [docs/AGENT.md](docs/AGENT.md).
 
 ## What happens to your data
 

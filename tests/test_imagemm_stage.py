@@ -780,3 +780,27 @@ def test_alignment_shift_reads_zero_for_identical_images_and_true_subpixel_shift
                 fr = np.repeat(moved[..., None], 3, 2)
                 dx, dy = S.alignment_shift(ref, fr)
                 assert abs(abs(dx) - s) < 0.05 and abs(dy) < 0.05, (s, dx, dy)
+
+
+def test_drizzle_reach_follows_the_kernel():
+    # a square drop keeps the measured 2 px; lanczos3 at 2x reaches 3 x 1 x 2 = 6 px (+1)
+    assert S.drizzle_reach({"kernel": "square", "pixfrac": 1.0}, 2.0) == S.SAT_GROW_DRIZZLE == 2
+    assert S.drizzle_reach({"kernel": "square", "pixfrac": 1.0}, 1.0) == 2
+    assert S.drizzle_reach({"kernel": "lanczos3", "pixfrac": 1.0}, 2.0) == 7
+    assert S.drizzle_reach({"kernel": "lanczos2", "pixfrac": 0.7}, 1.0) == 3
+    assert S.drizzle_reach({"kernel": "gaussian", "pixfrac": 1.0}, 2.0) == 4
+    assert S.drizzle_reach({"kernel": "mystery"}, 1.0) == 4                 # unknown: the widest
+    assert S.drizzle_reach(None, 1.0) == 2
+
+
+def test_reference_box_reads_the_registered_sequence(tmp_path):
+    # -framing=max frames: frame 3 (the reference) at tx 58, ty 0 among tx 46..60 / ty -1..2 (Siril's y up)
+    lines = ["S 'r_x_' 1 3 3 5 2 6 1 0 0", "L 3", "I 1 1 7680,4320", "I 2 1 7680,4320", "I 3 1 7680,4320",
+             "R1 1 1 1 0 0 1 H 1 0 46 0 1 -1 0 0 1", "R1 1 1 1 0 0 1 H 1 0 60 0 1 2 0 0 1", "R1 1 1 1 0 0 1 H 1 0 58 0 1 0 0 0 1"]
+    f = tmp_path / "r_x_.seq"
+    f.write_text("\n".join(lines) + "\n")
+    box, canvas = S.reference_box(str(f), 3)
+    assert canvas == [7680 + 14, 4320 + 3] and box == [12, 2, 7680, 4320]
+    assert S.sequence_placements(str(f), tuple(canvas))[3] == tuple(box)
+    with pytest.raises(RuntimeError):
+        S.reference_box(str(f), 9)

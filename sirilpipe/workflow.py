@@ -77,7 +77,7 @@ class Unit:
     frames: list[Frame]
     calib: dict = field(default_factory=dict)   # calibration report (dark/flat/bias choices)
     masters: dict = field(default_factory=dict)  # kind -> absolute master path actually passed to Siril
-    group: int = 0                 # exposure group (HDR: one per exposure time; 0 when there is only one)
+    group: int = 0                 # exposure group (one per exposure time and gain; 0 when there is only one)
 
     @property
     def calibrated(self) -> bool:
@@ -599,9 +599,10 @@ def subset_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int
 
 
 def group_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int], ref_pos: int, rej: dict,
-                       out: str, n_stacked: int) -> str:
-    """Stack ONE exposure group of the registered sequence (HDR).  ``others`` = 1-based positions (in the r_
-    sequence) of the frames of the other groups, ``ref_pos`` = position of this group's best frame.
+                       out: str, n_stacked: int, weight: str = "wfwhm") -> str:
+    """Stack ONE blend tier (exposure groups within ``dataset.HDR_RATIO``) of the registered sequence (HDR).  ``others`` =
+    1-based positions (in the r_ sequence) of the frames of the other tiers, ``ref_pos`` = position of the best frame of
+    the tier's longest exposure.
 
     * ``setref``: the additive+scale normalisation matches every frame to the sequence's reference; making the
       reference a frame of THIS group keeps the group's own exposure scale, which the HDR blend needs (a long
@@ -612,8 +613,10 @@ def group_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int]
     for a, b in ranges([o - 1 for o in others]):
         lines.append(f"unselect r_{seq} {a + 1} {b + 1}")
     lines.append(f"setref r_{seq} {ref_pos}")
-    args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", "-norm=addscale", "-maximize", "-32b",
-            "-weight=wfwhm", "-filter-included"]
+    args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", "-norm=addscale", "-maximize", "-32b"]
+    if weight:
+        args.append(f"-weight={weight}")                            # the stack's frame weighting (``weighting``)
+    args.append("-filter-included")
     if n_stacked > FASTNORM_FRAMES:
         args.append("-fastnorm")
     args.append(quote("-out=" + out))
