@@ -701,6 +701,32 @@ def test_exports_list_carries_the_verdict_the_export_recorded(env):
         {"passed": False, "failed": ["sky_chroma"], "error": None}
 
 
+def test_export_edit_returns_the_settings_that_made_it(env):
+    """Export tab Edit: a pipeline export's sidecar gives back its processing settings, stack options and export options,
+    and whether the dataset's stack / restoration are still the ones it was rendered from; an export without recorded
+    settings (an agent's) is not editable."""
+    c = env.client
+    folder = os.path.join(env.images, "M 42", "night1")
+    j = c.post("/api/jobs", json={"kind": "export", "folder": folder, "params": {}, "stack_params": {},
+                                  "export": {"quality": 90, "upscale": 1, "tiff": False}}).json()
+    wait_state(c, j["id"], base="/api")
+    ex = c.get("/api/exports", params={"folder": folder}).json()["exports"][0]
+    sdir = os.path.dirname(os.path.dirname(ex["jpg"]))
+    stack = json.load(open(os.path.join(sdir, "stack_meta.json"))) if os.path.exists(os.path.join(sdir, "stack_meta.json")) else {}
+    json.dump({"params": {"stretch": 0.3, "palette": "hoo"}, "meta": {"created": stack.get("created", "t0"), "params": {"rejection": "winsorized"}},
+               "linear_info": {"restoration": "none (stack only)"}, "export_opts": {"quality": 90, "upscale": 1.0, "tiff": False}},
+              open(ex["jpg"][:-4] + ".json", "w"))
+    assert c.get("/api/exports", params={"folder": folder}).json()["exports"][0]["editable"] is True
+    r = c.get("/api/export_settings", params={"folder": folder, "name": ex["name"]}).json()
+    assert r["params"] == {"stretch": 0.3, "palette": "hoo"} and r["stack_params"] == {"rejection": "winsorized"}
+    assert r["export_opts"] == {"quality": 90, "upscale": 1.0, "tiff": False}
+    assert r["same_stack"] is bool(stack.get("created"))
+    json.dump({"source": "agent", "final": True}, open(ex["jpg"][:-4] + ".json", "w"))
+    assert c.get("/api/exports", params={"folder": folder}).json()["exports"][0]["editable"] is False
+    assert c.get("/api/export_settings", params={"folder": folder, "name": ex["name"]}).status_code == 404
+    assert c.get("/api/export_settings", params={"folder": folder, "name": "../../stack_meta"}).status_code == 404
+
+
 def test_pause_resume(env):
     c = env.client
     folder = os.path.join(env.images, "M 42", "night1")

@@ -13,7 +13,7 @@ description: Building mosaics - recognising panel data (several pointed sessions
 ## Route A: Siril (your route)
 Stack each panel (skill `siril-commands`), crop each panel's stacking edges, remove each panel's gradient
 (`subsky -rbf` / GraXpert) **before** joining - per-panel gradients are what make seams. Then, with the panel stacks
-linked into one folder as a sequence `panels`:
+copied into one folder as `panels_00001.fit`, `panels_00002.fit` ... (bash; that is the sequence `panels`):
 ```
 seqplatesolve panels -force          # every panel needs a plate solution (header RA/DEC + -focal= -pixelsize= if missing)
 seqapplyreg panels -framing=max      # astrometric registration onto one canvas

@@ -1,93 +1,111 @@
 ---
 name: processing-workflow
-description: Master plan for processing a deep-sky dataset end to end with Siril CLI scripts (siril_run) - inspect, calibrate, register, select, stack, linear restoration, stretch, finish, deliver - with the visual and numerical checks after every stage. Read first on every processing task.
+description: The map of the craft - what turning raw subs into a finished astrophotograph involves, stage by stage - what each stage is for, what to examine before deciding anything, the decisions that are yours and what they depend on, what the stage must hand on, and which skill holds the knowledge for it. Not a recipe. Read first on every processing task.
 ---
-# End-to-end processing workflow (Siril)
+# From raw subs to a finished picture: the craft
 
-**You process with Siril.** The picture is made by operating Siril CLI yourself: the `siril` tool is a live siril-cli
-session (state kept between calls; `view=true` shows the image in memory after the commands), `siril_run` runs a whole
-script one-shot through the job queue. Plus the external AI tools through `run_tool` (GraXpert, StarNet2, RC-Astro, Cosmic Clarity) and community
-scripts through `pyscript`. The studio's other tools are your eyes and instruments (`view_image`, `compare_images`,
-`image_stats`, `histogram`, `background_map`, `star_analysis`, `diff_images`, `quality_report`), your research
-(`object_info`, `objects_in_field`, `reference_image`) and your delivery (`save_output`, `finish_task`).
-The studio's own pipeline (`run_pipeline`, `render`) is not your processing route: use it only when the user asks for
-it. Read skill `siril-commands` (syntax, recipes, pitfalls) and grep `reference/siril-commands-1.4.md` for any command.
+This is a map, not a route. It tells you what has to be achieved and what you have to decide; it does not tell you
+which tool or value to use - that comes from looking at this dataset and reasoning (the six questions in your
+system prompt: what is the step for, what does the data say, what can do it, which suits this data and why, compare,
+move on). Two datasets rarely want the same chain.
 
-**Analyse every product two ways, every time**: with your eyes (`view_image` full frame + 1:1 crops, `compare_images`)
-and with numbers (`image_stats`, `histogram`, `background_map`, `star_analysis`, `diff_images`, and `quality_report` on
-stretched candidates). Numbers catch what the eye misses at preview size; the eye catches what no number names.
+## What is fixed, and what is yours
 
-Work in your task work folder (`work/` - the path is in your task facts). Keep each stage's script in `work/scripts/`
-(siril_run saves it under `<cwd>/scripts/` too) so the chain is reproducible and you can rerun one stage.
+**Fixed by physics / the tools** (not choices):
+- Calibrate, then register, then stack. Darks must match exposure and gain; flats must match filter and optical
+  train and have their bias removed.
+- Photometric work happens on **linear** data: gradient modelling, plate solving and colour calibration,
+  deconvolution. Colour calibration needs the plate solution.
+- A stretch whose curve starts at zero needs the sky pedestal removed first.
+- The object and the stars can only be developed differently if they are separated first.
+- Every pixel of the picture comes from the data.
 
-## 0. Inspect
-1. `status` (tools installed / licensed, the job queue), `inspect_dataset folder=...` for each session (camera, Bayer
-   pattern, filter, exposure / gain, subs, nights, calibration frames the scan matched: dark / flat / bias paths),
-   `inspect_folder` for anything unusual (skill `data-formats`). Several sessions of one target: inspect each.
-2. `object_info` on the target; a published image (`reference_image source=wikipedia|nasa`) for what it looks like.
-3. Look at a few subs of every session (`view_image`; a CFA sub shows as super-pixels) and measure one
-   (`image_stats`): tracking, clouds, gradients, satellites, hot pixels. Decide broadband / dual-band (skill
-   `narrowband-color`), mosaic (skill `mosaics`), how to handle different exposures.
+**Yours** (decide per dataset, by evidence): which subs to keep; rejection and weighting; drizzle or demosaic and at
+what scale; whether there is a gradient to remove and with which model; whether and how to deconvolve; how much
+noise reduction, where in the chain, with what; whether to separate the stars and with what; which stretch (there
+are many) and how far; how to build contrast and colour; how to treat the stars; the palette for narrowband data;
+the crop. Optional steps are optional: a step that does not improve this picture is left out.
 
-## 1. Preprocess: calibrate, register, measure, select, stack (Siril)
-In the `siril` session (`siril restart=true cwd=<work>/process` to start there) or as one `siril_run` script per stage.
-Recipe details in `siril-commands`.
-1. **Link** each session's lights into the process folder with its own name, from the read-only library:
-   `cd "<session folder>"` / `link n1_ -out="<work>/process"` (one prefix per night: n1_, n2_, ...). Telescope stacks
-   (`stacked-*`) and thumbnails are not lights; the device-rejected `failed_*` subs are lights to be judged.
-2. **Calibrate** each night with the masters that match it (dark: same exposure / gain, nearest temperature; flat:
-   same filter / optical train; never `-bias` together with `-dark`): `calibrate n1_ -dark=<master> -flat=<master>
-   -cc=dark 3 3 -cfa -equalize_cfa -prefix=pp_` (no darks: `-cc=bpm` or cosmetic correction by rejection). Raw
-   calibration frames are stacked into masters first (`stack dark rej 3 3 -nonorm`, flats `-norm=mul`).
-3. **Merge** the calibrated nights into one sequence (`merge pp_n1_ pp_n2_ ... all`) and **register**:
-   `register all -2pass -transf=homography -minpairs=10 -maxstars=2000` (transforms only).
-4. **Measure** every sub from the registration data: FWHM, weighted FWHM, roundness, background, star count are in
-   the `.seq` file (or `seqstat all stats.csv`); look at the worst subs of each night (`view_image`). Rank the nights.
-5. **Select and apply**: `seqapplyreg all -framing=max -drizzle -scale=1 -pixfrac=1 -kernel=square
-   -filter-wfwhm=<x>% -filter-round=<k>k ...` (or `select` / `unselect` explicit subs then `-filter-included`). Choose
-   the cuts from the measurements (clouds, trailing, a soft night), and say how much integration each night keeps.
-6. **Stack**: `stack r_all rej w 3 3 -norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm -out=stack`
-   (mixed exposures: `-weight=noise` lets the cleaner subs weigh more; large sets `-fastnorm`).
-Check `stack.fit`: `view_image` + 1:1 centre and corners (round stars, no doubled stars, no trails, no hot-pixel worms,
-no colour mottle, no banding), `star_analysis` (FWHM / elongation over the field), `background_map` (the gradient to
-remove), `histogram` (sky peak, nothing at 0). Fix problems here (calibration, selection, rejection), never later.
+## The stages
 
-## 2. Linear restoration
-Order: crop the stacking edges -> gradient removal -> plate solve -> colour calibration -> deconvolution -> linear
-noise reduction -> star separation. In the `siril` session: `load` the stack, run each step, `view=true` to look,
-`save` a new name per step (so `diff_images` can compare them); `run_tool` for the AI tools on the saved FITS:
-- crop: `crop x y w h` (check it with `view_image`); gradient: `subsky -rbf -samples=20 -tolerance=1.0 -smooth=0.5`
-  or `subsky <degree>`, or `run_tool graxpert_bge`; `background_map` + `diff_images` must show the removed light is
-  smooth and not the object (compare with `reference_image source=survey path=<solved FITS>` / survey=nsns_ha);
-- `platesolve -force` (header RA / DEC; `-focal=` `-pixelsize=` when missing) or the `plate_solve` tool;
-- colour: `spcc "-oscsensor=<db name>" "-oscfilter=<db name>" "-whiteref=Average Spiral Galaxy"` (dual-band:
-  `-narrowband ...`), `pcc` when the sensor is not in the database;
-- deconvolution: `run_tool bxt` (correct_only first, then sharpen) / `graxpert_deconv_*`, or Siril `makepsf stars` +
-  `rl -iters=.. -alpha=.. -tv` - `star_analysis` (FWHM down, no ring dip) and `diff_images` (star flux kept);
-  or the pipeline's multi-frame ImageMM on the registered subs (`pyscript <workspace>/scripts/VeraLux_ImageMM.py`, skill
-  `community-scripts`): it runs on the *uncropped* stack before this chain and its output replaces the stack;
-- noise: `run_tool nxt` / `graxpert_denoise`, or Siril `denoise -mod=<0-1>`; check the sky at 1:1;
-- stars: `run_tool sxt` (stars=true) / `starnet` (stars_output), or Siril `starnet -stretch`.
+Each entry: the purpose, what to look at first, the decisions, what it must hand on. Knowledge for it: the skill named.
 
-## 3. Stretch and finish (non-linear, Siril)
-Skill `stretching-finishing`: stretch the starless image (`ght` passes with SP at the sky median from `histogram` /
-`image_stats`, or `pyscript Statistical_Stretch.py ...`), stretch the stars separately and gently, colour (`satu`,
-`ght -sat`), local contrast (`clahe` blended with `pm`), `unpurple` for halos, recombine (`pm "~(~$starless$ *
-~$stars$)"`), black point / sky level (`linstretch -BP=`, `mtf`), crop, `savetif final -astro` (16-bit).
+### Know the data and the object  (`data-formats`, `reference-imagery`)
+- `status`, `inspect_dataset`: camera, Bayer pattern or mono, filter, sampling (arcsec/px), exposure groups, nights,
+  calibration frames, pointing spread. Look at a few subs of every night.
+- `object_info` and **a well-made published picture of the object**: what it is, how large in your frame, its
+  structure, colours, dynamic range (bright core? faint outskirts?), how rich the star field is. This sets what the
+  picture should become and is what your result will be judged beside.
+- From these, form a view of the job: what will be hard here (faint signal? huge dynamic range? dense stars?
+  undersampling? gradients? few subs?) - that is where your attention goes.
+- Write the plan (`todo`) as the decisions you expect to make, plus everything the user asked for by name.
 
-## 4. Judge (skill `image-assessment`) - every time
-Full frame + 1:1 crops (centre, the brightest part, a corner, a bright star), `quality_report` (every gate with a hint),
-`histogram`, `star_analysis` (star colour, size, halos), and `compare_images` against the survey cut on your plate
-solution and a published image. Fix the worst problem at the stage that causes it, rerun from there, compare again.
-Stop when every check passes - not before, and not by lowering the bar.
+### Preprocess: subs -> a linear stack  (`siril-commands`)
+- Purpose: the cleanest, sharpest, deepest linear stack the subs allow, with true flat-fielding.
+- Look first: per-sub measurements after registration (`sequence_report`): seeing, trailing, clouds, sky
+  brightness, rotation, dither.
+- Decisions: which subs to drop (and why); weighting; rejection method and limits; Bayer drizzle or demosaic;
+  scale and pixel fraction; per-sub corrections the data calls for (banding, changing gradients).
+- Hands on: a stack with round single stars across the field, no trails or hot-pixel streaks, no banding, edges
+  that show where coverage ends. Faults seen here are fixed here.
 
-## 5. Deliver
-`save_output path=<final 16-bit TIFF / FITS> name=<object> final=true`, then `finish_task` with the chain (every
-Siril step and tool with its key settings), what each night contributed, and what the data limits. Then delete the big
-intermediates in `work/process` (calibrated / registered sequences: tens of GB) - keep the scripts and the stacks.
+### Restore: stack -> the best linear image  (`siril-commands`, `external-tools`, `narrowband-color`)
+- Purpose: remove what is not sky (uneven borders, gradients, colour bias, optical and atmospheric blur, noise)
+  without removing or inventing anything that is.
+- Look first: `view_image stretch=stf`, `background_map`, `star_analysis`, `image_stats`; the survey cut of the
+  same field for what is real.
+- Decisions: the crop of the uneven borders; whether a gradient exists and which model fits it; sensor and filter
+  for colour calibration; deconvolution - whether the data supports it (sampling, S/N), which method, how strong;
+  linear noise reduction - whether, how much.
+- Hands on: a linear image with a flat neutral sky, the object's faint outskirts intact, stars tighter with no
+  rings and their light conserved, noise lower with real grain left.
 
-## Failure handling
-- A failed siril_run: read `log_tail` (`wait_job full_result=true`); Siril names the failing line; `help <command>` in a
-  script prints its usage; the full log is the `log` path. Fix and rerun that stage only.
-- A tool not licensed / not installed: say so; use the user's alternative.
-- Plate solve fails: the header's FOCALLEN / XPIXSZ (give them explicitly), a stack too small or cropped, clouds.
+### Separate the stars  (`external-tools`)
+- Purpose: let the object and the stars be developed for what each is.
+- Decision: which remover leaves the object untouched on this field; on some pictures (star clusters, sparse
+  fields with a bright compact object) whether to separate at all.
+- Hands on: a starless image with no holes or smears, and the stars on black.
+
+### Develop: linear -> the picture  (`stretching-finishing`, `narrowband-color`)
+- Purpose: show everything the data holds, beautifully: depth from faint outskirts to bright core, real contrast
+  and colour, stars that serve the object, a dark quiet sky.
+- This is where most of the picture is made and where most of your exploration belongs: candidate stretches side
+  by side, how far to take contrast and colour, how prominent the stars should be.
+- Hands on: the picture.
+
+### Compose and judge  (`image-assessment`)
+- Crop for the object; then judge as a critic beside the published picture; fix the weakest thing; repeat until
+  what remains is limited by the data.
+
+### Deliver
+`save_output path=<final> name=<object> final=true`, then `finish_task`: the chain you chose **and why at each
+decision**, what each night contributed, what limits the picture, what more data would buy. Then delete the large
+intermediates; keep the scripts, the stack and the linear, starless, star and final images.
+
+## Spending the effort well
+
+- Explore where it changes the picture; decide quickly where it does not.
+- Try slow things on a representative 1:1 crop first (a piece of the object, some sky, some stars), then run the
+  chosen one on the full frame.
+- Compare candidates side by side on the same region (`compare_images`) - memory of how the last one looked is
+  not a comparison.
+- Get a complete picture early, even a rough one. Its weakest point tells you where the next hour should go.
+- One line of reasoning per decision in your messages: what you saw, what you tried, what you chose and why.
+- A direction that has not helped after an honest try is dropped. Never stack fixes on a result that is wrong at
+  an earlier step: go back to that step.
+
+## What the user asks for by name
+
+A tool or method the user names is used, at the place in the chain where it belongs. If it makes the picture worse,
+deliver with it as asked and show the comparison - the user decides. "Sharpest / most accurate restoration" means
+the restoration decisions made on evidence and checked (stars tighter, light conserved, nothing invented).
+"Stunning" means the development done with ambition and judged honestly - depth, contrast and colour, never
+brightness pushed until the highlights blow out.
+
+## When something fails
+
+- A Siril command fails: read the error line, then that command's entry in `reference/siril-commands-1.4.md` and
+  the facts in `siril-commands`. Fix that line; do not re-derive the command by trial and error.
+- A tool is not licensed or not installed: say so and choose among what is available.
+- A job notice for a step you already replaced or abandoned needs no action: say so in one line and continue.
+- The server restarted: the Siril session is gone, your files are not. `load` the last saved file and continue.

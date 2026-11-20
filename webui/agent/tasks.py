@@ -292,8 +292,8 @@ class TaskManager:
                     if j["id"] in ids:
                         j["seen"] = True
             self.update(tid, mark)
-            if t.get("state") in ("stopped", "cancelled", "queued"):
-                continue
+            if t.get("state") in ("stopped", "cancelled", "queued", "done"):
+                continue                                          # a finished task is not reopened by a leftover job's end
             lines = []
             for j, job in ended:
                 if job is None:
@@ -471,10 +471,12 @@ class TaskManager:
             return
         goal = t.get("goal") or "Make the most accurate and beautiful finished image this data allows."
         if t.get("folder"):
-            text = (f"Process the dataset {t['folder']}" + (f" ({t['object']})" if t.get("object") else "") + " into a finished image, "
-                    "end to end, and iterate until it is right.\n\nThe user's goal and guidance:\n" + goal +
-                    "\n\nStart with status and inspect_dataset, read the skills that apply, make a plan (todo), then work it through. "
-                    "Deliver with save_output(final=true) and finish_task.")
+            text = (f"Process the dataset {t['folder']}" + (f" ({t['object']})" if t.get("object") else "") + " into a finished picture, "
+                    "end to end.\n\nThe user's goal and guidance:\n" + goal +
+                    "\n\nYou are the operator: read the skill processing-workflow (the map of the job), inspect the data and the object, plan "
+                    "(todo), then make each decision yourself from this data - reason about the candidates Siril gives you, try them, compare, "
+                    "choose. Judge the picture against the standard in skill image-assessment, and deliver with save_output(final=true) and "
+                    "finish_task.")
             if t.get("unattended"):
                 text += ("\n\nThis task is UNATTENDED (submitted automatically, nobody is watching the chat): never stop to ask a question - "
                          "decide yourself, note your decisions in the final summary, and keep working until finish_task.")

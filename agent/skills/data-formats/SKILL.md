@@ -11,9 +11,10 @@ Always confirm with `inspect_folder` / `inspect_dataset` / `fits_header`: names 
   (a stack peaks near 0.0625 before normalisation), `shotsInfo.json` beside the subs, `failed_*` subs = the live
   stack's rejects (graded by analysis, not dropped unseen), `stacked-*.fits` = the scope's own stack (not lights).
   Filters: VIS, Astro (UV/IR cut), Duo-Band (Ha + OIII: dual-band workflow). Calibration library `CALI_FRAME/`
-  (darks by exposure / gain / temperature, flats per filter, bias); the pipeline finds it beside or above the dataset.
+  (darks by exposure / gain / temperature, flats per filter, bias); `inspect_dataset` / `stage_lights` report the
+  masters the scan matched to each group.
   Mount: alt-az or equatorial (both are used) - never assume it: measure the field rotation from the registration
-  (the homographies' rotation per sub, `frames.json` / the `.seq` file). Rotation -> wedges at `-framing=max` edges to crop.
+  (`sequence_report` -> `field_rotation_deg`). Rotation -> wedges at `-framing=max` edges to crop.
   The WIDE camera (`DWARF_RAW_WIDE_...`) is a different sensor and scale: never mix with TELE subs.
 - **Seestar S50 / S30**: `<Target>_sub/` holds the light subs (OSC FITS, GRBG on S50), `<Target>/` the scope's
   `Stacked_*.fit` (already debayered RGB: fine for a quick look, not for processing). LP filter = dual-band-ish
@@ -33,9 +34,9 @@ Always confirm with `inspect_folder` / `inspect_dataset` / `fits_header`: names 
   then combine (skill `narrowband-color`). LRGB: L carries detail, RGB carries colour (`rgbcomp -lum=`).
 
 ## DSLR / mirrorless RAW (CR2, CR3, NEF, ARW, RAF, ORF, RW2, DNG)
-Not read by the pipeline's scanner (FITS only): use Siril. `convert light -out=<work>/process` (inside the RAW
-folder; Siril reads them with LibRaw; keep the CFA for drizzle, or `-debayer`). Then the OSC preprocessing recipe
-(skill `siril-commands`). Darks / flats / biases the same way. RAW headers give exposure and ISO; pixel size and focal
+Not read by the studio's scanner (FITS only), and Siril cannot `cd` into the read-only library: symlink the RAW files
+into a folder of your work area with bash, `cd` there in Siril and `convert light -out=../process` (LibRaw reads
+them; the CFA is kept for drizzle, or `-debayer`). Then the preprocessing procedure (skill `siril-commands`). Darks / flats / biases the same way. RAW headers give exposure and ISO; pixel size and focal
 length usually must be given to `platesolve` (`-focal=`, `-pixelsize=`; look the camera's pixel size up).
 X-Trans (Fuji RAF): `calibrate ... -fix_xtrans`; debayer, no Bayer drizzle.
 
@@ -56,10 +57,11 @@ X-Trans (Fuji RAF): `calibrate ... -fix_xtrans`; debayer, no Bayer drizzle.
 - A flat is judged on its planes: smooth illumination (vignetting, dust) and a sensible level, each plane on its own.
 - `calibrate ... -cfa -equalize_cfa` keeps the mosaic and balances the flat's planes; let Siril do the division.
 
-## Multi-night
-Same target, camera, filter: process together (the pipeline takes several folders joined with ':' as one dataset;
-check `nights` in inspect_dataset). Different rotation per night is fine (registration), different filters are not
-one stack. Different exposure lengths (or gains) of one target: every group is used, each with its own darks
-(`exposure_groups_stacked` in inspect_dataset). `exposure_combine=blend` (default) stacks exposures within 2x of each
-other together and HDR-blends tiers 2x apart (30 s | 60 + 90 s); `joint` puts every exposure in one stack - pair it
-with `stack_weighting=noise` so the longer subs weigh more (wfwhm ignores exposure).
+## Multi-night and mixed exposures
+Same target, camera and filter: one picture. `stage_lights` makes one sequence per night folder and exposure / gain;
+calibrate each with its own dark, `merge` them, register and stack together (`-weight=noise` when exposures differ,
+so the cleaner subs weigh more). Different rotation between nights is fine (registration handles it; crop the
+uneven borders). Different filters are separate stacks, combined as channels or layers (skill `narrowband-color`).
+A target with a very bright core shot at two very different exposures: stack each exposure on its own, then use the
+short stack for the core ("Two developments blended" in `stretching-finishing`, with the two stacks registered to
+each other).

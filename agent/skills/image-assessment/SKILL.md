@@ -1,57 +1,101 @@
 ---
 name: image-assessment
-description: How to judge an astrophoto with your eyes and numbers - the checklist for each stage (stack, linear, stretched, final), which views to take (full frame, 1:1 crops, harsh STF), the image_stats numbers that matter, comparing with survey and published references, and when a picture is finished. Use after every step and before delivering.
+description: Judging a picture the way a critical professional would - the first-glance test, the seven-point standard with what failing looks like, the 1:1 inspection, the side-by-side with a published picture, turning what you see into a ranked list of flaws and the step that fixes each, the checks for each processing stage, and how the numeric tools and quality gates are used. Use after every stage, before every delivery, and whenever the owner rejects a picture.
 ---
 # Judging a picture
 
-Look at **every** product you make. A finished picture passes every check below at full size AND at 1:1.
+You made the picture, so you are its worst judge: you know what is in the data and you see it even when a viewer
+would not. Judge it as a stranger would. **Never write that your picture is good, strong, excellent or "the one".**
+Write what it shows and what is wrong with it.
 
-## Views to take
-1. Full frame (`view_image path=...`): composition, gradients, colour balance, overall levels.
-2. 1:1 crops (`one_to_one=true`): `region=center`, the object's brightest part (find it with objects_in_field or by eye,
-   give `[x0,y0,x1,y1]`), `bottom-right` / `top-left` corners, a bright star. Stars, noise, artefacts live here.
-3. Harsh view of linear data (`stretch=stf linked=false`): exposes gradients, seams, colour casts, walking noise,
-   amp glow, dust donuts that a gentle view hides.
-4. Before / after (`compare_images` with the same region): did the step help everywhere?
-5. Reference (`reference_image source=survey path=<your plate-solved FITS>`): same framing - is that faint arc real?
-   Is that dark lane dust or a gradient-removal hole? Does the object extend further in the survey (you lost it)?
+## 1. The first-glance test (every candidate picture)
 
-## Numeric tools
-| tool | answers |
+`view_image` the full frame. Before measuring anything, answer in one line each:
+1. What is the first thing the eye lands on? (It must be the object. If it is the star field, a bright star, the
+   sky, or nothing - the picture fails.)
+2. Does the object have depth - dark, mid and bright parts, faint outskirts fading into the sky? Or is it a flat
+   patch, thin lines on black, or blown out (bright parts pale / white with no structure)?
+3. What colour is the picture as a whole? (The object's colours must be obvious. "Grey", "dark" or "mostly black
+   with dots" fails.)
+4. How much of the frame is the object? (Under about a third, with nothing else of interest: crop.)
+
+## 2. The standard, point by point
+
+| point | passes when | fails as |
+|---|---|---|
+| Object dominance | brightest, most detailed thing in the frame; seen first | dim object under a blaze of stars; object lost in an empty frame |
+| Depth and tonal range | faint outskirts visible, mid-tones full, bright parts keep structure and colour | bright parts pale or white (blown out); only the bright parts show; everything one brightness |
+| Stars | present across the field, small, round, coloured, not blown | hard white dots dominating; bloated discs; rings; none at all; magenta / green |
+| Sky | dark (about 0.08 - 0.11), neutral, even, fine quiet grain | grey; crushed black; colour cast; gradient; blotches; bands; pattern |
+| Colour | calibrated, rich, varied where the object varies | pale, pink-grey; one flat colour; neon; colour noise in the sky |
+| Detail at 1:1 | fine structure crisp and real; noise low but natural | soft blobs; worms; plastic; ringing; tile seams; invented texture |
+| Composition | object fills the frame as its real extent allows; clean borders | tiny object; stacking edges; lopsided dead space |
+
+## 3. The 1:1 inspection
+
+`view_image one_to_one=true` at: the object's brightest part, its faintest visible edge, a patch of empty sky, a
+bright star, a star-rich corner. At each: what would a critic point at? (noise, softness, rings, halos, colour
+speckle, seams, hot pixels, trails, clipped cores).
+
+## 4. Beside a published picture
+
+`compare_images paths=[<your picture>, <the published reference you looked at before starting>]`. Published pictures differ in style
+and often have far more exposure; you are not matching one. Use it to answer:
+- Is the object in yours as prominent in the frame, and as bright against the sky?
+- Does yours show the same main structures? Which are missing or faint?
+- Are the colours of the same kind (which parts red, blue, teal, yellow)?
+- Are your stars more dominant than theirs?
+Then the survey cut on your own plate solution (`reference_image source=survey path=<solved FITS>`): is every
+structure you show real, and did you lose real faint structure (gradient removal, black point)?
+References are for judging only - nothing is copied from them.
+
+## 5. From what you see to what you do
+
+Write the flaws as a list, worst first, each with the decision that causes it (the table at the end of
+`stretching-finishing` maps looks to causes). Revisit that decision, rebuild from there, and compare with
+the previous version (`compare_images`, same region). Keep the change only if the picture is better at full frame
+**and** not worse at 1:1.
+
+A fix must be visible. If the new version looks the same as the old one at full frame, it is the same picture:
+change the method or the step, not the third decimal.
+
+**It is finished when** every point of the standard passes, or each one that does not is limited by the data and
+you can show that (a measurement, or the same limit visible in the stack). Then deliver, and name the limits.
+
+## The numeric tools - what each is for
+
+| tool | use it to |
 |---|---|
-| `image_stats` | levels, clipping per channel, sky level / noise / colour ratios, 5 x 5 gradient grid, stars summary |
-| `histogram` | the sky peak and width per channel (black point, GHS SP), clipping at 0 / white, channel peak spread (cast) |
-| `background_map` | the gradient: direction and size (in % of sky and noise sigmas) and what a plane cannot explain |
-| `star_analysis` | FWHM / elongation over a 3 x 3 grid, saturated stars, star colours (spread, washed-out, off-locus), rings / halos |
-| `diff_images` | before vs after a step: signal removed (and whether it was the object's), star flux kept, FWHM, noise; residual map |
-| `quality_report` | the finished picture against the studio's finishing gates, each with a hint (stretched images only) |
+| `image_stats` | sky level / noise / colour ratios, clipping, the `levels` block that sets the stretch, gradient grid, star summary |
+| `histogram` | per-channel sky peak and width, clipping at both ends, channel misalignment (colour cast) |
+| `background_map` | size and direction of a gradient, before and after removal |
+| `star_analysis` | FWHM and elongation over the field, saturated stars, star colours, rings |
+| `diff_images` | what a step removed or added: signal lost, star flux kept, noise change |
+| `sequence_report` | per-sub quality before stacking |
+| `quality_report` | a checklist of gates on a finished picture - pointers to look at, see below |
 
-## Numbers (image_stats)
-- `sky.colour_ratio_R_over_G`, `B_over_G` ~ 1.00 (+-0.05) after colour calibration (broadband).
-- `gradient.span_in_noise_sigmas` < ~2 on linear data after gradient removal; `brightest` / `darkest` positions tell
-  the direction of what is left.
-- `channels_stats.*.black_clipped_pct` ~ 0 (sky must not be crushed); `white_clipped_pct` small (only star cores).
-- Stretched: `sky.median` (= luminance sky) 0.08-0.12.
-- `stars.fwhm_px_median` should drop after deconvolution, never rise; `elongation_median` < 1.2 (centre and corners:
-  corners much worse = tilt / curvature; everywhere = tracking / wind); `saturated_fraction` small.
+Numbers confirm or explain what the eye sees. They do not decide that a picture is finished, and a picture that
+"passes" while failing the first-glance test is a failed picture.
 
-## Checklist by stage
-**Stack**: round stars everywhere; no double stars (registration); no satellite / plane trails (rejection);
-no hot / cold pixel worms (calibration, cosmetic correction); no colour mottle in the dark sky; no banding; edges
-cropped (pipeline auto-crop) and no rotation wedges left.
-**Linear restored**: flat neutral background; nebula / galaxy halo intact (compare with the stack and the survey);
-no dark moats; stars tighter, no rings; colour calibrated; noise lower without smearing.
-**Stretched / final**: sky 0.08-0.12, neutral, smooth at 1:1 but not plastic; object structure visible from core to
-faint outskirts, core not blown; colours plausible for the object and data (Ha red, OIII teal, reflection blue,
-galaxy cores yellowish, arms blue with pink HII regions); star field natural (varied colours, small, not dominating),
-no halos, no clipped-white blobs; no artefacts (seams, tile edges from AI tools, ringing, posterisation, JPEG blocks).
+**Quality gates** (`quality_report`): read every failed gate, look at the picture for what it describes, and fix it
+if you see it. If you do not see it, note it and move on. One attempt per gate. Do not rework the picture to move a
+gate: that is how hours go into making the picture worse. Star-colour gates in particular read sampling noise on
+undersampled stars; they are not a reason to alter star colour or brightness.
 
-## Comparing with published images
-Use them to judge what is achievable and how the object usually looks (structure, colour distribution) - your data
-sets the limit: a 1-hour smart-telescope stack will not show what a 40-hour observatory image shows, and must not be
-pushed until noise dominates. Accuracy beats drama: never invent structure the survey does not show.
+## Checks by stage
 
-## When it is finished
-`quality_report` passes (or every remaining failure is explained by the data, with the measurement), every visual
-check passes, the last change made no visible improvement at 1:1, and you can name what limits the picture
-(integration time / noise, sky gradients, optics). Then deliver - and say those limits in the summary.
+**Subs**: stars round? clouds? gradient? Anything odd in one night?
+**Stack**: `stretch=stf` full frame, 1:1 centre and corners. Round single stars everywhere; no trails, hot
+pixel streaks, banding, colour mottle; borders show the coverage to crop.
+**Linear**: `stretch=stf`. Sky flat and neutral; the object's faint outskirts still there (against the
+stack and the survey); stars tighter, no dark rings; noise lower with grain left; no seams.
+**Starless / stars**: no holes or smears where stars were; nebula untouched; stars on black.
+**Developed**: after each operation, the brightest part of the object at 1:1 (structure and colour, never a pale
+blown-out patch) and the sky; then Sections 1 - 4 here on the finished picture.
+
+## When the owner rejects a picture
+
+The owner is looking at the picture and it fails the standard. Run Sections 1, 2 and 4 again as if seeing it for the
+first time, and expect to find the failure in object dominance, depth, stars or colour - those are what a viewer
+sees first. Rebuild from the step that causes it with a clearly different development. Show old and new side by side.
+Do not send the same picture with small changes, and do not explain why the rejected picture was reasonable.

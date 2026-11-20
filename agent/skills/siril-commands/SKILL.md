@@ -1,134 +1,173 @@
 ---
 name: siril-commands
-description: Siril 1.4 headless scripting reference for siril_run - exact command syntax, sequences and prefixes, preprocessing / registration / stacking / colour / stretch / pixel math recipes, and the pitfalls measured in this studio. Read before writing any Siril script.
+description: Operating Siril 1.4 CLI in this studio - the session and script tools, how preprocessing is done here (stage_lights, calibrate, merge, register, sequence_report, select, seqapplyreg with Bayer drizzle or demosaic, stack) with the decisions that are yours at each point, sequence naming, the linear single-image commands (crop, plate solve, background, SPCC), pixel math, saving, and the facts and pitfalls measured on this Siril. Mechanics and facts, not a fixed chain. Read before preprocessing and before writing any Siril script.
 ---
-# Operating Siril 1.4 CLI (siril / siril_run)
+# Operating Siril 1.4 CLI
 
-Two ways to run commands:
-- `siril` - a live siril-cli session (pipe mode): `commands=[...]` run in order with their status and log; the image,
-  folder, sequence and settings stay between calls; `view=true` shows the image in memory. Every successful command is
-  appended to `work/scripts/siril-session.ssf`. Use it for nearly everything, step by step, looking as you go.
-- `siril_run` - one whole script through the server's job queue (shown in the Jobs tab, cancellable there): for a long
-  batch stage (calibrate + register + stack of hundreds of subs) you start and then wait on with `wait_job`.
+- `siril` - the live session: `commands=[...]` run in order; image, folder and sequence persist between calls;
+  `view=true` shows the image in memory; `cwd=` sets the folder. Use it for single-image work, step by step.
+- `siril_run` - one script through the job queue: for long batch stages (calibrate / register / drizzle / stack of
+  hundreds of subs). Start it, then `wait_job`.
+- Exact syntax of every command: `reference/siril-commands-1.4.md` (grep `^## <command>`). `help <command>` prints it too.
 
-Verbatim syntax of every command: `reference/siril-commands-1.4.md` in the workspace (grep it). In a script,
-`help <command>` prints Siril's own usage into the log. Docs: https://siril.readthedocs.io/en/stable/Commands.html
+## Rules of the tool (each one cost hours when ignored)
 
-## Script basics
-- Siril scripts and the session take Siril commands only: there is no `mkdir`, `ls`, `cp`, `rm` or `mv` ("Unknown command" ends
-  the script). Create or move folders and files with bash first; Siril's own commands create their output files.
-- One command per line; `#` comments. `siril_run` adds `requires 1.4.0`, `setext fit`, `set32bits` unless present;
-  a new `siril` session starts with Siril's defaults (`set32bits` / `setext` yourself when it matters).
-  Want `.fits` files? put `setext fits` in the script. Want 16-bit outputs? `set16bits`.
-- The working folder is the task work folder unless `cwd` is given. `cd <dir>` changes it; quote paths with spaces:
-  `cd "/data/images/My Target"`. Paths inside commands are relative to the current folder.
-- `load img` / `save img` work on ONE image in memory (extension from `setext`); commands without a sequence name
-  act on it. Sequence commands take a sequence name (`light` for `light_00001.fit ...`, written `light.seq`).
-- Each processing step writes a new sequence with a prefix: `calibrate` -> `pp_`, `register ... ` / `seqapplyreg`
-  -> `r_`, `seqsubsky` -> `bkg_`, `seqextract_HaOIII` -> `Ha_` / `OIII_`, `seqfixbanding` -> `unband_`.
-- A failing `pyscript` does NOT fail the Siril script: check the log for the script's own success line.
-- Siril needs write access to the cwd; the library (/data/images) is read-only: `link`/`convert` FROM the library
-  with `-out=` into your work folder:
-  ```
-  cd "/data/images/SESSION"
-  link light -out="/data/output/agent/tasks/<id>/work/lights"
-  cd "/data/output/agent/tasks/<id>/work/lights"
-  ```
-  `link` symlinks FITS (fast, no copy); `convert` copies and converts RAW (CR2/NEF/ARW...), TIFF, FITS with
-  odd layouts; `convert light -debayer` debayers on the way (not for drizzle).
+- Siril scripts hold Siril commands only: no `mkdir`, `ls`, `cp`, `rm`, `mv`. Do file handling with `bash` first.
+- **Siril cannot `cd` into the read-only library**, so `link` / `convert` cannot be run there. Use `stage_lights`.
+- File and sequence names: letters, digits, `_`, `-`. **No dots** in a base name (`load s_0.5` fails).
+- Extension: sessions and scripts here run `setext fit`. A file named `.fits` is opened by giving its full name
+  (`load stack.fits`); masters are simplest linked as `.fit` (`stage_lights masters={...}`).
+- A sequence is named by its base name without the trailing `_` and without `.seq`: files `pp_n1_00001.fit` are the
+  sequence `pp_n1`.
+- `register` rewrites the selection: do `unselect` **after** the final `register`, before `seqapplyreg`.
+- `seqapplyreg -drizzle` writes its weight files into `drizztmp/`: `stack` needs them. Delete `drizztmp/` and the
+  `r_` frames only after the stack is saved and checked.
+- Drizzled frames at scale 2 are 4x the size (and RGB): check free space (`bash: df -h <work>`) against
+  subs x frame size before `seqapplyreg`; `status` shows the volume.
+- A failing `pyscript` does not fail the Siril script: read the log for the script's own success line.
+- `pm` (pixel math) needs all images the same size **and channel count**; it reads images by name from the current
+  folder and leaves the result in memory - `save` it next.
+- `platesolve` may flip the image to sky orientation ("Flipping image" in the log). Solve once, early (right after
+  the crop), and derive every later file from the solved one, so all files share one orientation. Never compare or
+  combine a file from before the solve with one from after.
+- `platesolve` with explicit centre coordinates is rejected by this build: the centre comes from the header; pass
+  only `-focal=` / `-pixelsize=` when the header lacks them.
 
-## Preprocessing (OSC, the official OSC_Preprocessing scripts)
+## Preprocessing: the mechanics (verified on this studio's Siril 1.4.4) and the decisions
+
+The commands below are how each operation is done here. Which subs, which rejection, which weighting, drizzle or
+demosaic, which scale, and whether banding or per-sub background correction is needed are **your decisions from
+the data** (`sequence_report`, looking at subs, the stack you get).
+
+### 1. Stage the subs
+`stage_lights folder=<dataset> masters={"dark_a": "<master dark path>", "flat_a": "<master flat path>"}`
+-> symlinks `n1_00001.fit ...` (one sequence per night folder and exposure / gain) into `<work>/process`, and the
+masters as `dark_a.fit` ... beside them. The result lists each sequence with its exposure, gain, temperature and the
+masters the scan matched (`inspect_dataset` -> `calibration` has the same paths). No `link`, no copying.
+
+Masters: each sequence is calibrated with a dark of **its own exposure and gain** (nearest temperature) and the flat
+of **its filter and optical train**. Never `-bias` together with `-dark` on the lights. A master may be given by its
+full path with its extension (`-dark=/data/images/.../dark_x.fits`); linking it with `masters=` only shortens the line.
+
+**The flat must have its bias removed.** A library flat is usually a raw flat (the scan then also reports a `bias`
+for it). Calibrate it once, and use the result as the flat:
 ```
-# masters (each folder holds the raw frames)
-cd biases ; link bias -out=../process ; cd ../process ; stack bias rej 3 3 -nonorm -out=../masters/bias_stacked
-cd ../flats ; link flat -out=../process ; cd ../process
-calibrate flat -bias=../masters/bias_stacked
-stack pp_flat rej 3 3 -norm=mul -out=../masters/pp_flat_stacked
-cd ../darks ; link dark -out=../process ; cd ../process ; stack dark rej 3 3 -nonorm -out=../masters/dark_stacked
-# lights
-cd ../lights ; link light -out=../process ; cd ../process
-calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark 3 3 -cfa -equalize_cfa
-register pp_light -2pass -transf=homography -minpairs=10 -maxstars=2000
-seqapplyreg pp_light -framing=max -drizzle -scale=1 -pixfrac=1 -kernel=square
-stack r_pp_light rej w 3 3 -norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm -out=result
+calibrate_single <flat path> -bias=<bias path> -prefix=cal_          # writes cal_<flat name>.fit in the cwd
 ```
-- Never pass `-bias` together with `-dark` (bias subtracted twice). No darks: `-cc=bpm` with a bad-pixel map, or
-  rely on rejection + `find_cosme`.
-- Demosaic route instead of Bayer drizzle: `calibrate light ... -debayer`, then `register pp_light -2pass ...`,
-  `seqapplyreg pp_light -framing=max -interp=lanczos4` (or `register` without `-2pass` writes r_ directly).
-- Mono: no `-cfa/-debayer`; one sequence per filter, each registered to the same reference (register all filters as
-  one merged sequence or register each and align the stacks with `register` on the stacks), then `rgbcomp`.
-- Frame selection: `seqapplyreg ... -filter-wfwhm=90%` (keep the best 90 %), `-filter-round=2.5k` (k = sigmas).
-  Or `select` / `unselect seq from to` (1-based) then `-filter-included`.
-- Multi-night: link each night into the same process folder with distinct names then `merge seqA seqB all`.
-- Per-frame gradient (measured field rotation, gradients that change between subs): `seqsubsky pp_light 1` before
-  registration (prefix `bkg_`).
-- CMOS banding: `seqfixbanding seq 1 1` (on CFA data split planes first: `seqsplit_cfa`, then per plane, `seqmerge_cfa`).
-- Stack rejection letters: `w` winsorized (default), `s` sigma, `a` MAD, `l` linear fit, `p` percentile (fractions),
-  `g` GESDT (buggy before 1.4.5: avoid), `n` none, `m` median; `rej w 3 3`. Weights: `-weight=wfwhm|nbstars|noise|nbstack`.
-  More than ~1000 frames: `-fastnorm`. Mosaic canvas: `-maximize -overlap_norm -feather=<px>`.
-- Large sequences: `setmem 0.6` lowers Siril's memory share; FITS cubes (`-fitseq`) reduce file counts.
+A flat used with its bias pedestal still in it under-corrects vignetting and dust: a gradient and rings in every stack. Raw calibration frames instead of masters:
+stack them first (`stack dark rej 3 3 -nonorm -out=dark_a`; flats: `calibrate flat -bias=<bias>` then
+`stack pp_flat rej 3 3 -norm=mul -out=flat_a`).
 
-## Sequence naming (what each command writes - measured on Siril 1.4.4)
-A sequence is named by its base name (`pp_light_` for `pp_light_00001.fit`...; commands take the base, never `.seq`).
-| command | output sequence |
+### 2. Calibrate, merge, register (`siril_run`, cwd = `<work>/process`)
+```
+setmem 0.6
+calibrate_single <flat path> -bias=<bias path> -prefix=cal_
+calibrate n1 -dark=<dark for n1> -flat=cal_<flat name> -cc=dark 3 3 -cfa -equalize_cfa
+calibrate n2 -dark=<dark for n2> -flat=cal_<flat name> -cc=dark 3 3 -cfa -equalize_cfa
+merge pp_n1 pp_n2 all
+register all -2pass -transf=homography -minpairs=10 -maxstars=2000
+```
+- `-cfa -equalize_cfa`: keep the Bayer mosaic (needed for Bayer drizzle). Demosaic route: `-debayer` instead of `-cfa
+  -equalize_cfa`. Mono camera: neither. No darks: `-cc=bpm <map>` or leave hot pixels to rejection.
+- One night only: skip `merge` and register `pp_n1`.
+- `register -2pass` computes the transforms and picks the reference; it writes no images.
+- Sensor row banding seen in the subs: `seqsplit_cfa pp_n1` -> `seqfixbanding CFA0_pp_n1 1 1` (each of the four
+  planes) -> `seqmerge_cfa unband_CFA0_pp_n1 unband_CFA1_pp_n1 unband_CFA2_pp_n1 unband_CFA3_pp_n1 <pattern>`.
+- Sky gradient that changes from sub to sub (measured field rotation, moving light): `seqsubsky <seq> 1` before
+  registering (on CFA data per plane, as for banding).
+
+### 3. Measure and choose the subs
+`sequence_report seq=<work>/process/all groups={"n1": [1, 166], "n2": [167, 245]}` -> per-sub FWHM, roundness,
+background, star count, registration, rotation; the subs that stand out; each night's distribution.
+- Look at two or three of the flagged subs (`view_image` on `pp_..._000NN.fit`) before dropping them.
+- Drop: not registered, trailed (roundness far below the night's), clouded (few stars + bright sky), far softer
+  than their night. Keep a whole night that is merely brighter or a little softer: weighting handles it.
+- `unselect all <index> <index>` for each dropped sub (1-based index from the report; a range is `from to`).
+- Say how many subs and how much integration each night keeps.
+
+### 4. Apply the registration and stack (`siril_run`)
+Bayer drizzle (CFA sequences):
+```
+seqapplyreg all -framing=max -drizzle -scale=1 -pixfrac=1 -kernel=square -filter-included
+stack r_all rej w 4 3 -norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm -out=../stack
+```
+Demosaiced / mono sequences: `seqapplyreg all -framing=max -interp=lanczos4 -filter-included`, same `stack`.
+- Result: `<work>/stack.fit`. Mixed exposures: `-weight=noise`. More than ~1000 subs: add `-fastnorm`.
+- Rejection is a choice: `rej w <low> <high>` winsorized sigma (4 3 is what the studio's own stacks use; a lower
+  high limit removes more trails and more signal), `s` sigma, `a` MAD, `l` linear fit, `m` median, `n` none. Look
+  at the stack for surviving trails and at the rejection percentages in the log. Avoid `g` (GESDT) on this version.
+- Weighting is a choice: `-weight=wfwhm` (sharpness), `noise` (cleaner subs count more - mixed exposures or sky
+  brightness), `nbstars`, or none.
+- "different image sizes but no registration data" after `-framing=max`: re-apply with `-framing=current`.
+
+### Drizzle or demosaic, and the scale
+- **Bayer drizzle at scale 1** (above) is the standard for dithered OSC data: true colour at every pixel, no
+  demosaic interpolation. Needs dithering between subs (shifts in `sequence_report`) and ~30+ subs.
+- **Scale 2** (`-scale=2 -pixfrac=0.7`) when the stars are undersampled (FWHM under ~2.5 px in `sequence_report`),
+  the subs are dithered, and there are many of them (about 100 or more): it recovers sampling, at the price of
+  noise per pixel and 4x the disk and time. A smaller `pixfrac` (0.5 - 0.7) is what buys the resolution and what
+  costs the noise; with `pixfrac=1` scale 2 only enlarges. Fewer subs or coarse dithering: stay at scale 1.
+- When the user asks for drizzle, use it and state the scale and pixfrac you chose and why.
+- Few subs, no dithering, or X-Trans: demosaic (`calibrate ... -debayer`).
+
+## Linear single-image work (`siril` session, cwd = `<work>`)
+The commands every restoration uses; what else it needs (gradient model, deconvolution, noise reduction, star
+separation) and with which tool is chosen per image - skill `external-tools`. Save a new file after each step.
+```
+load stack
+crop <x> <y> <w> <h>                 # cut the uneven borders; x, y = top-left corner as view_image shows it
+save l1_crop
+platesolve -force                    # [-focal= -pixelsize=] when the header lacks them
+save l2_solved
+spcc "-oscsensor=<database name>" "-oscfilter=<database name>" "-whiteref=Average Spiral Galaxy"
+```
+Order that matters: the plate solve early (it may flip the image; everything after shares its orientation); a
+gradient removed before colour calibration (a gradient biases it); an aberration-only correction, if used, before
+colour calibration; deconvolution after it; star separation last.
+- Crop box: the largest rectangle with full coverage. Find it by viewing the stack with `stretch=stf` (edges with
+  fewer subs are noisier / darker) and check all four borders after the crop.
+- `subsky <degree>` (1 - 4) is the polynomial model: degree 1 for a plain tilt; higher degrees ring on real fields.
+  `-tolerance` lower (0.5) keeps samples off faint nebula; samples on the object remove the object.
+- SPCC: an argument with spaces is quoted **whole** (`"-whiteref=Average Spiral Galaxy"`). Names must match Siril's
+  database exactly: `spcc_list oscsensor`, `spcc_list oscfilter`. The sensor comes from the headers
+  (`inspect_dataset` -> `sensor_for_spcc`); if they do not identify it, use `pcc` and say so. Dual-band filters:
+  skill `narrowband-color` (narrowband mode; "imprecise solution" in its log is usual there - check the star
+  colours instead). SPCC needs the plate solution in the loaded image.
+- A linear dual-band image viewed as plain RGB looks green / teal (the oxygen line sits in G and B). That is not a
+  calibration fault and not something to correct: the palette step of the development deals with it. Judge the
+  calibration by the sky (neutral) and the stars (`star_analysis`: not green, a natural spread).
+- SPCC gains can push values above 1: fine in 32-bit, but tools that expect [0, 1] rescale - check `image_stats`
+  max and, if above 1, `pm "$l5_spcc$ / <max>"` before the next tool.
+- Star separation: candidates in `external-tools`. Siril's own `starnet -stretch` works here on linear data.
+
+## Pixel math, channels, saving
+- `pm "<expression>"` with images as `$name$`: `+ - * /`, `~x` = 1 - x, `min() max() iif(cond, a, b) mtf(m, x) abs()`,
+  statistics `med($x$) mean($x$)`. Blend through a mask: `pm "$a$ * $m$ + $b$ * (1 - $m$)"`. Screen:
+  `pm "~(~$a$ * ~$b$)"`.
+- `split r g b` (writes three mono files), `rgbcomp r g b -out=name`, `rgbcomp -lum=L rgb -out=name`.
+- `linear_match <reference> 0 1` fits the loaded image's levels to a reference (mono channel balancing).
+- Smoothing a mask: `gauss <sigma px>`. Negative: `neg`. Resize: `resample <factor> -interp=lanczos4`.
+- Saving: `save name` (32-bit FITS, your working format). Deliver through `save_output` from the FITS; Siril's
+  `savetif name -astro` / `savejpg name 95` only when a script needs the file itself.
+
+## Sequence naming (what each command writes)
+| command | output |
 |---|---|
-| `link light -out=DIR` | `light_` in DIR (files `light_00001.fit` ...); `link` / `convert` read the files of the current folder |
-| `calibrate light ...` | `pp_light_` (`-prefix=` changes `pp_`) |
-| `register seq ...` (no `-2pass`) / `seqapplyreg seq` | `r_seq` |
+| `stage_lights` | `n1_00001.fit ...` = sequence `n1` |
+| `calibrate n1 ...` | `pp_n1` (`-prefix=` changes `pp_`) |
+| `merge a b out` | `out` |
+| `register seq -2pass` | transforms only, in `seq_.seq` |
+| `seqapplyreg seq ...` | `r_seq` (+ `drizztmp/` with `-drizzle`) |
 | `seqsubsky seq 1` | `bkg_seq` |
+| `seqsplit_cfa seq` | `CFA0_seq` ... `CFA3_seq` |
 | `seqfixbanding seq a s` | `unband_seq` |
-| `seqsplit_cfa seq` | `CFA0_seq` `CFA1_seq` `CFA2_seq` `CFA3_seq` (the Bayer planes in reading order) |
-| `seqmerge_cfa p0 p1 p2 p3 RGGB` | `mCFA_p0` (e.g. `mCFA_unband_CFA0_seq`) |
+| `seqmerge_cfa p0 p1 p2 p3 RGGB` | `mCFA_p0` |
 | `seqextract_HaOIII seq` | `Ha_seq`, `OIII_seq` |
-| `merge a b c out` | `out` |
 | `stack seq ... -out=name` | `name.fit` |
-The pipeline's own scripts under any session's `process/scripts/*.ssf` show these chains working (banding: split ->
-fixbanding per plane -> merge_cfa; per-frame background: split -> seqsubsky per plane -> merge_cfa).
 
-## Single image (linear)
-```
-load result
-crop 40 40 3800 2100                 # x y w h: cut stacking edges (verify the cut with view_image)
-subsky -rbf -samples=20 -tolerance=1.0 -smooth=0.5     # or: subsky 2 (polynomial degree 1-4)
-platesolve -force                    # header RA/DEC + FOCALLEN/XPIXSZ; -focal= -pixelsize= if missing
-spcc "-oscsensor=Sony IMX585" "-oscfilter=UV/IR Block" "-whiteref=Average Spiral Galaxy"
-#   dual-band OSC: spcc -oscsensor=... -narrowband -rwl=656.28 -rbw=12 -gwl=500.7 -gbw=12 -bwl=500.7 -bbw=12
-#   no sensor in the database: pcc (photometric, needs plate solution)
-makepsf stars ; rl -iters=10 -alpha=3000 -tv                   # Siril deconvolution (gentle; watch for rings)
-denoise -mod=0.5                                               # Siril NL-Bayes; -vst for low-photon data
-save linear
-```
-- Arguments containing spaces are quoted WHOLE: `"-whiteref=Average Spiral Galaxy"`, never `-whiteref="Average ..."`.
-- SPCC names must match Siril's database exactly (the pipeline's `spcc_sensor` / `spcc_filter` options list them; the
-  database is `~/.local/share/siril-spcc-database`). Plate solving must succeed first.
-- `starnet` needs StarNet installed (status): `starnet -stretch` on linear data writes `starless_<name>` and
-  `starmask_<name>` (stars = original - starless unless -nostarmask). Prefer `run_tool tool=starnet|sxt`.
-
-## Stretch and finish (non-linear)
-- `autostretch -linked` (quick STF-like, good for a first look, rarely final).
-- GHS: `ght -D=2.5 -B=0 -SP=<sky median> -LP=0 -HP=1 -clipmode=clip -human`. D = stretch amount (0-10), B = local
-  intensity (focus of contrast; >0 concentrates contrast near SP), SP = symmetry point (set at or just below the sky
-  peak), LP/HP protect shadows/highlights. Repeat with smaller D to refine. `-even` / `-independent` / `-human`
-  colour models; `-sat` stretches saturation instead. `invght` inverts.
-- `asinh -human 50 0` (stretch, offset), `modasinh -D= -LP= -SP= -HP=`, `mtf low mid high`, `linstretch -BP=`.
-- Black point: `linstretch -BP=<value>` or `mtf <bp> 0.5 1`. Saturation: `satu 0.3 0` (amount, background factor).
-- Green cast (OSC broadband): `rmgreen 0 1` (type 0 average neutral, amount). Not on dual-band HOO with OIII in G.
-- Local contrast: `clahe 2.0 8` (clip limit, tile size) - blend lightly (pixel math). Sharpen: `unsharp 1.5 0.3`.
-- Purple/blue star halos: `unpurple -starmask -blue=0.5 -thresh=0.2`.
-- Pixel math (images by name, loaded from cwd): `pm "$starless$ + $stars$ * 0.8"`, screen blend
-  `pm "~(~$starless$ * ~$stars$)"`, functions: `iif()`, `min()`, `max()`, `mtf(m, x)`, `adev()`, `med($img$)` ...
-  `pm` writes the result into memory: `save` it next.
-- Channels: `split r g b` / `rgbcomp r g b -out=rgb`; LRGB: `rgbcomp -lum=L rgb -out=lrgb`.
-- Outputs: `savetif name -astro` (16-bit unless set32bits; -astro keeps the FITS orientation),
-  `savejpg name 95`, `savepng name`. Prefer delivering via `save_output` from a FITS / TIFF.
-
-## Pitfalls measured here
-- `platesolve` with explicit centre coordinates is rejected by Siril 1.4.4 (every format): give the centre through
-  the header (RA/DEC) and pass only `-focal=` / `-pixelsize=`.
-- `-framing=max` on undithered frames can produce "different image sizes but no registration data, cannot stack":
-  re-apply with `-framing=current` (same grid).
-- Siril stores FITS bottom-up (ROWORDER BOTTOM-UP) while `view_image` shows them top-down like every viewer: a `crop`
-  rectangle measured on the view may be mirrored vertically in Siril's coordinates - check the result after cropping.
-- Values above 1 after SPCC (gains) are legal in 32-bit; tools that expect [0, 1] rescale silently - normalise first.
-- Seestar S50 Pro bins 2x2 in some sessions: mixed binning in one dataset -> register at the finest grid.
+## Other inputs
+- DSLR / mirrorless RAW, TIFF, odd FITS: copy or link the files into a work folder with `bash`, then
+  `convert light -out=../process` there (add `-debayer` for the demosaic route).
+- Mono filters: one sequence per filter through the same steps; register the per-filter stacks to each other
+  (copy them into a folder as `f_00001.fit ...`, `register f -2pass`, `seqapplyreg f -framing=min`), then combine
+  (skill `narrowband-color`).

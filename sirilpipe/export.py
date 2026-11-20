@@ -107,7 +107,8 @@ def write_outputs(session_dir: str, img: np.ndarray, *, meta: dict, params_full:
                          compression="zlib", description=desc)
         files["tif"] = base + ".tif"
     with open(base + ".json", "w", encoding="utf-8") as f:
-        json.dump({"params": params_full, "linear_info": linear_info, "meta": meta, "ignored_params": ignored or []},
+        json.dump({"params": params_full, "linear_info": linear_info, "meta": meta, "ignored_params": ignored or [],
+                   "export_opts": {"quality": int(quality), "upscale": float(upscale or 1.0), "tiff": bool(tiff)}},
                   f, indent=1, default=_json_default)
     files["json"] = base + ".json"
     files["size"] = [int(img.shape[1]), int(img.shape[0])]

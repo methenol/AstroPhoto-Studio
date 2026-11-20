@@ -4,8 +4,13 @@ description: Using reference imagery to check your processing - survey cutouts m
 ---
 # Reference imagery
 
+Two uses: **before you start**, a published picture shows what the object looks like when done well - keep
+its path, your picture is judged beside it at the end; **while you work**, a survey cut on your own plate solution
+tells real structure from artefact.
+
 ## Get one matched to your image
-1. Your image must be plate-solved: the pipeline's `stack.fits` is (stack job); any other FITS: `plate_solve path=...`.
+1. Your image must be plate-solved: your `l2_solved.fit` and every file derived from it are; any other
+   FITS: `plate_solve path=...`.
 2. `reference_image source=survey path=<solved FITS> survey=dss2_color` - cut on the same WCS: same centre, scale,
    rotation, framing, displayed top-down like `view_image` shows your file. Then
    `compare_images paths=[<your image>, <saved reference jpg>]` (same region names work on both).

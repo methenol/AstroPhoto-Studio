@@ -339,6 +339,8 @@ def inspect_dataset(ctx, folder: str):
 def fits_header(ctx, path: str, hdu: int = 0):
     from astropy.io import fits
     p = resolve(ctx, path)
+    if os.path.isdir(p):
+        raise ToolError(f"{p} is a folder: give one FITS file in it (inspect_folder lists them)")
     with fits.open(p, memmap=False, lazy_load_hdus=True) as hdul:
         hdul.readall()
         if hdu >= len(hdul):
@@ -347,6 +349,157 @@ def fits_header(ctx, path: str, hdu: int = 0):
         nax = int(h.get("NAXIS", 0))
         shape = [int(h.get(f"NAXIS{i}", 0)) for i in range(nax, 0, -1)] if nax else None
     return {"path": p, "hdus": len(hdul), "shape": list(shape) if shape else None, "header": h.tostring(sep="\n", padding=False)[:20000]}
+
+
+@tool("stage_lights", """
+Make Siril sequences of a dataset's light subs in a writable folder, ready for `calibrate` - no copying. Siril cannot
+`cd` into the read-only library and `link` needs to, so this tool symlinks every light sub of the scan (the subs
+inspect_dataset counts: device-rejected `failed_*` subs included, telescope-made stacks and calibration frames left
+out) as `<name>_00001.fit ...` into `out` (default <work>/process). One sequence per night folder and exposure / gain
+group (each needs its own master dark), named <prefix>1, <prefix>2 ... in time order. Returns every sequence with its
+subs, exposure, gain, sensor temperature, and the calibration masters the scan matched. `masters` also links master
+files beside them as `<key>.fit` (Siril opens them by that name: `-dark=<key>`). After this: `siril cwd=<out>` then
+`calibrate <name> ...` directly (the sequence is found without `link` / `convert`).""",
+      {"folder": {"type": "string"}, "out": {"type": "string"}, "prefix": {"type": "string", "maxLength": 12},
+       "masters": {"type": "object"}}, required=("folder",))
+def stage_lights(ctx, folder: str, out: str | None = None, prefix: str = "n", masters: dict | None = None):
+    s = _scanned(ctx, folder)
+    fs = s.fs
+    dst = writable(ctx, out or os.path.join(ctx.work_dir, "process"))
+    os.makedirs(dst, exist_ok=True)
+    prefix = re.sub(r"[^A-Za-z0-9]+", "", prefix or "n") or "n"
+    groups: dict[tuple, list] = {}
+    for f in sorted(fs.all_frames, key=lambda f: f.timestamp):
+        groups.setdefault((f.folder, round(float(f.exptime), 3), round(float(f.gain), 2), f.width, f.height), []).append(f)
+    seqs = []
+    for i, (key, frames) in enumerate(sorted(groups.items(), key=lambda kv: kv[1][0].timestamp), 1):
+        name = f"{prefix}{i}"
+        for old in glob.glob(os.path.join(dst, f"{name}_[0-9][0-9][0-9][0-9][0-9].fit")) + glob.glob(os.path.join(dst, f"{name}_.seq")):
+            if os.path.islink(old) or old.endswith(".seq"):
+                os.remove(old)
+            else:
+                raise ToolError(f"{old} exists and is not a link made by this tool: choose another prefix or out folder")
+        for k, f in enumerate(frames, 1):
+            os.symlink(f.path, os.path.join(dst, f"{name}_{k:05d}.fit"))
+        temps = [f.temp for f in frames if f.temp is not None]
+        seqs.append({"sequence": name, "subs": len(frames), "night_folder": key[0], "exptime_s": key[1], "gain": key[2], "size": [key[3], key[4]],
+                     "bayer": frames[0].bayer or "mono / debayered", "filter": frames[0].filter,
+                     "sensor_temp_c_median": round(float(np.median(temps)), 1) if temps else None,
+                     "integration_min": round(sum(f.exptime for f in frames) / 60, 1),
+                     "device_rejected_subs": sum(1 for f in frames if f.device_rejected),
+                     "first": frames[0].date_obs[:19], "last": frames[-1].date_obs[:19]})
+    linked = {}
+    for key, path in (masters or {}).items():
+        src = resolve(ctx, str(path))
+        k = re.sub(r"[^A-Za-z0-9_-]+", "_", str(key))
+        m = os.path.join(dst, k + ".fit")
+        if os.path.islink(m):
+            os.remove(m)
+        elif os.path.exists(m):
+            raise ToolError(f"{m} exists: choose another master name")
+        os.symlink(src, m)
+        linked[k] = src
+    out_d = {"cwd": dst, "sequences": seqs, "total_subs": sum(q["subs"] for q in seqs), "masters_linked": linked,
+             "next": ("siril cwd=<cwd>: calibrate each sequence with ITS OWN matching dark (same exposure and gain, nearest temperature) and the "
+                      "flat of its filter; then merge the pp_ sequences and register (skill siril-commands)")}
+    if s.calib_report:
+        out_d["calibration_matched_by_scan"] = {k: s.calib_report.get(k) for k in ("summary", "dark", "flat", "bias", "notes") if s.calib_report.get(k)}
+    return out_d
+
+
+_SEQ_METRICS = ("fwhm_px", "wfwhm_px", "roundness", "background", "stars")
+
+
+@tool("sequence_report", """
+Read a registered Siril sequence's .seq file (after `register`): per sub FWHM, weighted FWHM, roundness, background
+level, star count, shift and rotation against the reference, and whether it is registered / selected - with the
+distribution of each metric (overall and per group), the subs that stand out (soft, trailed, bright sky, few stars,
+not registered) and the field rotation over the session. Use it to choose the subs before `seqapplyreg`:
+`unselect <seq> <from> <to>` takes the 1-based index given here. groups: {"n1": [1, 166], "n2": [167, 245]} (index
+ranges of the merged nights) reports each night separately.""",
+      {"seq": {"type": "string"}, "groups": {"type": "object"}, "list": {"type": "string", "enum": ["outliers", "all", "none"]}},
+      required=("seq",))
+def sequence_report(ctx, seq: str, groups: dict | None = None, list: str = "outliers"):
+    p = resolve(ctx, seq, must_exist=False)
+    cands = [p, p + ".seq", p + "_.seq", p.rstrip("_") + "_.seq"]
+    path = next((c for c in cands if os.path.isfile(c) and c.endswith(".seq")), None)
+    if not path:
+        raise ToolError(f"no .seq file for {seq!r} (tried {', '.join(os.path.basename(c) for c in cands[1:])} in {os.path.dirname(p)})")
+    incl, reg, head = [], [], None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            t = ln.split()
+            if not t:
+                continue
+            if t[0] == "S" and head is None:
+                head = t
+            elif t[0] == "I" and len(t) >= 3:
+                incl.append((int(t[1]), t[2] == "1"))
+            elif re.fullmatch(r"R\d+", t[0]) and len(t) >= 7:
+                reg.append(t[1:])
+    if not incl:
+        raise ToolError(f"{path} lists no images")
+    if not reg:
+        raise ToolError(f"{path} holds no registration data: run `register <seq> -2pass` first")
+    n = len(incl)
+    reg = reg[:n]                                                    # the first registered layer
+    rows = []
+    for k, ((num, inc), r) in enumerate(zip(incl, reg), 1):
+        v = [float(x) for x in r[:6]]
+        h = [float(x) for x in r[7:16]] if len(r) >= 16 and r[6] == "H" else None
+        ok = v[0] > 0 and (h is None or abs(h[0]) + abs(h[4]) > 0)
+        row = {"index": k, "file_number": num, "selected": inc, "registered": ok}
+        if ok:
+            row.update(fwhm_px=round(v[0], 2), wfwhm_px=round(v[1], 2), roundness=round(v[2], 3), background=float(f"{v[4]:.4g}"), stars=int(v[5]))
+            if h:
+                row.update(shift_px=[round(h[2], 1), round(h[5], 1)], rotation_deg=round(math.degrees(math.atan2(h[3], h[0])), 3))
+        rows.append(row)
+    good = [r for r in rows if r["registered"]]
+
+    def dist(rs):
+        o = {}
+        for m in _SEQ_METRICS:
+            a = np.array([r[m] for r in rs if m in r], float)
+            if a.size:
+                med = float(np.median(a))
+                o[m] = {"median": float(f"{med:.4g}"), "p10": float(f"{np.percentile(a, 10):.4g}"), "p90": float(f"{np.percentile(a, 90):.4g}"),
+                        "madn": float(f"{1.4826 * np.median(np.abs(a - med)):.3g}")}
+        return o
+    overall = dist(good)
+    flags = []
+    for r in rows:
+        why = []
+        if not r["registered"]:
+            why.append("not registered")
+        else:
+            for m, sign, word in (("fwhm_px", 1, "soft"), ("wfwhm_px", 1, "soft / few stars"), ("roundness", -1, "elongated"),
+                                  ("background", 1, "bright sky"), ("stars", -1, "few stars")):
+                d = overall.get(m)
+                if d and d["madn"] > 0 and sign * (r[m] - d["median"]) > 3 * d["madn"]:
+                    why.append(f"{word} ({m} {r[m]} vs median {d['median']})")
+        if why:
+            flags.append({"index": r["index"], "selected": r["selected"], "why": why})
+    rots = [r["rotation_deg"] for r in good if "rotation_deg" in r]
+    out = {"seq": path, "sequence": head[1].strip("'") if head else None, "subs": n, "registered": len(good),
+           "selected": sum(1 for r in rows if r["selected"]), "reference_index": (int(head[6]) + 1) if head and len(head) > 6 and head[6].lstrip("-").isdigit() else None,
+           "overall": overall,
+           "field_rotation_deg": {"min": round(min(rots), 3), "max": round(max(rots), 3), "span": round(max(rots) - min(rots), 3)} if rots else None,
+           "stand_out (more than 3 robust sigmas from the median - look at them before dropping them)": flags[:150],
+           "note": ("the numbers describe, they do not decide: a night whose every sub has a brighter sky is still signal (weighting handles it); drop subs "
+                    "that are trailed, clouded or far softer than their night. unselect <seq> <index> <index>, then seqapplyreg ... -filter-included")}
+    if groups:
+        g_out = {}
+        for name, rng in groups.items():
+            try:
+                a, b = int(rng[0]), int(rng[1])
+            except (TypeError, ValueError, IndexError):
+                raise ToolError(f"group {name!r}: give [first_index, last_index]") from None
+            rs = [r for r in good if a <= r["index"] <= b]
+            g_out[name] = {"subs": b - a + 1, "registered": len(rs), "selected": sum(1 for r in rows if a <= r["index"] <= b and r["selected"]), **dist(rs)}
+        out["groups"] = g_out
+    if list == "all":
+        out["frames"] = rows[:1500]
+    return out
 
 
 # ----------------------------------------------------------------------------------------------- the pipeline
@@ -600,6 +753,15 @@ def siril(ctx, commands: list | None = None, view: bool = False, region=None, on
     except Exception as e:                                         # noqa: BLE001
         raise ToolError(f"cannot start siril-cli: {e}") from None
     srv = _srv(ctx)
+    if fresh:
+        # Siril's own `starnet` command needs the StarNet executable in its preferences (as a user sets it once in the GUI)
+        exe = os.path.join(os.environ.get("STARNET_DIR", "/opt/starnet2"), "starnet2")
+        if os.path.isfile(exe):
+            try:
+                with sess.lock:
+                    sess.run(f"set core.starnet_exe={exe}", 20)
+            except (RuntimeError, ValueError):
+                pass
     results, t_end = [], time.time() + float(timeout_s)
     cmds = [c for c in (commands or []) if c and c.strip()]
     if folder and not fresh:
@@ -648,13 +810,24 @@ def siril(ctx, commands: list | None = None, view: bool = False, region=None, on
         finally:
             srv.JOB_LOCK.release()
         saved = sorted(glob.glob(target + ".*"))
+        if r["status"] == "success" and saved:
+            # Siril reports the save before a large file is fully on disk: wait until its size stops changing
+            last, t_w = -1, time.time() + 60
+            while time.time() < t_w:
+                size = os.path.getsize(saved[0])
+                if size == last and size > 0:
+                    break
+                last = size
+                time.sleep(0.5)
         if r["status"] != "success" or not saved:
             out["view"] = f"no image to show ({' '.join(r['log'][-3:]) or r['status']}): load one first"
         else:
             try:
                 disp, info, box, how = _load_display(saved[0], stretch, True, region, one_to_one, 1280)
-            except imaging.ImageError as e:
-                raise ToolError(str(e)) from None
+            except (imaging.ImageError, ValueError, OSError) as e:
+                out["view"] = (f"the commands ran, but the view could not be read ({e}): `save <name>` in the session and look at "
+                               "that file with view_image")
+                return out
             jpeg, sc = imaging.to_jpeg(disp, 1280)
             res = _show(ctx, jpeg, "siril current image", [f"the image in Siril's memory: {info['width']} x {info['height']}, {info['channels']} channel(s); {how}"])
             res.texts.insert(0, json.dumps(out, indent=1))

@@ -57,6 +57,7 @@ web UI ──SSE / REST──▶ webui/agent (routes, tasks, omp bridge) ──s
 | Area | Tools |
 |---|---|
 | Overview | `status`, `list_datasets`, `inspect_folder`, `inspect_dataset`, `fits_header` |
+| Preprocessing aids | `stage_lights` (symlinks a dataset's subs as Siril sequences in the work folder: Siril cannot `cd` into the read-only library), `sequence_report` (per-sub FWHM / roundness / background / stars / rotation from a registered `.seq`) |
 | Pipeline | `pipeline_options`, `run_pipeline`, `frame_selection`, `render`, `plan_mosaic`, `wait_job`, `cancel_job` |
 | Siril and tools | `siril` (live siril-cli session), `siril_run` (one-shot script via the job queue), `run_tool`, `plate_solve`, `siril_scripts` |
 | Eyes | `view_image`, `compare_images` |
@@ -71,9 +72,30 @@ web UI ──SSE / REST──▶ webui/agent (routes, tasks, omp bridge) ──s
 `chat_url`); `POST .../message`, `POST .../cancel`; `GET .../files/{name}`. `GET /api/v1` reports `agent.enabled` /
 `configured` / `working` / `queued`.
 
+## Prompt and skills
+
+`agent/SYSTEM.md` sets the standard a finished picture is judged by (the object dominates, stars serve it, dark neutral
+sky, rich true colour, real detail, composed frame, nothing synthetic), the working order (a complete picture by the
+standard route first, improvements after), what to do when the owner rejects a picture, and the owner's rules.
+The skills are the procedures, written from runs on real data in the container:
+
+| skill | holds |
+|---|---|
+| `processing-workflow` | the seven phases, each with its product, its closing check and its skill |
+| `siril-commands` | the verified preprocessing chain (stage, calibrate, merge, register, select, drizzle / demosaic, stack), the linear single-image commands, pixel math, pitfalls |
+| `stretching-finishing` | the development, as the studio's own finishing chain run by hand: sky neutralisation, Statistical Stretch, denoise, palette, object mask, CLAHE local contrast, `ght -sat`, Seti star stretch, screen + DSA star reduction, `unpurple`, black point and sky level, crop; other stretches; super-resolution |
+| `narrowband-color` | SPCC (broadband and narrowband mode), dual-band palettes in pixel math, OIII balance, mono combinations |
+| `image-assessment` | the first-glance test, the standard point by point, the comparison with a published picture, gates as pointers |
+| `external-tools` | which tool at which stage, start values, the check after each, measured pitfalls |
+| `data-formats`, `mosaics`, `reference-imagery`, `community-scripts`, `pipeline-studio`, `skill-writing` | inputs, mosaics, references, community scripts, the studio pipeline (on request only), recording lessons |
+
+The agent may edit skills as it learns (`skill-writing` sets the bar); an edited skill no longer follows the shipped
+version, and **Skills** in the web UI shows which ones differ.
+
 ## Rules the agent follows
 
-The shipped system prompt encodes the owner's rules: the user's instructions first; no synthetic light (no inpainting,
-synthetic stars or pasted reference data); colour from the data; the user's chosen tools run as chosen (no silent
-substitutions); published methods and measurements rather than constants fitted to one dataset; measure rather than
-assume; fix defects at their cause before delivering; the library stays read-only.
+The shipped system prompt encodes the owner's rules: the owner's instructions first; Siril and the tools do the
+processing (no hand-written stretches or compositing code); no synthetic light (no inpainting, synthetic stars or pasted
+reference data); colour from the data; the user's chosen tools run as chosen (no silent substitutions); published
+methods and measurements rather than constants fitted to one dataset; measure rather than assume; quality gates are
+pointers, not goals; fix defects at their cause before delivering; the library stays read-only.

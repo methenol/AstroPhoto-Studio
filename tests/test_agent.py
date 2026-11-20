@@ -436,3 +436,70 @@ def test_save_output_finish_task_and_gallery(env, tmp_path):
     items = c.get("/api/agent/gallery").json()["items"]
     assert items and items[0]["task"] == tid and items[0]["tif"] == tif
     assert c.get("/api/download", params={"path": jpg}).status_code in (200, 403)    # served only from the output volume
+
+
+# ----------------------------------------------------------------------------------------------- preprocessing aids
+def test_stage_lights_and_sequence_report(env, tmp_path):
+    """stage_lights symlinks the scan's subs as Siril sequences (one per night / exposure / gain) without copying;
+    sequence_report reads a registered .seq: per-sub measurements, the subs that stand out, groups."""
+    from astropy.io import fits
+    c, m = env["client"], env["m"]
+    tid = _task_on_disk(m)
+    sess = env["images"] / "session"
+    rng = np.random.default_rng(3)
+    for i in range(6):
+        hdr = fits.Header({"BAYERPAT": "RGGB", "OBJECT": "T 1", "EXPTIME": 60.0 if i < 3 else 30.0, "GAIN": 40, "IMAGETYP": "Light",
+                           "DATE-OBS": f"2026-01-01T00:0{i}:00"})
+        fits.PrimaryHDU((1000 + 30 * rng.standard_normal((40, 60))).clip(0, 65535).astype(np.uint16), header=hdr).writeto(sess / f"sub_{i}.fits")
+    h = {"Authorization": "Bearer tok"}
+
+    def call(name, args):
+        return c.post(f"/mcp/{tid}", json={"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}}, headers=h).json()["result"]
+    master = tmp_path / "md.fits"
+    fits.PrimaryHDU(np.zeros((40, 60), np.float32)).writeto(master)
+    r = call("stage_lights", {"folder": str(sess), "masters": {"dark_a": str(master)}})
+    assert not r.get("isError"), r
+    out = json.loads(r["content"][0]["text"])
+    assert out["total_subs"] == 6 and sorted(q["subs"] for q in out["sequences"]) == [3, 3], out
+    files = sorted(os.listdir(out["cwd"]))
+    assert "dark_a.fit" in files and all(os.path.islink(os.path.join(out["cwd"], f)) for f in files)
+    big = out["sequences"][0]
+    assert {q["exptime_s"] for q in out["sequences"]} == {60.0, 30.0}
+    assert os.path.realpath(os.path.join(out["cwd"], f"{big['sequence']}_00001.fit")).startswith(str(sess))
+    assert not call("stage_lights", {"folder": str(sess)}).get("isError")          # staging again replaces its own links
+    assert call("fits_header", {"path": str(sess)}).get("isError")                  # a folder is refused with a message, not a traceback
+
+    seq = os.path.join(out["cwd"], "pp_all_.seq")
+    rows = [(3.1, 3.2, 0.85, 5e-4, 500), (3.2, 3.3, 0.84, 5.1e-4, 510), (3.0, 3.1, 0.86, 4.9e-4, 495), (3.3, 3.2, 0.83, 5e-4, 505),
+            (3.1, 3.0, 0.85, 5.2e-4, 490), (9.0, 14.0, 0.40, 5e-4, 120)]
+    with open(seq, "w") as f:
+        f.write("#Siril sequence file\nS 'pp_all_' 1 7 6 5 2 6 0 0 0\nL 1\n")
+        f.writelines(f"I {k} {1 if k < 7 else 0}\n" for k in range(1, 8))
+        for k, (fw, wf, ro, bg, ns) in enumerate(rows):
+            f.write(f"R0 {fw} {wf} {ro} 0 {bg} {ns} H 1 0.001 {k * 2.5} -0.001 1 {k} 0 0 1\n")
+        f.write("R0 0 0 0 0 0 0 H 0 0 0 0 0 0 0 0 0\n")
+    r = call("sequence_report", {"seq": os.path.join(out["cwd"], "pp_all"), "groups": {"a": [1, 3], "b": [4, 7]}, "list": "all"})
+    assert not r.get("isError"), r
+    rep = json.loads(r["content"][0]["text"])
+    assert rep["subs"] == 7 and rep["registered"] == 6 and rep["selected"] == 6 and rep["reference_index"] == 3
+    flagged = {f["index"]: f["why"] for f in next(v for k, v in rep.items() if k.startswith("stand_out"))}
+    assert set(flagged) == {6, 7} and "not registered" in flagged[7] and any("soft" in w for w in flagged[6])
+    assert rep["groups"]["a"]["registered"] == 3 and rep["groups"]["b"]["registered"] == 3
+    assert rep["frames"][1]["shift_px"] == [2.5, 1.0] and abs(rep["frames"][0]["rotation_deg"] + 0.057) < 0.01
+    assert call("sequence_report", {"seq": os.path.join(out["cwd"], "nothing")}).get("isError")
+
+
+def test_image_stats_reports_the_levels_a_stretch_is_set_from(env, tmp_path):
+    from astropy.io import fits
+    c, m = env["client"], env["m"]
+    tid = _task_on_disk(m)
+    rng = np.random.default_rng(5)
+    img = (0.05 + 0.0002 * rng.standard_normal((3, 200, 300))).astype(np.float32)
+    img[:, 80:120, 100:200] += 0.004
+    p = tmp_path / "lin.fits"
+    fits.PrimaryHDU(img).writeto(p)
+    r = c.post(f"/mcp/{tid}", json={"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "image_stats", "arguments": {"path": str(p), "stars": False}}},
+               headers={"Authorization": "Bearer tok"}).json()["result"]
+    lv = json.loads(r["content"][0]["text"])["levels"]
+    assert 0.049 < lv["black_point_without_clipping"] < 0.05 and 0.0003 < lv["sky_above_that_black_point"] < 0.001
+    assert lv["above_sky_in_noise_sigmas"]["p99"] > 10

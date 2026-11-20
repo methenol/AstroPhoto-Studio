@@ -191,7 +191,9 @@ def test_connection(s: dict) -> dict:
     try:
         t0 = time.time()
         b64 = base64.b64encode(_probe_png()).decode()
-        body = {"model": model, "max_tokens": 400, "messages": [{"role": "user", "content": [
+        # max_completion_tokens, as the harness (Oh My Pi) sends it to an OpenAI-compatible endpoint: OpenAI's
+        # reasoning models refuse max_tokens; the budget covers a reasoning model's hidden reasoning tokens too
+        body = {"model": model, "max_completion_tokens": 4096, "messages": [{"role": "user", "content": [
             {"type": "text", "text": "What colour is the disc in this image? Answer with one word."},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}]}]}
         if thinking_format(s) == "qwen":

@@ -1,49 +1,87 @@
 ---
 name: narrowband-color
-description: Colour for broadband and narrowband data - SPCC / PCC calibration, dual-band OSC (Ha + OIII: DWARF Duo-Band, Seestar LP, L-eXtreme / L-eNhance) extraction and palettes (HOO, Hubble-like SHO from dual-band, Foraxx, NBN), mono SHO / HOO / LRGB combination, star colour. Use whenever colour is decided.
+description: Colour, from calibration to the finished look - SPCC / PCC for broadband, narrowband-mode SPCC for dual-band OSC filters, extracting H-alpha and OIII, composing palettes in Siril pixel math (HOO, variants, SHO from mono filters), balancing a weak OIII, mono LRGB / SHO combination, star colour, and judging colour. Use when calibrating colour and when composing a palette or developing colour.
 ---
 # Colour
 
-## Broadband OSC / RGB
-- Colour calibration from the data: SPCC (`spcc "-oscsensor=<db name>" "-oscfilter=<db name>" "-whiteref=Average Spiral Galaxy"`:
-  an argument with spaces is quoted as a whole) after plate solving; the pipeline does this with `white_balance=auto` (sensor and filter from headers;
-  override `spcc_sensor` / `spcc_filter`). Sensor not in the database -> `pcc`. Neither possible -> background
-  neutralisation + star colour balance (`white_balance=stars`), and say so.
-- The SPCC sensor comes from the data: `inspect_dataset` gives `sensor_for_spcc` (from the headers: camera / instrument);
-  `spcc_list oscsensor` lists the database names. Never pick a database entry because a device name looks similar - if
-  the headers do not identify the sensor, say so and use `pcc` or ask the user.
-- After SPCC the sky should be neutral (image_stats R/G, B/G within ~5 %) and stars should show a natural spread
-  (blue-white hot stars, yellow-orange cool stars). An all-white star field = clipped / over-stretched stars.
-- Green cast: OSC + broadband often carries a green excess -> SCNR (`rmgreen`, pipeline `scnr` 0.3-0.8). Never SCNR
-  data where green carries real signal (HOO with OIII in G).
+Two separate jobs: **calibrate** (on linear data: make the colours true) and **develop** (make the true
+colours visible). A calibrated image looks pale until it is developed; that is normal and not a reason to stop.
 
-## Dual-band OSC (Ha + OIII through one filter)
-- What the sensor recorded: R ~ Ha (656 nm); G and B ~ OIII (501 nm) (plus a little Ha leak into G/B on many sensors).
-  SPCC in narrowband mode: `spcc ... -narrowband -rwl=656.28 -rbw=<bw> -gwl=500.7 -gbw=<bw> -bwl=500.7 -bbw=<bw>` with
-  the filter's band widths (DWARF Duo-Band ~ Ha 18 nm / OIII 30 nm; L-eXtreme 7 nm; Seestar LP ~ 30 nm).
-- Channel extraction (Siril): `seqextract_HaOIII <seq>` on the CFA sequence (before debayer) gives Ha_ and OIII_
-  sequences (Ha at half resolution, or `-resample=ha|oiii`); or on a stacked image `extract_HaOIII`.
-  Or split the RGB stack: Ha = R, OIII = (G + B) / 2 (Classic), OIII = (G + B - 0.3 R) / 2 (Ha leak removed).
-- Palettes (state your choice to the user; ask if they have a preference and are watching):
-  - **HOO** (natural-ish): R = Ha, G = OIII, B = OIII -> red Ha, teal OIII. `palette=hoo` / `hoo_improved`.
-  - **Hubble-like SHO from dual-band**: a synthetic SII (e.g. SII = 0.3 R or (Ha + OIII)/2) - the
-    Hubble_Palette_from_Dual-Band_OSC.py script (`palette=sho|hso|...`, `hubble_formula`). Say it is synthetic SII.
-  - **Foraxx** (dynamic HOO / SHO weighting by OIII strength): `palette=foraxx`.
-  - **NBN** (narrowband normalisation, OIII boost): `palette=nbn`, `oiii_boost`.
-- OIII is usually much fainter: stretch / boost it separately (linear-fit OIII to Ha, or a stronger OIII stretch) before
-  combining, or the nebula comes out monochrome red.
-- Ha as luminance (`synthetic_luminance`): sharper detail, but desaturates OIII regions - use lightly.
-- Stars in dual-band data look magenta / teal: separate the stars, keep them less saturated (`star_saturation` < 1)
-  or replace star colour from an RGB/broadband capture if the user has one (their data only).
+## Calibration (linear, after the plate solve)
 
-## Mono narrowband / LRGB
-- Stack each filter, register the stacks together, crop to the common area, remove gradients per channel,
-  linear-fit the weaker channels to the strongest (`pm` or Siril's linear match) if balancing, then combine:
-  SHO: `rgbcomp SII Ha OIII -out=sho`; HOO: `rgbcomp Ha OIII OIII`; LRGB: `rgbcomp -lum=L R G B -out=lrgb`
-  (stretch L and RGB to similar levels first). Classic SHO greens are tamed with SCNR or hue shifts (the colour grade),
-  as a stated artistic choice.
+**Broadband OSC / RGB**
+```
+spcc "-oscsensor=<name>" "-oscfilter=<name>" "-whiteref=Average Spiral Galaxy"
+```
+- Names from Siril's database: `spcc_list oscsensor`, `spcc_list oscfilter` (mono: `-monosensor=`, `-rfilter=` ...).
+  The sensor is the one the headers identify (`inspect_dataset` -> `sensor_for_spcc`); never pick an entry because a
+  device name looks similar. Not identifiable or not in the database -> `pcc`, and say so.
+- Check: `image_stats` sky colour ratios within 5 % of 1; `star_analysis` star colours spread from blue-white to
+  orange. An all-white star field means clipped or over-stretched stars, not a calibration fault.
+- Green excess after calibration on broadband OSC: `rmgreen 0` on the stretched starless (never on palettes that
+  carry signal in green).
+
+**Dual-band OSC** (one filter passing H-alpha and OIII)
+```
+spcc "-oscsensor=<name>" "-oscfilter=<database entry of this filter>"            # when the database has the filter
+spcc "-oscsensor=<name>" -narrowband -rwl=656.28 -rbw=<Ha width nm> -gwl=500.7 -gbw=<OIII width nm> -bwl=500.7 -bbw=<OIII width nm>
+```
+Use the database entry only when it is this very filter - a similar name from the same maker is a different
+filter; otherwise the second form. The band widths are the filter's published ones (look them up; do not guess). What the sensor recorded: R = H-alpha;
+G and B = OIII (plus a little H-alpha leaking into G on most sensors).
+
+## Dual-band: the palette
+
+A dual-band image left as plain RGB gives a pink-grey nebula. Compose a palette. It can be composed on the linear
+starless image or on the stretched one (the example below); on linear data each line can then be stretched to its
+own strength, on stretched data the composition is simpler - try which keeps the weaker line better on this data.
+
+**HOO** (the natural-looking default: red hydrogen, teal oxygen):
+```
+load sl2
+split p_r p_g p_b
+pm "($p_g$ + $p_b$) * 0.5"              # OIII = the mean of G and B
+save p_o
+rgbcomp p_r p_o p_o -out=sl3            # R = Ha, G = OIII, B = OIII
+```
+**Is OIII strong enough?** `image_stats` on `p_r` and `p_o`: compare how far `p99.9` rises above the sky median in
+each. If OIII rises less than about half as far as H-alpha, the picture comes out all red. Raise OIII about its own
+sky level before composing (k = Ha rise / OIII rise, at most 2; s = OIII's sky median):
+```
+pm "min(<s> + ($p_o$ - <s>) * <k>, 1)"
+save p_ob
+rgbcomp p_r p_ob p_ob -out=sl3
+```
+This scales the oxygen signal and its noise together; it adds nothing. State the factor in the summary.
+
+**Variants** (a stated choice; say which you used):
+- Warmer / golden hydrogen: G = 0.8 x OIII + 0.2 x Ha -> `pm "$oiii$ * 0.8 + $sl_r$ * 0.2"` as the green channel.
+- Hubble-like SHO from dual-band needs a synthetic SII (there is no SII in the data): only when the user asks, and
+  say it is synthetic.
+- Community palette scripts (`Hubble_Palette_from_Dual-Band_OSC.py`, `NarrowbandNormalization.py`, `HOComposer.py`)
+  have windows and do not run headless: use the pixel math above.
+
+Local contrast and a saturation stretch (skill `stretching-finishing`) are what turn the composed palette into deep
+red and teal. Never SCNR / `rmgreen` an HOO picture.
+
+**Stars of dual-band data** carry the filter's colours, not their own (magenta / teal). Develop the star layer from
+the calibrated RGB `stars.fit` (not from the palette), remove the magenta (`neg`, `rmgreen 0`, `neg`), keep them
+unsaturated. If the user has a broadband capture of the same field, its stars may replace them (the user's data only).
+
+## Mono cameras
+- **Narrowband (SHO / HOO)**: stack each filter; register the stacks to each other; crop to the common area; remove
+  each one's gradient; balance: `load oiii`, `linear_match ha 0 1` (and SII likewise) or the signal scaling above;
+  compose `rgbcomp sii ha oiii -out=sho` (SHO) or `rgbcomp ha oiii oiii -out=hoo`. The green cast of SHO is tamed
+  with `rmgreen 0` after the stretch - a stated artistic choice.
+- **LRGB**: calibrate the RGB (`spcc` with `-monosensor` and the three filters), develop L and RGB to similar
+  levels, then `rgbcomp -lum=L rgb -out=lrgb`. L carries the detail, RGB the colour.
 
 ## Judging colour
-- Compare with references: survey colour (DSS2 colour is photographic, Pan-STARRS / DECaLS for galaxies) for which
-  regions are red / blue; published narrowband images for palette looks. Never sample colour from a reference.
-- Saturation boosts after stretching amplify chroma noise: denoise chroma (`chroma_denoise`) and check the sky at 1:1.
+- The object's known colours (from the published picture and what it is): emission nebulae red (hydrogen) with teal
+  (oxygen) where excited; reflection nebulae blue; dust brown; galaxy cores cream-yellow, arms blue with pink knots;
+  globular clusters white-yellow with blue and orange stars. Yours should show the same kind, at a strength a viewer
+  sees without looking for it.
+- The sky stays neutral. A coloured sky is fixed at its cause (unequal channel sky levels), not by desaturating.
+- Colour is never removed from regions of the picture to hide noise; colour noise is reduced by noise reduction
+  and by keeping saturation off the sky with a mask.
+- Narrowband survey maps (`reference_image source=survey survey=nsns_ha|nsns_oiii`) show where each line really is.

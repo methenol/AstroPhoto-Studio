@@ -345,6 +345,18 @@ def stats(a: np.ndarray, stars: bool = True) -> dict:
             "brightest": where(bi, bj), "darkest": where(di, dj),
             "note": "tiles with too little sky (nebula / galaxy) are null; a span of more than ~2 noise sigmas is a visible gradient once stretched",
         }
+    # the numbers a stretch is set from (skill stretching-finishing): where the data starts, the sky, how far the subject rises above it
+    bp = float(min(np.percentile(s[c], 0.05) for c in range(C)))
+    lp = np.percentile(lum, [90, 99, 99.9, 99.99])
+    sig = sky_sig if sky_sig > 0 else None
+    out["levels"] = {
+        "black_point_without_clipping": _round(bp, 6),
+        "sky_above_that_black_point": _round(sky_med - bp, 6), "sky_noise_sigma": _round(sky_sig, 6),
+        "luminance_percentiles": {k: _round(float(x), 5) for k, x in zip(("p90", "p99", "p99.9", "p99.99"), lp)},
+        "above_sky_in_noise_sigmas": ({k: round(float((x - sky_med) / sig), 1) for k, x in zip(("p90", "p99", "p99.9", "p99.99"), lp)} if sig else None),
+        "note": ("black_point_without_clipping = the darkest channel's 0.05th percentile (linstretch -BP= at this value clips ~0.05 % of one channel); "
+                 "the percentiles are of the whole frame's luminance - on a starless image they are the object, on an image with stars the top ones are stars"),
+    }
     if stars:
         out["stars"] = star_stats(a)
     return out

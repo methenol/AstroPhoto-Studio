@@ -161,7 +161,10 @@ def wikipedia(names: list[str]) -> dict | None:
     return None
 
 
-def wiki_thumb(src: str, width: int = IMAGE_MAX_PX) -> str:
+WIKI_WIDTHS = (1280, 960, 500)                         # https://w.wiki/GHai: the thumbnail sizes Wikimedia serves
+
+
+def wiki_thumb(src: str, width: int = WIKI_WIDTHS[0]) -> str:
     return re.sub(r"/\d+px-([^/?]+)(\?.*)?$", rf"/{width}px-\1", src) if "/thumb/" in src else src
 
 
@@ -401,7 +404,15 @@ def wikipedia_image(name: str) -> tuple[bytes, str]:
         raise RuntimeError(f"no Wikipedia astronomy article found for {name}")
     if not w.get("originalimage"):
         raise RuntimeError(f"the Wikipedia article {w.get('title')!r} has no lead image")
-    data = _get(wiki_thumb(w["originalimage"]["source"]))
+    data = None
+    for width in WIKI_WIDTHS:                           # Wikimedia serves only its standard thumbnail widths (HTTP 400 otherwise)
+        try:
+            data = _get(wiki_thumb(w["originalimage"]["source"], width))
+            break
+        except Exception:                               # noqa: BLE001  (an original narrower than the width, or a refused size)
+            continue
+    if data is None:
+        data = _get((w.get("thumbnail") or {}).get("source") or w["originalimage"]["source"])
     page = (w.get("content_urls") or {}).get("desktop", {}).get("page", "")
     return data, f"{w.get('title')}: lead image of the Wikipedia article {page} (the file page on Wikimedia Commons names the instrument and credit)"
 

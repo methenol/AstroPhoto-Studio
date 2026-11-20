@@ -10,15 +10,20 @@ Your own installed scripts: `<workspace>/scripts/` (`siril_scripts action=instal
 ## Running them
 - **.ssf** (Siril command scripts, e.g. `preprocessing/OSC_Preprocessing_WithoutDBF.ssf`): they assume a folder layout
   (`lights/ darks/ flats/ biases/` under the cwd) and fixed names. Read the file, adapt the paths, run the lines with
-  `siril_run` (cwd = your work folder where you linked the frames in that layout).
+  `siril_run` (cwd = a work folder holding the frames in that layout - symlinked there with `stage_lights` / bash).
 - **.py** (sirilpy scripts): `pyscript <name or path> <args>` inside a `siril_run` script, after `load <image>` when the
   script works on the loaded image, then `save <out>`. Siril creates its Python venv on first use.
   Many have a Qt GUI and only run headless when they parse command-line arguments: `siril_scripts action=show` lists
-  their argparse options and whether they have GUI code. A GUI-only script cannot run here - use its algorithm through
-  built-in commands instead, or the studio's pipeline (which calls some of these functions directly).
+  their argparse options and whether they have GUI code. A GUI-only script cannot run here ("Which scripts run here").
 - A failing pyscript does not fail the Siril run: check the log tail for the script's own output.
 
 ## The studio's own: VeraLux ImageMM (the pipeline's multi-frame restoration)
+**When:** only when the user asks for it, or as the one alternative deconvolution you compare *after* a first
+finished picture exists. It is long, and its trial is a `-region=` window, never the full field first. Two gates
+before its output is used: it was given `-raw=` (otherwise saturated star cores are treated as data), and its JSON
+says `converged: true`. It needs the stack on the reference framing (`seqapplyreg -framing=current`, `stack` without
+`-maximize`): with a `-maximize` canvas it stops with a placement residual. One failed attempt = drop it and say so.
+
 `<workspace>/scripts/VeraLux_ImageMM.py` (shipped; `siril_scripts action=show path=VeraLux_ImageMM.py` prints its usage)
 runs the pipeline's ImageMM stage - VeraLux ImageMM with the pipeline's measured fixes and defaults (Sukurdeep et al.
 2025: the registered *subs* restored jointly, a PSF and noise model per frame) - on a sequence you made in Siril. It runs
@@ -47,19 +52,25 @@ pyscript <workspace>/scripts/VeraLux_ImageMM.py pp_light -stack=stack.fit -raw=l
 - Its output replaces the stack *and* the deconvolution: continue (crop, gradient, colour, noise, stars) on it; do not
   deconvolve it again. Compare it with the stack (`star_analysis`, `diff_images`: star flux kept, no rings).
 
-## Notable scripts (what they are for)
-- Preprocessing: `OSC_Preprocessing*.ssf`, `Mono_Preprocessing*.ssf` (official), `Seestar_Preprocessing.ssf`,
-  `Naztronomy-Smart_Telescope_PP.py` / `-OSC_PP.py` / `-Mono_PP.py` (smart telescope pipelines),
-  `osc-multi-night-stacking-v1.2.py`, `DSA-Seestar_Mosaic_Preprocessing.ssf`.
-- Stretch: `Statistical_Stretch.py` (Seti Astro; headless args `-median -sigma -linked -boost -hdr -hdramount -hdrknee`),
-  `VeraLux/VeraLux_HyperMetric_Stretch.py` (the pipeline's `hms`), `HDR_multiscale.py` (Wavescale HDR).
-- Colour / narrowband: `Hubble_Palette_from_Dual-Band_OSC.py`, `NarrowbandNormalization.py`, `HOComposer.py`,
-  `NB_2_RGB.py`, `PalettePicker.py`, `ContinuumSubtraction.py`, `AstroColorMixer.py`.
-- Gradients: `AutoBGE.py`, `AutoGradientRemoval.py`, `GraXpert-AI.py`, `GaiaGlowSubtraction.py`.
-- Stars: `DSA-Star_Reduction.py`, `ER-Bill_Star_Reduction.py`, `DSA-Fix_Misshapen_Stars.ssf`, `StarNetAstro/StarNet.py`.
-- RC-Astro wrappers (`RC-Astro/*.py`) and Cosmic Clarity (`processing/CosmicClarity_*.py`): prefer `run_tool`.
-- Forbidden here (synthetic light): `utility/Patch_Inpainting_Tool.py`, `utility/StarSpikes_Generator.py`,
+## Which scripts run here
+`siril_scripts action=show path=<script>` lists a script's command-line arguments and whether it has window code.
+A script with a window and no command-line mode **cannot run headless** - do not try to drive it, and do not port
+its maths to Python: use the Siril commands in the skills instead.
+- **Run headless (command-line arguments)**: `Statistical_Stretch.py` (`-median -sigma -linked -boost -hdr
+  -hdramount -hdrknee`), `AutoBGE.py`, `AutoGradientRemoval.py`, `GraXpert-AI.py`, `JR_DarkStructureEnhance.py`,
+  the Cosmic Clarity and RC-Astro wrappers (prefer `run_tool`), `GaiaGlowSubtraction.py`,
+  `utility/Autocrop.py`. Check the arguments with `action=show` before the first use.
+- **Window only** (not usable here): `Hubble_Palette_from_Dual-Band_OSC.py`, `NarrowbandNormalization.py`,
+  `HOComposer.py`, `NB_2_RGB.py`, `PalettePicker.py`, `DSA-Star_Reduction.py`, `ER-Bill_Star_Reduction.py`,
+  `ContinuumSubtraction.py`, `AstroColorMixer.py`, the `VeraLux/` suite. Palettes: skill `narrowband-color`; star
+  size: the star tools in `stretching-finishing`.
+- **Preprocessing `.ssf`** (`OSC_Preprocessing*.ssf`, `Mono_Preprocessing*.ssf`, `Seestar_Preprocessing.ssf`): they
+  assume `lights/ darks/ flats/ biases/` under the cwd; the procedure in `siril-commands` is the same chain adapted
+  to this studio's read-only library.
+- **Forbidden** (synthetic light): `utility/Patch_Inpainting_Tool.py`, `utility/StarSpikes_Generator.py`,
   `utility/Diffraction_Spike_Overlay.py`, Siril `synthstar`.
+- A script's effect is judged like any step: `compare_images` before / after at full frame and 1:1; keep it only if
+  the picture is better.
 
 ## Installing more
 `siril_scripts action=install url=<raw .py/.ssf URL or git repo>`; read it (`action=show`) before running; keep

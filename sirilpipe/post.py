@@ -2238,7 +2238,7 @@ def export(session_dir: str, stack_meta: dict, params: dict, export_opts: dict |
     chain = _chain_record(info)
     linear_info = {
         "source": os.path.basename(layers.src), "star_layer": info.get("star_layer"), "star_removal": layers.starnet.get("tool", "none"),
-        "star_removal_stage": layers.starnet.get("stage", "none"), "restoration": restore_meta.get("name", "none (stack only)"),
+        "star_removal_stage": layers.starnet.get("stage", "none"), "restoration": restore_meta.get("name", "none (stack only)"), "restore_created": restore_meta.get("created"),
         "palette": info.get("palette"), "dual_band": dual, "stretch": info.get("stretch"), "highlights": info.get("highlights"),
         "chain": chain, "gates": gate_report, "pictures": _p(work, "steps"),
         "noise_ref": round(finish.lower_half_sigma(lum), 6), "crop": meta.get("crop"),

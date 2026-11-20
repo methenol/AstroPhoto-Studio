@@ -716,8 +716,31 @@ async function refreshExports() {
   $("#exportsList").innerHTML = r.exports.length ? r.exports.map(e => `
     <div class="exp"><a href="/api/download?inline=1&path=${encodeURIComponent(e.jpg)}" target="_blank"><img src="/api/download?inline=1&path=${encodeURIComponent(e.jpg)}" loading="lazy" alt=""></a>
       <div class="meta"><b>${e.name}</b>${gatesPill(e.gates)}<span class="muted">${e.created} · ${e.size_mb} MB</span>
-      <span><a href="/api/download?path=${encodeURIComponent(e.jpg)}">JPG</a>${e.tif ? `<a href="/api/download?path=${encodeURIComponent(e.tif)}">16-bit TIFF</a>` : ""}</span></div></div>`).join("")
+      <span><a href="/api/download?path=${encodeURIComponent(e.jpg)}">JPG</a>${e.tif ? `<a href="/api/download?path=${encodeURIComponent(e.tif)}">16-bit TIFF</a>` : ""}${e.editable ? `<a href="#" data-edit-export="${esc(e.name)}" title="Load this image's settings into the Process tab">Edit</a>` : ""}</span></div></div>`).join("")
     : `<p class="muted">No exports yet.</p>`;
+  $$("#exportsList a[data-edit-export]").forEach(a => a.onclick = ev => { ev.preventDefault(); editExport(a.dataset.editExport); });
+}
+/* Edit an export: its recorded processing settings, stack options and export options back into the page, and the Process tab
+   rendering them.  The preview renders the dataset's current stack / restoration: when either was re-run since the export, say so. */
+async function editExport(name) {
+  let r;
+  try { r = await api(`/api/export_settings?folder=${encodeURIComponent(S.folder)}&name=${encodeURIComponent(name)}`); }
+  catch (e) { return toast(e.message, true); }
+  S.params = { ...currentDefaults(), ...r.params };
+  applyParamsToUI(); saveParams();
+  applyHypertune({ stack_params: r.stack_params });
+  for (const id of ["deconv_method", "deconv_stars_method"]) $("#sp-" + id)?.dispatchEvent(new Event("change", { bubbles: true }));
+  const eo = r.export_opts;
+  if (eo) {
+    const q = $("#ex-quality"); q.value = eo.quality; if (q.nextElementSibling?.tagName === "OUTPUT") q.nextElementSibling.textContent = eo.quality;
+    const up = $("#ex-upscale"), opt = [...up.options].find(o => +o.value === +eo.upscale); if (opt) up.value = opt.value;
+    $("#ex-tiff").checked = !!eo.tiff;
+  }
+  switchTab("process");
+  schedulePreview(0);
+  const stale = [!r.same_stack && "stack", !r.same_restore && "linear restoration"].filter(Boolean);
+  toast(stale.length ? `Settings of ${r.name} loaded. The ${stale.join(" and ")} changed since it was exported: the preview uses the current one; re-run with these options to reproduce it exactly.`
+    : `Settings of ${r.name} loaded`, stale.length > 0);
 }
 async function refreshDiag() {
   if (!S.folder) return;

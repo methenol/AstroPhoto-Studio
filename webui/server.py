@@ -1371,11 +1371,36 @@ def exports(folder: str):
     items = []
     for f in sorted(glob.glob(os.path.join(d, "*.jpg")), reverse=True):
         base = f[:-4]
+        side = _read_json(base + ".json")
         items.append({"jpg": f, "tif": base + ".tif" if os.path.exists(base + ".tif") else None,
                       "name": os.path.basename(f), "size_mb": round(os.path.getsize(f) / 2**20, 1),
                       "created": time.ctime(os.path.getmtime(f)),
-                      "gates": gates_mod.verdict(_read_json(base + ".json"))})   # what the export measured about itself
+                      "gates": gates_mod.verdict(side),                    # what the export measured about itself
+                      "editable": isinstance(side, dict) and isinstance(side.get("params"), dict)})   # pipeline exports record their settings
     return {"exports": items}
+
+
+@app.get("/api/export_settings")
+def export_settings(folder: str, name: str):
+    """What made one export (its sidecar): the processing settings, the stack options and export options, and whether the
+    dataset's stack and linear restoration are still the ones it was rendered from (the Process tab renders the current ones)."""
+    s = get_session(folder)
+    base = os.path.join(s.dir, "exports", os.path.splitext(os.path.basename(name))[0])
+    side = _read_json(base + ".json") if os.path.isfile(base + ".json") else None
+    if not isinstance(side, dict) or not isinstance(side.get("params"), dict):
+        raise HTTPException(404, "This export has no recorded processing settings (only pipeline exports record them)")
+    meta, li = side.get("meta") or {}, side.get("linear_info") or {}
+    cur_stack = _read_json(os.path.join(s.dir, "stack_meta.json")) or {}
+    cur_restore = _read_json(os.path.join(s.dir, "restore_meta.json")) or {}
+    same_stack = bool(meta.get("created")) and meta.get("created") == cur_stack.get("created")
+    if li.get("restore_created"):
+        same_restore = li["restore_created"] == cur_restore.get("created")
+    else:                                                  # sidecars before restore_created: the restoration chain's name only
+        same_restore = li.get("restoration") == cur_restore.get("name", "none (stack only)")
+    return JSONResponse(clean_json({"name": os.path.basename(base), "params": side["params"],
+                                    "stack_params": meta.get("params") or {}, "export_opts": side.get("export_opts"),
+                                    "same_stack": same_stack, "same_restore": same_restore,
+                                    "ignored_params": side.get("ignored_params") or []}))
 
 
 @app.get("/api/download")
