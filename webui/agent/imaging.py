@@ -88,7 +88,7 @@ def load(path: str, debayer: bool = True) -> tuple[np.ndarray, dict]:
             raw_dtype = hdu.data.dtype
             a = np.array(hdu.data, dtype=np.float32)
             hdr = hdu.header
-        info["header_keys"] = {k: hdr.get(k) for k in ("OBJECT", "FILTER", "EXPTIME", "BAYERPAT", "ROWORDER", "INSTRUME", "TELESCOP", "CTYPE1") if k in hdr}
+        info["header_keys"] = {k: hdr.get(k) for k in ("OBJECT", "FILTER", "EXPTIME", "BAYERPAT", "ROWORDER", "INSTRUME", "TELESCOP", "CTYPE1", "ROTCW") if k in hdr}
         a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
         if a.ndim == 3 and a.shape[0] not in (1, 3) and a.shape[-1] in (1, 3):
             a = np.moveaxis(a, -1, 0)

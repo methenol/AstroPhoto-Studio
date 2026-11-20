@@ -88,7 +88,7 @@ IGNORED_KEYS: tuple = ()
 EXTRA_KEYS = ("star_stretch", "stretch_boost", "hdr_method", "ghs_d2", "starnet_stride", "hubble_formula",
               "cc_sharpen", "cc_stellar_amount", "cc_nonstellar_amount", "cc_denoise", "cc_denoise_model",
               "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "linear_denoise_auto", "linear_denoise_strength", "nxt_iterations",
-              "sky_levelling", "sky_level", "sky_median_guard")
+              "sky_levelling", "sky_level", "sky_median_guard", "rotation")
 # Cosmic Clarity (siril-scripts CosmicClarity_Native.py) on the stretched image: off by default (an optional path); the amounts and the model are the script's defaults
 EXTRA_DEFAULTS = {"stretch_boost": 0.0, "hubble_formula": "auto", "cc_sharpen": "off", "cc_stellar_amount": 0.5, "cc_nonstellar_amount": 0.5,
                   "cc_denoise": False, "cc_denoise_model": "full",
@@ -100,7 +100,11 @@ EXTRA_DEFAULTS = {"stretch_boost": 0.0, "hubble_formula": "auto", "cc_sharpen": 
                   # the final sky level: off = the Midtones slider; on = the midtones that put the sky at sky_level after the black point.
                   # sky_median_guard (on) is the floor under the slider: the midtones are solved to the edge of the sky_median gate's window
                   # when the brightness would leave the sky above it, so a render is never delivered failing that gate
-                  "sky_levelling": False, "sky_level": 0.10, "sky_median_guard": True}        # extra keys with a control in the web UI (PARAM_SPEC) need a default the UI can show
+                  "sky_levelling": False, "sky_level": 0.10, "sky_median_guard": True,
+                  # the picture's orientation: turned clockwise by 0 (none) / 90 / 180 / 270 degrees after the finishing chain (export.orient: an exact
+                  # transpose, nothing resampled).  Only the delivered picture turns - the stack, the linear data and every measurement keep the
+                  # sensor's orientation - and 0 puts it back as shot
+                  "rotation": 0}        # extra keys with a control in the web UI (PARAM_SPEC) need a default the UI can show
 
 
 def _R(group, key, label, lo, hi, step):
@@ -176,6 +180,9 @@ PARAM_SPEC: list[dict] = [
     _B("Finish", "sky_levelling", "Final sky level: set the midtones so that the sky ends at the level below (instead of the Midtones slider)"),
     _R("Finish", "sky_level", "Final sky level (with the option above; the sky gate is 0.08-0.12)", 0.05, 0.15, 0.005),
     _B("Finish", "sky_median_guard", "Keep the sky inside its own gate: when the Midtones slider would leave the sky above the 0.08-0.12 gate, solve the midtones to the edge of the gate instead (off ships the slider exactly as set)"),
+    # the orientation is chosen in the Process tab's viewer toolbar (None / 90 / 180 / 270 degrees clockwise), not among the sliders ("host": "viewer")
+    {**_S("Finish", "rotation", "Orientation: the finished picture turned clockwise by 0 (none, as shot) / 90 / 180 / 270 degrees - an exact quarter turn of the pixels "
+          "after the finishing chain, so the stack and every measurement keep the sensor's orientation", [0, 90, 180, 270]), "host": "viewer"},
     _R("Grade", "grade_amount", "Grade strength", 0, 1, 0.05),
     _R("Grade", "grade_temperature", "Temperature (cool - warm)", -1, 1, 0.05),
     _R("Grade", "grade_tint", "Tint (green - magenta)", -1, 1, 0.05),
@@ -2132,9 +2139,10 @@ def preview_jpeg(session_dir: str, stack_meta: dict, params: dict, max_side: int
             _PREVIEW_CACHE[key] = layers
     work = _p(session_dir, "process", "preview")
     os.makedirs(work, exist_ok=True)
+    turn = export_mod.rotation(p.get("rotation"))                     # checked before the render: a bad value fails fast
     img, _ = _render(layers, p, _dual_band(stack_meta or {}, layers.header), external=False, work=work, checkpoint=checkpoint,
                      memo=layers.memo, measure_steps=False)
-    return export_mod.jpeg_bytes(export_mod.display_image(img, export_mod.bottom_up(layers.header)), 88, max_side)
+    return export_mod.jpeg_bytes(export_mod.orient(export_mod.display_image(img, export_mod.bottom_up(layers.header)), turn), 88, max_side)
 
 
 def _render(layers: _Layers, p: dict, dual: bool, external: bool, work: str, sp: dict | None = None, steps: _Steps | None = None,
@@ -2198,6 +2206,7 @@ def export(session_dir: str, stack_meta: dict, params: dict, export_opts: dict |
     opts.update({k: v for k, v in (export_opts or {}).items() if v is not None})
     given = params or {}
     p = {**DEFAULTS, **given}
+    turn = export_mod.rotation(p.get("rotation"))                     # checked before the render: a bad value fails fast
     meta = stack_meta or _load_json(_p(session_dir, "stack_meta.json"))
     steps = _Steps(2, progress, checkpoint)
     t_all = time.time()
@@ -2232,7 +2241,7 @@ def export(session_dir: str, stack_meta: dict, params: dict, export_opts: dict |
     superres = _superres_final(img, sp, work, steps, info)
     if superres is not None:
         img = superres
-    disp = export_mod.display_image(img, export_mod.bottom_up(layers.header))
+    disp = export_mod.orient(export_mod.display_image(img, export_mod.bottom_up(layers.header)), turn)    # the gates above measured the picture as shot
     lum = finish.sample(finish.luminance(layers.base))
     restore_meta = _load_json(_p(session_dir, "restore_meta.json"))
     chain = _chain_record(info)
@@ -2241,7 +2250,7 @@ def export(session_dir: str, stack_meta: dict, params: dict, export_opts: dict |
         "star_removal_stage": layers.starnet.get("stage", "none"), "restoration": restore_meta.get("name", "none (stack only)"), "restore_created": restore_meta.get("created"),
         "palette": info.get("palette"), "dual_band": dual, "stretch": info.get("stretch"), "highlights": info.get("highlights"),
         "chain": chain, "gates": gate_report, "pictures": _p(work, "steps"),
-        "noise_ref": round(finish.lower_half_sigma(lum), 6), "crop": meta.get("crop"),
+        "noise_ref": round(finish.lower_half_sigma(lum), 6), "crop": meta.get("crop"), "rotation_cw_deg": turn,
         "steps": steps.records, "render_seconds": info["render_seconds"], "seconds": round(time.time() - t_all, 1),
         "siril_tools": sorted({r["tool"] for r in steps.records if r["status"] == "done"}),
     }

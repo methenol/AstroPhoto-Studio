@@ -128,6 +128,21 @@ def test_preview_uses_the_star_layers_when_present(session):
     assert with_stars != no_stars
 
 
+def test_export_rotation_turns_only_the_delivered_picture(session):
+    """rotation: the finished picture turned clockwise by a quarter turn after the chain (the same pixels), recorded in the sidecar; 0 = as shot."""
+    from PIL import Image
+    meta = {"object": "M 42", "n_frames": 10, "total_exposure": 600.0}
+    a = post.export(session, meta, {}, {"tiff": False})
+    b = post.export(session, meta, {"rotation": 90}, {"tiff": False})
+    assert a["size"] == [800, 600] and b["size"] == [600, 800]
+    ja, jb = (np.asarray(Image.open(f["jpg"]).convert("L"), np.float32) for f in (a, b))
+    assert np.abs(np.rot90(ja, k=-1) - jb).mean() < 2.0               # JPEG round-off only
+    side = json.load(open(b["json"]))
+    assert side["params"]["rotation"] == 90 and side["linear_info"]["rotation_cw_deg"] == 90
+    with pytest.raises(ValueError, match="rotation"):
+        post.export(session, meta, {"rotation": 45}, {"tiff": False})
+
+
 def test_export_writes_named_files_and_the_sidecar(session):
     files = post.export(session, {"object": "M 42", "n_frames": 120, "total_exposure": 1800.0, "filter": "IRCUT"},
                         {"saturation": 1.2, "crop": False, "grade_tint": 0.3, "mystery": 1}, {"quality": 90, "upscale": 1.5})
@@ -135,7 +150,8 @@ def test_export_writes_named_files_and_the_sidecar(session):
     assert os.path.basename(files["jpg"]).startswith("M42_") and files["jpg"].endswith(".jpg")
     assert files["size"] == [int(round(800 * 1.5)), int(round(600 * 1.5))]   # the stack's own framing, x 1.5 Lanczos
     side = json.load(open(files["json"]))
-    assert set(side) == {"params", "linear_info", "meta", "ignored_params"}
+    assert set(side) == {"params", "linear_info", "meta", "ignored_params", "export_opts"}
+    assert side["export_opts"] == {"quality": 90, "upscale": 1.5, "tiff": True}
     assert side["params"]["saturation"] == 1.2 and side["params"]["scnr"] == post.DEFAULTS["scnr"]   # {**DEFAULTS, **params}
     assert side["ignored_params"] == ["mystery"]          # every DEFAULTS key has an effect now
     assert side["meta"]["object"] == "M 42" and side["linear_info"]["upscaled"] == 1.5

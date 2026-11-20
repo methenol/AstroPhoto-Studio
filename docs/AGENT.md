@@ -63,7 +63,8 @@ web UI ──SSE / REST──▶ webui/agent (routes, tasks, omp bridge) ──s
 | Eyes | `view_image`, `compare_images` |
 | Numbers | `image_stats`, `histogram`, `background_map`, `star_analysis`, `diff_images`, `quality_report` |
 | Reference | `object_info`, `objects_in_field`, `reference_image` (survey cut on the image's own WCS, Wikipedia, NASA, URL) |
-| Delivery | `save_output`, `finish_task` |
+| Geometry | `rotate_image` (0 / 90 / 180 / 270 degrees clockwise from as shot: exact quarter turn of a FITS, plate solution carried over, 0 cancels a turn) |
+| Delivery | `save_output` (`rotation`: the delivered picture's orientation), `finish_task` |
 
 ### API for other programs
 

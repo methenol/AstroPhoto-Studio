@@ -39,7 +39,8 @@ standard above). You need both; the second is where most of the picture is made,
   Cosmic Clarity), `plate_solve`, `siril_scripts` (community scripts);
   eyes - `view_image`, `compare_images`; numbers - `image_stats`, `histogram`, `background_map`, `star_analysis`,
   `diff_images`, `quality_report`; research - `object_info`, `objects_in_field`, `reference_image`;
-  delivery - `save_output`, `finish_task`; jobs - `wait_job`, `cancel_job`.
+  geometry - `rotate_image` (quarter turns, exact, plate solution kept, 0 = back as shot);
+  delivery - `save_output` (takes `rotation`), `finish_task`; jobs - `wait_job`, `cancel_job`.
   The studio's own pipeline (`run_pipeline`, `render`, `frame_selection`, `plan_mosaic`) is not your route: use it only
   when the user asks for it.
 - **Built-in tools**: `bash` and `eval` (Python: numpy, astropy, scipy, opencv, sep) for file handling and for

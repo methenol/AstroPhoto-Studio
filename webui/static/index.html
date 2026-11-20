@@ -126,6 +126,13 @@
               <button class="segbtn" id="zoom100">1:1</button>
               <select id="previewSize" title="preview resolution"><option value="1400">Fast preview</option><option value="2400">Detailed</option><option value="full">Full resolution</option></select>
             </div>
+            <div class="seg" id="rotationSeg" title="Orientation of the finished picture: turned clockwise by a quarter turn (an exact transpose of the pixels, nothing resampled) after the finishing chain - in this preview, the before / split views and the export. The stack, the restoration and every measurement keep the sensor's orientation. None puts the picture back as shot.">
+              <span class="seglabel">Rotate &#8635;</span>
+              <button class="segbtn active" data-rotation="0" title="No rotation: the picture as shot">None</button>
+              <button class="segbtn" data-rotation="90" title="90&deg; clockwise">90&deg;</button>
+              <button class="segbtn" data-rotation="180" title="180&deg;">180&deg;</button>
+              <button class="segbtn" data-rotation="270" title="270&deg; clockwise (90&deg; counter-clockwise)">270&deg;</button>
+            </div>
             <span id="renderInfo" class="muted small"></span>
           </div>
           <div class="canvas" id="canvas">

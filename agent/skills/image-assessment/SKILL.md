@@ -45,6 +45,8 @@ and often have far more exposure; you are not matching one. Use it to answer:
 - Does yours show the same main structures? Which are missing or faint?
 - Are the colours of the same kind (which parts red, blue, teal, yellow)?
 - Are your stars more dominant than theirs?
+- Is yours turned the way the object is usually shown? (A quarter turn: `reference-imagery`, Orientation; a
+  match only in mirror image means the rows were read the wrong way somewhere - find it, never mirror to match.)
 Then the survey cut on your own plate solution (`reference_image source=survey path=<solved FITS>`): is every
 structure you show real, and did you lose real faint structure (gradient removal, black point)?
 References are for judging only - nothing is copied from them.

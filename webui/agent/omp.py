@@ -577,6 +577,11 @@ class OmpBridge:
         if not mid or not isinstance(ev.get("delta"), str) or ev.get("type") not in ("text_delta", "thinking_delta"):
             return
         e = self.chat.get("assistant", mid) or self._upsert_assistant(mid, "", "", True)
+        channel = "text" if ev["type"] == "text_delta" else "thinking"
+        # where the delta starts in the message: the events reach the browser holding this same dict and are serialised later, so an "entry"
+        # (the message's first event) or the snapshot of a newly opened chat can already contain deltas that follow it in the queue - the
+        # browser skips what it has (it showed the first words of the thinking twice)
+        at = len(e[channel])
         if ev["type"] == "text_delta":
             e["text"] += ev["delta"]
             self._end_thinking(e)
@@ -585,7 +590,7 @@ class OmpBridge:
             e["thinking"] += ev["delta"]
             self.think_start.setdefault(e["id"], time.time())
             self._set_activity("thinking")
-        self._emit("delta", {"id": mid, "channel": "text" if ev["type"] == "text_delta" else "thinking", "delta": ev["delta"]})
+        self._emit("delta", {"id": mid, "channel": channel, "delta": ev["delta"], "at": at})
 
     def _message_end(self, f: dict):
         m = f.get("message") or {}

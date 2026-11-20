@@ -139,6 +139,9 @@ star layer.
 ### Geometry and output
 `crop x y w h` (x, y = top-left as `view_image` shows the picture, full-size pixels), `resample <factor>
 -interp=lanczos4` (overshoots slightly above 1 on stars: `min($x$, 1)` before a screen blend), `rotate`, `mirrorx`.
+Orientation in quarter turns (to the way the object is usually shown: skill `reference-imagery`, Orientation):
+`rotate_image rotation=0|90|180|270` (exact, keeps the plate solution, 0 = back as shot) or `save_output rotation=`;
+Siril `rotate` is for other angles and interpolates.
 Super-resolution (`run_tool cc_superres`), when the user asks: on the developed starless image, with the star layer
 resampled to match and recombined afterwards - on a picture containing stars the network invents star detail.
 

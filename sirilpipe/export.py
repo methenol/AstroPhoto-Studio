@@ -43,6 +43,32 @@ def display_image(rgb: np.ndarray, bottom_up: bool = True) -> np.ndarray:
     return np.ascontiguousarray(np.clip(img, 0.0, 1.0), dtype=np.float32)
 
 
+ROTATIONS = (0, 90, 180, 270)
+
+
+def rotation(value) -> int:
+    """The ``rotation`` finishing setting as degrees clockwise: 0 (none), 90, 180 or 270.  None / "" / "none" are 0; anything else that is not a
+    quarter turn raises ``ValueError`` (a typo never silently turns or keeps a picture)."""
+    if value in (None, "", "none", "None", False):
+        return 0
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"rotation must be one of {', '.join(map(str, ROTATIONS))} (degrees clockwise), not {value!r}") from None
+    if not f.is_integer() or int(f) % 360 not in ROTATIONS:
+        raise ValueError(f"rotation must be one of {', '.join(map(str, ROTATIONS))} (degrees clockwise), not {value!r}")
+    return int(f) % 360
+
+
+def orient(img: np.ndarray, degrees_cw) -> np.ndarray:
+    """A display image turned clockwise (as seen) by a quarter-turn multiple: an exact transpose of the pixels, nothing resampled.
+    ``img`` is display-oriented, (H, W) or (H, W, C); 0 returns it unchanged."""
+    k = rotation(degrees_cw) // 90
+    if not k:
+        return img
+    return np.ascontiguousarray(np.rot90(img, k=-k, axes=(0, 1)))
+
+
 def bottom_up(header) -> bool:
     """True unless the header says ROWORDER = TOP-DOWN."""
     try:
@@ -89,7 +115,11 @@ def write_outputs(session_dir: str, img: np.ndarray, *, meta: dict, params_full:
     out_dir = os.path.join(session_dir, "exports")
     os.makedirs(out_dir, exist_ok=True)
     obj = (meta.get("object") or "image").replace(" ", "")
-    base = os.path.join(out_dir, f"{obj}_{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    base = stem = os.path.join(out_dir, f"{obj}_{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    n = 1
+    while any(os.path.exists(base + ext) for ext in (".jpg", ".tif", ".json")):     # two exports in one second: never overwrite the first
+        n += 1
+        base = f"{stem}-{n}"
     desc = description(meta)
     im8 = Image.fromarray((np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8))
     exif = Image.Exif()

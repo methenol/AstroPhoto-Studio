@@ -503,3 +503,48 @@ def test_image_stats_reports_the_levels_a_stretch_is_set_from(env, tmp_path):
     lv = json.loads(r["content"][0]["text"])["levels"]
     assert 0.049 < lv["black_point_without_clipping"] < 0.05 and 0.0003 < lv["sky_above_that_black_point"] < 0.001
     assert lv["above_sky_in_noise_sigmas"]["p99"] > 10
+
+
+def _append_delta(cur: str, delta: str, at):
+    """webui/static/agent.js appendDelta, the browser's rule for a streamed delta."""
+    if not isinstance(at, int) or at > len(cur):
+        return cur + delta
+    have = len(cur) - at
+    return cur if have >= len(delta) else cur + delta[have:]
+
+
+def test_streamed_thinking_is_not_shown_twice():
+    """The events reach the browser holding the chat's live dicts and are serialised later (the SSE queue): the message's first "entry" then
+    already holds the deltas queued after it, and the browser showed the first words of the thinking twice ("Hrm, I need toHrm, I need to").
+    Each delta says where it starts; the browser appends only what it does not have."""
+    from webui.agent.omp import OmpBridge
+    held = []
+    b = OmpBridge("t", [], {}, "/", lambda kind, payload: held.append((kind, payload)))     # by reference, like the queue
+    words = ["Hrm, ", "I need ", "to look ", "at the ", "image."]
+    for w in words:
+        b._message_update({"messageId": "m1", "assistantMessageEvent": {"type": "thinking_delta", "delta": w}})
+    b._message_update({"messageId": "m1", "assistantMessageEvent": {"type": "text_delta", "delta": "Looking."}})
+    wire = [json.loads(json.dumps({"kind": k, **p}, default=str)) for k, p in held]          # serialised after the stream, as the queue does
+    first = next(e for e in wire if e["kind"] == "entry")
+    assert first["entry"]["thinking"] == "".join(words)                                       # the race: the entry already holds every delta
+
+    def replay(use_at: bool):
+        e = None
+        for ev in wire:
+            if ev["kind"] == "entry":
+                e = dict(ev["entry"])
+            elif ev["kind"] == "delta":
+                ch = ev["channel"]
+                e[ch] = _append_delta(e.get(ch, ""), ev["delta"], ev["at"] if use_at else None)
+        return e
+    assert replay(False)["thinking"] == "".join(words) * 2                                    # the bug, without the offsets
+    got = replay(True)
+    assert got["thinking"] == "".join(words) and got["text"] == "Looking."
+    # a chat opened mid-stream: the snapshot has part of it, the queue the deltas from the subscription on
+    snap = "Hrm, I need "
+    cur = snap
+    for ev in [e for e in wire if e["kind"] == "delta" and e["channel"] == "thinking"][1:]:
+        cur = _append_delta(cur, ev["delta"], ev["at"])
+    assert cur == "".join(words)
+    js = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "webui", "static", "agent.js"), encoding="utf-8").read()
+    assert "function appendDelta(cur, delta, at)" in js and "appendDelta(e[ch] || \"\", ev.delta, ev.at)" in js

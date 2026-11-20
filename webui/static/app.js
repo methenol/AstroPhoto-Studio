@@ -78,7 +78,7 @@ function currentDefaults() { return { ...S.system.defaults }; }
 
 function buildParamUI() {
   const groups = {};
-  for (const p of S.system.param_spec) if (p.host !== "options") (groups[p.group] ||= []).push(p);
+  for (const p of S.system.param_spec) if (!p.host) (groups[p.group] ||= []).push(p);        // "options": Integration & options panel; "viewer": the viewer toolbar
   const host = $("#paramGroups");
   host.innerHTML = "";
   // settings shown in the Integration & options panel (Cosmic Clarity Sharpen / Denoise beside the linear tools): same data-key binding as the Process tab's
@@ -135,6 +135,18 @@ function applyParamsToUI() {
     if (inp.type === "checkbox") inp.checked = !!v; else inp.value = v;
   });
   syncParamOutputs();
+  syncRotationUI();
+}
+/* The picture's orientation (finishing setting "rotation": 0 / 90 / 180 / 270 degrees clockwise), chosen in the viewer toolbar; None resets it. */
+const ROTATIONS = [0, 90, 180, 270];
+function syncRotationUI() {
+  const r = ROTATIONS.includes(+S.params?.rotation) ? +S.params.rotation : 0;
+  $$("#rotationSeg [data-rotation]").forEach(b => b.classList.toggle("active", +b.dataset.rotation === r));
+}
+function setRotation(deg) {
+  if (!ROTATIONS.includes(deg)) return;
+  S.params = { ...S.params, rotation: deg };
+  syncRotationUI(); saveParams(); schedulePreview(0);
 }
 function syncParamOutputs() {
   $$("#paramGroups input[type=range], #optParams input[type=range]").forEach(inp => { inp.parentElement.querySelector("output").textContent = (+inp.value).toFixed(inp.step < 0.05 ? 3 : 2); });
@@ -158,7 +170,7 @@ function buildPresets() {
   const bar = $("#presets");
   bar.innerHTML = Object.keys(S.system.presets).map(n => `<button data-preset="${n}">${n}</button>`).join("");
   $$("button", bar).forEach(b => b.onclick = () => {
-    S.params = { ...currentDefaults(), ...S.system.presets[b.dataset.preset] };
+    S.params = { ...currentDefaults(), ...S.system.presets[b.dataset.preset], rotation: S.params.rotation ?? 0 };   // a preset is a look: the orientation stays
     applyParamsToUI(); saveParams(); schedulePreview(0);
     toast(`Preset: ${b.dataset.preset}`);
   });
@@ -542,7 +554,7 @@ async function requestPreview() {
     const after = await fetchImage("after");
     if (seq !== S.previewSeq) return;
     const first = !$("#imgAfter").src;
-    const sizeChanged = after.w !== S.imgW;
+    const sizeChanged = after.w !== S.imgW || after.h !== S.imgH;     // a quarter-turn rotation swaps the sides
     $("#imgAfter").src = after.url;
     S.imgW = after.w; S.imgH = after.h;
     $("#renderInfo").textContent = `${after.w}×${after.h}px · rendered in ${after.t}s`;
@@ -625,6 +637,7 @@ function bindViewer() {
   window.addEventListener("resize", fitView);
   $("#zoomFit").onclick = fitView;
   $("#zoom100").onclick = () => { const r = c.getBoundingClientRect(); zoomAt(1 / S.zoom.s, r.width / 2, r.height / 2); };
+  $$("#rotationSeg [data-rotation]").forEach(b => b.onclick = () => setRotation(+b.dataset.rotation));
   $$(".segbtn[data-view]").forEach(b => b.onclick = async () => {
     $$(".segbtn[data-view]").forEach(x => x.classList.toggle("active", x === b));
     S.view = b.dataset.view;

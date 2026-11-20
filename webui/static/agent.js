@@ -217,7 +217,8 @@ const Agent = (() => {
         const k = `assistant:${ev.id}`;
         let e = A.byKey.get(k);
         if (!e) { e = { kind: "assistant", id: ev.id, text: "", thinking: "", at: Date.now(), streaming: true }; A.entries.push(e); A.byKey.set(k, e); }
-        if (ev.channel === "text") e.text += ev.delta; else e.thinking += ev.delta;
+        const ch = ev.channel === "text" ? "text" : "thinking";
+        e[ch] = appendDelta(e[ch] || "", ev.delta, ev.at);
         e.streaming = true; queue(k); break;
       }
       case "status": A.status = ev.status || {}; renderStatus(); renderSide(); renderHeader(); break;
@@ -227,6 +228,14 @@ const Agent = (() => {
     }
   }
 
+  /* A delta carries where it starts in the message ("at"). The message's first "entry" event and the snapshot of a newly opened chat are
+     serialised on the server after some of the deltas that follow them were already added, so they can hold text a later delta brings
+     again: only the part beyond what is here is appended (the first words of the thinking showed twice). */
+  function appendDelta(cur, delta, at) {
+    if (typeof at !== "number" || at > cur.length) return cur + delta;      // an older server, or a gap: append as before
+    const have = cur.length - at;
+    return have >= delta.length ? cur : cur + delta.slice(have);
+  }
   const cssId = k => k.replace(/[^A-Za-z0-9_-]/g, "_");
   function queue(k) { A.renderQ.add(k); if (!A.raf) A.raf = requestAnimationFrame(flush); }
   function flush() {

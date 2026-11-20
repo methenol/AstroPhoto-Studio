@@ -640,7 +640,8 @@ def cancel_job(ctx, job_id: str):
 
 @tool("render", """
 Render the dataset's finished picture with finishing params (the same chain as export, at preview size) and look at
-it. Needs the restoration (run_pipeline kind=denoise, or all). Use it to iterate on params quickly, then export.""",
+it. Needs the restoration (run_pipeline kind=denoise, or all). Use it to iterate on params quickly, then export.
+params.rotation (0 / 90 / 180 / 270 degrees clockwise, 0 = as shot) turns the rendered and exported picture.""",
       {"folder": {"type": "string"}, "params": {"type": "object"}, "max_side": {"type": "integer", "minimum": 400, "maximum": 2400}},
       required=("folder",), long=True)
 def render(ctx, folder: str, params: dict | None = None, max_side: int = 1400):
@@ -1279,16 +1280,92 @@ def reference_image(ctx, source: str, name: str | None = None, path: str | None 
     return _show(ctx, jpeg, label, lines)
 
 
+# ----------------------------------------------------------------------------------------------- orientation
+
+ROTATIONS = (0, 90, 180, 270)
+
+
+def _rotation_arg(rotation) -> int:
+    try:
+        r = int(rotation)
+    except (TypeError, ValueError):
+        raise ToolError(f"rotation is 0, 90, 180 or 270 (degrees clockwise from the picture as shot), not {rotation!r}") from None
+    if r not in ROTATIONS:
+        raise ToolError(f"rotation is 0, 90, 180 or 270 (degrees clockwise from the picture as shot), not {rotation!r}")
+    return r
+
+
+@tool("rotate_image", """
+Turn a FITS image to an orientation in quarter turns: `rotation` is where it ends, in degrees clockwise (as view_image
+shows it) from the picture as shot - 0 / 90 / 180 / 270. The pixels are transposed exactly (nothing resampled, no
+borders, no crop) and the plate solution is carried over exactly (CRPIX, the PC / CD matrix and the SIP distortion
+turned with the axes), so plate_solve, reference_image and objects_in_field keep working on the copy. The file records
+its orientation (header ROTCW), so rotation=0 on a turned copy cancels the rotation (back to as shot) and 90 on a file
+already at 90 changes nothing. Writes a copy (default <name>_rot<deg>.fit beside the input; the input is never
+changed unless output names it) and shows it. A CFA (Bayer mosaic) file is refused: turning it changes the pattern -
+turn it after debayering. To deliver the finished picture turned, save_output takes the same rotation; the studio
+pipeline's render / run_pipeline export take params.rotation.""",
+      {"path": {"type": "string"}, "rotation": {"type": "integer", "enum": list(ROTATIONS)}, "output": {"type": "string"}},
+      required=("path", "rotation"))
+def rotate_image(ctx, path: str, rotation: int, output: str | None = None):
+    from astropy.io import fits
+    from sirilpipe import fitsio
+    src = resolve(ctx, path)
+    want = _rotation_arg(rotation)
+    if os.path.splitext(src)[1].lower() not in imaging.FITS_EXT or src.lower().endswith(".fz"):
+        raise ToolError("rotate_image turns FITS files (Siril's working format); a finished TIFF / PNG / JPEG is delivered turned with "
+                        "save_output(rotation=...)")
+    with fits.open(src, memmap=False) as hdul:
+        hdu = next((h for h in hdul if getattr(h, "data", None) is not None and getattr(h.data, "ndim", 0) >= 2), None)
+        if hdu is None:
+            raise ToolError(f"{src}: no image data in the FITS file")
+        data, hdr = np.array(hdu.data), hdu.header.copy()
+    if data.ndim == 2 and str(hdr.get("BAYERPAT") or "").strip():
+        raise ToolError(f"{src} is a CFA mosaic (BAYERPAT {hdr.get('BAYERPAT')}): a quarter turn changes its Bayer pattern - debayer first, then turn")
+    if data.ndim == 3 and data.shape[0] not in (1, 3) and data.shape[-1] in (1, 3):
+        raise ToolError(f"{src}: channels-last FITS {data.shape} - save it from Siril (channels first) and turn that")
+    have = int(hdr.get("ROTCW", 0) or 0) % 360
+    if have not in ROTATIONS:
+        have = 0
+    turn = (want - have) % 360
+    out, hdr2 = fitsio.rotate_quarter(data, hdr, turn)
+    hdr2["ROTCW"] = (want, "deg clockwise from the picture as shot")
+    for k in ("BZERO", "BSCALE"):                                # the array is already scaled
+        if k in hdr2:
+            del hdr2[k]
+    if output:
+        dst = writable(ctx, output)
+    else:
+        stem, ext = os.path.splitext(os.path.basename(src))
+        stem = re.sub(r"_rot(0|90|180|270)$", "", stem)
+        dst = writable(ctx, os.path.join(os.path.dirname(src) if os.path.dirname(src).startswith(os.path.abspath(_srv(ctx).CONFIG["workdir"]))
+                                         else ctx.work_dir, f"{stem}_rot{want}{ext}"))
+    fits.PrimaryHDU(out, header=hdr2).writeto(dst, overwrite=True)
+    h, w = out.shape[-2:]
+    lines = [f"{os.path.basename(src)} was at {have} deg; turned {turn} deg clockwise -> {dst} ({w} x {h}, now {want} deg clockwise from as shot"
+             + ("; the plate solution turned with it" if "CRPIX1" in hdr2 else "") + ")"]
+    if turn == 0:
+        lines.append("already in that orientation: the copy is unchanged")
+    try:
+        disp, _, _, how = _load_display(dst, "auto", True, None, False, 1280)
+        jpeg, _ = imaging.to_jpeg(disp, 1280)
+    except imaging.ImageError as e:
+        return {"ok": True, "output": dst, "rotation": want, "turned_by": turn, "note": str(e)}
+    return _show(ctx, jpeg, f"rotated {os.path.basename(dst)}", lines)
+
+
 # ----------------------------------------------------------------------------------------------- results
 
 @tool("save_output", """
 Deliver an image to the user: a finished (stretched) picture is written as JPEG (quality 95, sRGB) and 16-bit TIFF
 into the dataset's exports folder (the web UI's Export tab) with this task's name, and listed on the task. final=true
 marks it as the task's result (the chat shows it as the final image). Keep intermediate files in your work folder;
-only deliver what you have checked at full size and at 1:1.""",
+only deliver what you have checked at full size and at 1:1. rotation (0 / 90 / 180 / 270 degrees clockwise from the
+picture as shot; a file turned by rotate_image knows its own): the delivered picture's orientation, an exact quarter
+turn; 0 delivers it as shot (cancels a turn), omitted keeps the file as it is.""",
       {"path": {"type": "string"}, "name": {"type": "string", "maxLength": 60}, "final": {"type": "boolean"}, "notes": {"type": "string", "maxLength": 4000},
-       "tiff": {"type": "boolean"}}, required=("path", "name"))
-def save_output(ctx, path: str, name: str, final: bool = False, notes: str | None = None, tiff: bool = True):
+       "tiff": {"type": "boolean"}, "rotation": {"type": "integer", "enum": list(ROTATIONS)}}, required=("path", "name"))
+def save_output(ctx, path: str, name: str, final: bool = False, notes: str | None = None, tiff: bool = True, rotation: int | None = None):
     from PIL import Image
     from sirilpipe import export as export_mod
     p = resolve(ctx, path)
@@ -1299,6 +1376,11 @@ def save_output(ctx, path: str, name: str, final: bool = False, notes: str | Non
     warn = []
     if imaging.looks_linear(a):
         warn.append("this image looks linear (unstretched): the delivered picture will look almost black. Stretch it first unless that is intended.")
+    have = int((info.get("header_keys") or {}).get("ROTCW") or 0) % 360
+    have = have if have in ROTATIONS else 0
+    want = have if rotation is None else _rotation_arg(rotation)
+    if want != have:                                              # display-oriented (C, H, W): an exact quarter turn clockwise as seen
+        a = np.ascontiguousarray(np.rot90(a, k=-(((want - have) % 360) // 90), axes=(1, 2)))
     folder = ctx.task.get("folder")
     if folder:
         out_dir = os.path.join(_session(ctx, folder).dir, "exports")
@@ -1321,10 +1403,13 @@ def save_output(ctx, path: str, name: str, final: bool = False, notes: str | Non
         out["tif"] = tif
     side = os.path.join(out_dir, stem + ".json")
     with open(side, "w") as f:
-        json.dump({"source": p, "task": ctx.task_id, "final": final, "notes": notes, "saved": time.time(), "goal": ctx.task.get("goal")}, f, indent=1)
-    ctx.add_output({"name": name, "jpg": jpg, "tif": out.get("tif"), "source": p, "final": bool(final), "notes": notes, "at": time.time()})
+        json.dump({"source": p, "task": ctx.task_id, "final": final, "notes": notes, "saved": time.time(), "goal": ctx.task.get("goal"),
+                   "rotation_cw_deg": want}, f, indent=1)
+    ctx.add_output({"name": name, "jpg": jpg, "tif": out.get("tif"), "source": p, "final": bool(final), "notes": notes, "at": time.time(),
+                    "rotation": want})
     thumb, _ = imaging.to_jpeg(np.clip(a, 0, 1), 1280)
-    r = _show(ctx, thumb, f"output {name}", [f"Saved {name}: {jpg}" + (f" and {out.get('tif')}" if out.get("tif") else ""), *warn])
+    turned = [f"orientation: {want} deg clockwise from as shot" + (f" (turned {(want - have) % 360} deg here)" if want != have else "")] if want or have else []
+    r = _show(ctx, thumb, f"output {name}", [f"Saved {name}: {jpg}" + (f" and {out.get('tif')}" if out.get("tif") else ""), *turned, *warn])
     return r
 
 

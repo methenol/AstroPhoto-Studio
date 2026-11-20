@@ -74,8 +74,9 @@ Each entry: the purpose, what to look at first, the decisions, what it must hand
 - Hands on: the picture.
 
 ### Compose and judge  (`image-assessment`)
-- Crop for the object; then judge as a critic beside the published picture; fix the weakest thing; repeat until
-  what remains is limited by the data.
+- Crop for the object; choose the orientation (quarter turns to the way the object is usually shown, or as shot:
+  `reference-imagery`, Orientation); then judge as a critic beside the published picture; fix the weakest thing;
+  repeat until what remains is limited by the data.
 
 ### Deliver
 `save_output path=<final> name=<object> final=true`, then `finish_task`: the chain you chose **and why at each

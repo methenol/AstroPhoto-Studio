@@ -1014,6 +1014,12 @@ def start_job(body: dict = Body(...)):
     elif kind == "agent":
         folder, dataset, n_subs = "", (body.get("params") or {}).get("label") or "Agent operation", None
     else:
+        if "rotation" in (body.get("params") or {}):             # the picture's orientation: a quarter turn clockwise, refused here rather than mid-export
+            from sirilpipe import export as export_mod
+            try:
+                body["params"] = {**body["params"], "rotation": export_mod.rotation(body["params"]["rotation"])}
+            except ValueError as e:
+                raise HTTPException(400, str(e))
         s = get_session(body["folder"])
         st = s.status()
         folder = body["folder"]
@@ -1246,13 +1252,22 @@ def _state_stamp(s: Session) -> list:
             for p in (os.path.join(s.dir, n) for n in ("stack.fits", "linear.fits", "starless.fits", "stars.fits"))]
 
 
-def _raw_stack_jpeg(s: Session, side: int) -> bytes:
-    """The "before" view: the stack as it came out of Siril, only display-stretched."""
+def _raw_stack_jpeg(s: Session, side: int, rotation=0) -> bytes:
+    """The "before" view: the stack as it came out of Siril, only display-stretched, in the processed view's orientation - its rows flipped
+    like every display of a bottom-up FITS (export.display_image) and turned by the same ``rotation`` - so the split view lines up."""
     from astropy.io import fits
+    from sirilpipe import export as export_mod
     f = os.path.join(s.dir, "stack.fits")
     if not os.path.exists(f):
         raise RuntimeError("Register & integrate the dataset first")
-    return _autostretch_jpeg(fits.getdata(f), side)
+    with fits.open(f, memmap=False) as hd:
+        a, hdr = np.asarray(hd[0].data), hd[0].header
+    turn = export_mod.rotation(rotation)
+    if a.ndim == 3 and a.shape[0] in (1, 3):
+        a = np.moveaxis(a, 0, -1)                                # (H, W, C), the orientation helpers' layout
+    if export_mod.bottom_up(hdr):
+        a = a[::-1]
+    return _autostretch_jpeg(export_mod.orient(a, turn), side)
 
 
 PREVIEW_SEQ: dict[str, int] = {}             # session dir -> number of the newest preview request
@@ -1277,7 +1292,7 @@ def preview(body: dict = Body(...)):
     try:
         t0 = time.time()
         if which == "before":
-            data = _raw_stack_jpeg(s, size)
+            data = _raw_stack_jpeg(s, size, params.get("rotation"))
         else:
             data = s.preview_jpeg(params, max_side=size, superseded=lambda: PREVIEW_SEQ.get(s.dir) != n)
     except PreviewSuperseded:
