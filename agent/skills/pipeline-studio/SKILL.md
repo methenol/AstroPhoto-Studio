@@ -49,6 +49,10 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   HDR-blends tiers 2x apart or more (inverse variance in radiance, clipped cores from the short subs); `joint` = one
   stack of every exposure (one rejection over all subs, long subs' clipped cores averaged in). stack_meta
   `exposures` lists each exposure used and its tier; `hdr` the blend.
+- `normalisation`: photometric (default: each sub's channels scaled by the flux ratio of common stars, then Siril
+  `-norm=add`) | addscale (Siril's location + dispersion scale - the dispersion is mostly sky noise, so a night with a
+  brighter sky is scaled down too far: uneven rejection, coloured speckles in galaxy cores). stack_meta
+  `normalisation_info` has the factors' range, stars used and why it fell back to addscale if it did.
 - `local_norm` per-frame background (seqsubsky deg 1 per sub) - for gradients that change between subs (measured), and
   for field rotation (measured from the registration).
 - `pattern_correction` CMOS row banding fix when measured.

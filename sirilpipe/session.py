@@ -325,6 +325,34 @@ class Session:
             return v
         return "joint" if sp.get("hdr", True) in (False, 0, "false", "off") else "blend"
 
+    @staticmethod
+    def _normalisation(stack_params: dict | None) -> str:
+        """How the frames are put on one scale before Siril integrates them (stack parameter ``normalisation``):
+        ``photometric`` (default) = each frame's channels scaled by the flux ratio of common stars (photonorm), Siril
+        then matching the sky pedestal (``-norm=add``); ``addscale`` = Siril's own location + dispersion scale."""
+        v = str((stack_params or {}).get("normalisation") or "photometric").lower()
+        return v if v in workflow.NORMALISATIONS else "photometric"
+
+    def _photometric(self, seq: str, rows: list[dict], inc: list[int], sp: dict, rs: dict, medf, progress,
+                     tiers: dict[int, int] | None = None, tier_refs: dict[int, list[int]] | None = None) -> tuple[str, dict]:
+        """Photometric normalisation of the registered frames (``photonorm``) when the setting asks for it: returns
+        (Siril ``-norm=`` for the stack, report).  Frames that do not allow it (too few common stars) keep Siril's
+        addscale for the whole stack - recorded, not hidden."""
+        from . import photonorm
+        if self._normalisation(sp) != "photometric":
+            return "addscale", {"method": "addscale", "applied": False, "why": "normalisation = addscale (setting)"}
+        from .imagemm_stage import read_seq
+        t0 = time.time()
+        src_nums = read_seq(os.path.join(self.process, f"{seq}_.seq"))["nums"]
+        radius = float(np.clip(2.0 * float(medf or 3.0) * float(rs.get("scale", 1.0)), 3.0, 12.0))
+        rep = photonorm.normalise_sequence(self.process, seq, rows, inc, src_nums, radius, tiers=tiers, tier_refs=tier_refs,
+                                           progress=self._cb(progress))
+        self._time("photometric_normalisation", time.time() - t0)
+        if not rep.get("applied"):
+            log.warning("photometric normalisation not applied (%s): Siril addscale", rep.get("why"))
+            return "addscale", {"method": "addscale", **rep}
+        return "add", {"method": "photometric", **rep}
+
     def _hdr_wanted(self, stack_params: dict | None = None) -> bool:
         """An HDR blend: the dataset's exposures span more than one blend tier and ``exposure_combine`` is ``blend``."""
         return bool(self.fs and len(set(self.fs.blend_tiers())) > 1 and self._exposure_combine(stack_params) == "blend")
@@ -821,17 +849,22 @@ class Session:
                            expect=[f"r_{seq}_.seq"], count_glob=f"r_{seq}_[0-9]*.fit", total=len(inc),
                            label="Applying registration")
             self._time("apply_registration", time.time() - t0)
-            t0 = time.time()
             groups = sorted({rows[i].get("tier", 0) for i in inc})
+            hdr_stack = bool(hdr_on and len(groups) > 1)
+            norm, norm_info = self._photometric(seq, rows, inc, sp, rs, medf, progress,
+                                                *(self._tier_refs(rows, inc) if hdr_stack else (None, None)))
+            t0 = time.time()
             hdr_info = None
-            if hdr_on and len(groups) > 1:
-                arr, hdr, hdr_info = self._stack_hdr(runner, seq, rows, inc, groups, rs, rej, progress, weight=workflow.weighting(sp))
+            if hdr_stack:
+                arr, hdr, hdr_info = self._stack_hdr(runner, seq, rows, inc, groups, rs, rej, progress, weight=workflow.weighting(sp), norm=norm)
             else:
-                runner.run(workflow.stack_script(self.process, seq, rej, len(inc), weight=workflow.weighting(sp)), "stack", expect=["stack_raw.fit"],
+                runner.run(workflow.stack_script(self.process, seq, rej, len(inc), weight=workflow.weighting(sp), norm=norm), "stack", expect=["stack_raw.fit"],
                            label="Stacking")
                 arr, hdr = fitsio.read_rgb(os.path.join(self.process, "stack_raw.fit"))
             self._time("stack", time.time() - t0)
             meta = self._finish_stack(arr, hdr, sp, rs, rej, inc, rows, medf, progress, hdr_info)
+            meta["normalisation"] = norm_info.get("method", "addscale")
+            meta["normalisation_info"] = {k: v for k, v in norm_info.items() if k != "factors"}
             if hdr_dropped:
                 meta["hdr_left_out"] = hdr_dropped
             workflow.clean_registered(self.process)
@@ -914,6 +947,8 @@ class Session:
             self.last_reference = rows[ref_idx]["name"] if ref_idx is not None else self._reference_name(seq, rows)
             runner.run(workflow.apply_script(self.process, seq, n, [i for i in range(len(rows)) if i not in applied], rs, reference=ref_idx), "apply_registration",
                        expect=[f"r_{seq}_.seq"], count_glob=f"r_{seq}_[0-9]*.fit", total=len(inc), label="Applying registration (frame subsets)")
+            sub_hdr = bool(hdr_on and len({rows[i].get("tier", 0) for i in inc}) > 1)
+            norm, _ = self._photometric(seq, rows, inc, sp, rs, medf, progress, *(self._tier_refs(rows, inc) if sub_hdr else (None, None)))
             rseq = parse_seq(os.path.join(self.process, f"r_{seq}_.seq"))
             pos_all = {sf.filenum - 1: k + 1 for k, sf in enumerate(rseq.frames)}             # frame index -> 1-based position in the r_ sequence
             pos_of = {i: p_ for i, p_ in pos_all.items() if i in set(inc)}                    # the stacked frames among them
@@ -929,11 +964,12 @@ class Session:
                     groups = sorted({rows[i].get("tier", 0) for i in members})
                     if hdr_on and len(groups) > 1:
                         a, _, _ = self._stack_hdr(runner, seq, rows, members, groups, rs, rej, progress, only_inc=True,
-                                                  weight=workflow.weighting(sp))
+                                                  weight=workflow.weighting(sp), norm=norm)
                     else:
                         others = [p_ for i, p_ in pos_all.items() if i not in mset]          # every registered frame not in the subset
                         ref = min(members, key=lambda i: rows[i].get("wfwhm") or rows[i].get("fwhm") or 1e9)
-                        runner.run(workflow.subset_stack_script(self.process, seq, n_reg, others, pos_of[ref], rej, o, len(members), weight=workflow.weighting(sp)),
+                        runner.run(workflow.subset_stack_script(self.process, seq, n_reg, others, pos_of[ref], rej, o, len(members), weight=workflow.weighting(sp),
+                                                                norm=norm),
                                    "stack", expect=[f"{o}.fit"], label=f"Stacking ({name}: {len(members)} frames)")
                         a, _ = fitsio.read_rgb(os.path.join(self.process, f"{o}.fit"))
                     # -maximize sizes the canvas to the frames stacked, so the subset's canvas is shifted against the stack's by a whole number of
@@ -951,8 +987,20 @@ class Session:
             self.last_subsets = shifts
             return out
 
+    @staticmethod
+    def _tier_refs(rows: list[dict], inc: list[int]) -> tuple[dict[int, int], dict[int, list[int]]]:
+        """(row -> blend tier, tier -> its reference candidates): the frames of the tier's longest exposure, best wFWHM
+        first - the frame ``_stack_hdr`` stacks each tier onto (the tier stack is in that exposure's units)."""
+        tiers = {i: rows[i].get("tier", 0) for i in inc}
+        refs = {}
+        for g in set(tiers.values()):
+            mem = [i for i in inc if tiers[i] == g]
+            t_ref = max(float(rows[i]["exptime"]) for i in mem)
+            refs[g] = sorted((i for i in mem if float(rows[i]["exptime"]) == t_ref), key=lambda i: rows[i].get("wfwhm") or 1e9)
+        return tiers, refs
+
     def _stack_hdr(self, runner: SirilRunner, seq: str, rows: list[dict], inc: list[int], groups: list[int], rs: dict,
-                   rej: dict, progress, only_inc: bool = False, weight: str = "wfwhm"):
+                   rej: dict, progress, only_inc: bool = False, weight: str = "wfwhm", norm: str = "addscale"):
         """Stack each blend tier (``dataset.FrameSet.blend_tiers``: the exposure groups within ``HDR_RATIO`` of each
         other) of the one registered sequence, then blend them (workflows.md 9.2).
 
@@ -983,7 +1031,7 @@ class Session:
             best = min((i for i in members if float(rows[i]["exptime"]) == t_ref), key=lambda i: rows[i].get("wfwhm") or 1e9)
             mix = sorted({float(rows[i]["exptime"]) for i in members})
             out = f"stack_raw_g{g}"
-            runner.run(workflow.group_stack_script(self.process, seq, n_reg, others, pos_of[best], rej, out, len(members), weight=weight),
+            runner.run(workflow.group_stack_script(self.process, seq, n_reg, others, pos_of[best], rej, out, len(members), weight=weight, norm=norm),
                        f"stack_group{g}", expect=[f"{out}.fit"],
                        label=f"Stacking ({' + '.join(f'{t:g}' for t in mix)} s group)")
             a, h = fitsio.read_rgb(os.path.join(self.process, f"{out}.fit"))
@@ -1011,11 +1059,13 @@ class Session:
         f0 = self.fs.first
         scale = float(rs.get("scale", 1.0))
         hm_all = [rows[i]["H"] for i in inc]
+        sz_all = self._row_sizes(rows, inc)
         offs = []
         conv = None
         for g, a in zip(gidx, stacks):
-            hm_g = [rows[i]["H"] for i in inc if rows[i].get("tier", 0) == g]
-            dx, dy, conv = stackpost.group_offset(a, hm_g, hm_all, (f0.width, f0.height), scale, conv)
+            ig = [i for i in inc if rows[i].get("tier", 0) == g]
+            hm_g = [rows[i]["H"] for i in ig]
+            dx, dy, conv = stackpost.group_offset(a, hm_g, hm_all, sz_all, scale, conv, group_size=self._row_sizes(rows, ig))
             offs.append([dx, dy])
         canvas = (max(o[1] + a.shape[1] for o, a in zip(offs, stacks)), max(o[0] + a.shape[2] for o, a in zip(offs, stacks)))
         placed = [stackpost.paste(a, canvas, o[0], o[1]) for a, o in zip(stacks, offs)]
@@ -1050,6 +1100,14 @@ class Session:
         hdr["LIVETIME"] = float(sum(g["live_time"] for g in info["groups"]))
         return blend, hdr, info
 
+    def _row_sizes(self, rows: list[dict], idx: list[int]) -> list[tuple[int, int]]:
+        """Each row's own frame size (width, height): nights of different binning give frames of different sizes, and
+        the projected frame outlines (crop, coverage map, HDR group placement) must be drawn at each frame's own."""
+        by_path = {f.path: (f.width, f.height) for f in self.fs.frames}
+        by_name = {f.name: (f.width, f.height) for f in self.fs.frames}
+        f0 = self.fs.first
+        return [by_path.get(rows[i].get("path")) or by_name.get(rows[i].get("name")) or (f0.width, f0.height) for i in idx]
+
     def _finish_stack(self, arr: np.ndarray, hdr, sp: dict, rs: dict, rej: dict, inc: list[int], rows: list[dict],
                       medf, progress, hdr_info: dict | None = None) -> dict:
         """Crop the raw stack by coverage, write ``stack.fits`` and build the metadata."""
@@ -1059,18 +1117,19 @@ class Session:
         H, W = arr.shape[1:]
         do_crop = bool(sp.get("crop", True))
         thr = float(sp.get("crop_threshold", 1.0) or 1.0)          # 1.0: the area every frame covers (Siril's minimum framing) - no rim seams
-        hgroups = None
+        hgroups = hgroup_sizes = None
         if hdr_info and hdr_info.get("groups"):          # HDR: crop to where every group has data, else a seam (M 45: 15 s group alone) shows
-            hgroups = [[rows[i]["H"] for i in inc if rows[i].get("tier", 0) == g["group"] and rows[i].get("H")]
-                       for g in hdr_info["groups"]]
+            gidx = [[i for i in inc if rows[i].get("tier", 0) == g["group"] and rows[i].get("H")] for g in hdr_info["groups"]]
+            hgroups = [[rows[i]["H"] for i in gi] for gi in gidx]
+            hgroup_sizes = [self._row_sizes(rows, gi) for gi in gidx]
         f0 = self.fs.first
         info: dict = {"method": "off"}
         box = (0, 0, W, H)
         if do_crop:
             hm = [rows[i]["H"] for i in inc if rows[i].get("H")]
-            box, info = stackpost.auto_crop(arr, hm if len(hm) == len(inc) else None, (f0.width, f0.height),
+            box, info = stackpost.auto_crop(arr, hm if len(hm) == len(inc) else None, self._row_sizes(rows, inc),
                                             float(rs.get("scale", 1.0)), thr, hgroups,
-                                            getattr(self, "_hdr_footprint", None) if hdr_info else None)
+                                            getattr(self, "_hdr_footprint", None) if hdr_info else None, hgroup_sizes)
         x, y, w, h = box
         out = np.ascontiguousarray(arr[:, y:y + h, x:x + w])
         scale = float(rs.get("scale", 1.0))
@@ -1079,7 +1138,7 @@ class Session:
         if band and band.get("applied") and hasattr(hdr, "add_history"):
             hdr.add_history(f"AstroPhoto Studio: {band['command']} on {band['pattern']} subs")
         fitsio.write_rgb(self._p("stack.fits"), out, fitsio.strip_wcs(hdr))   # the inherited WCS no longer fits
-        self._write_maps(box, inc, rows, (f0.width, f0.height), scale, (W, H), info)
+        self._write_maps(box, inc, rows, self._row_sizes(rows, inc), scale, (W, H), info)
         self._time("crop", time.time() - t0)
         cb(1, 1, "Cropping")
         valid = out[:, ::4, ::4]
@@ -1132,7 +1191,7 @@ class Session:
             hm = [rows[i]["H"] for i in inc if rows[i].get("H")]
             if len(hm) == len(inc) and hm:
                 conv = (info or {}).get("convention") or "FHF"
-                cov, _ = stackpost.frame_coverage(hm, sub_size[0], sub_size[1], scale, canvas, conv, down=1)
+                cov, _ = stackpost.frame_coverage(hm, 0, 0, scale, canvas, conv, down=1, sizes=stackpost.frame_sizes(sub_size, len(hm)))
                 cov = cov[y:y + h, x:x + w].astype(np.float32)
                 _fits.PrimaryHDU(cov).writeto(self._p("coverage.fits"), overwrite=True)
         except Exception as e:                                        # noqa: BLE001  a missing map never fails the stack
@@ -1287,6 +1346,22 @@ class Session:
         cb(1, 1, "Cropping to the region of interest")
         return info
 
+    def _ensure_calibrated_for_imagemm(self, progress) -> None:
+        """ImageMM restores the calibrated subs on the stack's registration.  The calibrated subs are removed after a complete
+        run (``cleanup_intermediates``, sirilpipe.cleanup): calibrate and register again with the stack's own settings - the same
+        inputs and options give Siril's same registration, and the stage's origin search verifies the frames land on stack.fits'
+        pixels (it refuses them otherwise)."""
+        state = read_json(os.path.join(self.process, "state.json"), {}) or {}
+        seq = state.get("seq")
+        if not seq or not os.path.exists(self._p("stack.fits")):
+            return                                   # never registered / stacked: the stage says so itself
+        if os.path.exists(os.path.join(self.process, f"{seq}_.seq")) and glob.glob(os.path.join(self.process, f"{seq}_[0-9]*.fit*")):
+            return
+        sp = dict((self.meta or {}).get("params") or {})
+        log.info("ImageMM: the calibrated subs were removed after the last run - calibrating and registering again")
+        self._ensure_registered(progress, float(sp.get("sensitivity", 1.0) or 1.0), self._debayer(sp), force=True,
+                                banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp))
+
     def _imagemm_stage(self, sp: dict, progress) -> tuple[bool, dict]:
         """Run the ImageMM stage.  Returns (imagemm.fits is usable, record for restore_meta.json)."""
         global _IMAGEMM_WARNED
@@ -1298,6 +1373,7 @@ class Session:
                 log.warning("ImageMM is not available (%s)", av["reason"])
             return False, {"state": "unavailable", "reason": av["reason"]}
         try:
+            self._ensure_calibrated_for_imagemm(progress)
             return True, {"state": "ran", **imagemm_stage.run(self.dir, self.meta, sp, self._cb(progress), self.checkpoint,
                                                               local=self._local_paths)}
         except Cancelled:

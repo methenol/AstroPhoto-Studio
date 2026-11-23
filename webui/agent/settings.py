@@ -35,6 +35,7 @@ FIELDS: dict[str, tuple[str, object]] = {
     "max_working": ("AGENT_MAX_WORKING", 1),            # tasks working on their own at once; more wait in the agent queue
     "idle_minutes": ("AGENT_IDLE_MINUTES", 30),         # a task's agent with nothing to do and nobody watching stops after this
     "auto_wake": ("AGENT_AUTO_WAKE", True),             # a job the agent started ends -> the agent is told, even between turns
+    "cleanup_intermediates": ("AGENT_CLEANUP", True),   # a finished task (done / stopped / cancelled): its Siril sequences' frames removed (sirilpipe.cleanup)
 }
 
 _LOCK = threading.Lock()

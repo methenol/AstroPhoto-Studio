@@ -804,3 +804,34 @@ def test_reference_box_reads_the_registered_sequence(tmp_path):
     assert S.sequence_placements(str(f), tuple(canvas))[3] == tuple(box)
     with pytest.raises(RuntimeError):
         S.reference_box(str(f), 9)
+
+
+def _write_rgb(path, arr):
+    fits.PrimaryHDU(np.ascontiguousarray(arr, np.float32)).writeto(path, overwrite=True)
+
+
+def test_frame_fill_tells_a_bayer_lattice_from_a_rotated_frame(tmp_path):
+    h, w = 64, 48
+    lattice = np.zeros((3, h, w), np.float32)                     # 1x Bayer drizzle at the identity: one colour per pixel
+    lattice[1, 0::2, 0::2] = lattice[1, 1::2, 1::2] = 1.0
+    lattice[0, 0::2, 1::2] = 1.0
+    lattice[2, 1::2, 0::2] = 1.0
+    rotated = np.ones((3, h, w), np.float32)                      # full data, the corners of its box empty
+    yy, xx = np.mgrid[:h, :w]
+    rotated[:, (yy + xx) < 20] = 0.0
+    _write_rgb(tmp_path / "lat.fit", lattice)
+    _write_rgb(tmp_path / "rot.fit", rotated)
+    assert S.frame_fill(str(tmp_path / "lat.fit")) < 0.05
+    assert S.frame_fill(str(tmp_path / "rot.fit")) > 0.99
+
+
+def test_probe_frame_skips_a_reference_frame_full_of_drizzle_holes(tmp_path):
+    full = np.ones((3, 32, 32), np.float32)
+    holes = full.copy()
+    holes[:, 0::2, 0::2] = holes[0, 1::2] = 0.0
+    for k, a in ((1, holes), (2, full), (3, full)):
+        _write_rgb(tmp_path / f"f{k}.fit", a)
+    prep = {"ref": 1, "frames": {k: str(tmp_path / f"f{k}.fit") for k in (1, 2, 3)}}
+    assert S.probe_frame(prep, [1, 2, 3], {1: 1.0, 2: 0.5, 3: 0.9}) == 3      # the best-weighted filled frame
+    _write_rgb(tmp_path / "f1.fit", full)
+    assert S.probe_frame(prep, [1, 2, 3], {1: 1.0, 2: 0.5, 3: 0.9}) == 1      # a filled reference frame stays the probe

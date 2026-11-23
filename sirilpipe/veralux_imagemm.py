@@ -167,7 +167,7 @@ DEFAULTS = {"iterations": 150, "kappa": 2.0, "huber_delta": 0.05, "mu": 0.1, "st
             # the lower bound's margin below the local background, in the latent's pixel sigma (change 11): M 31 rings at
             # 5-10 px round the 12 brightest stars -1.17 / -0.34 / -1.04 sigma (R / G / B) at 3, -0.02 / +0.45 / -0.07 at
             # 1, +0.5 / +1.1 / +0.5 at 0 (a halo, and a clipped noise floor: sky noise 0.8 x the stack's)
-            "bound_sigma": 1.0,
+            "bound_sigma": 1.0, "star_disc_bound": True,
             # pixels within this many px of a frame's saturated pixels (same channel) are missing data, not censored: the
             # saturated stars hold 17-37 % more light at 4-7 px than the PSF of the unsaturated ones (charge spill /
             # non-linearity next to a full well; M 31 2026-10-22), and the restoration built a shell of it round every core
@@ -704,6 +704,167 @@ class FFTConv:
 # ------------------------------------------------------------------------------
 #  IMAGEMM MATHEMATICAL CORE
 # ------------------------------------------------------------------------------
+
+DETECT_SIGMA = 5.0               # the lower bound's own star detection: peaks this many latent sigmas above a 15 px median
+
+
+def _detect_stars(img: np.ndarray, noise: float, known: list, min_sep: float = 3.0) -> list[tuple[float, float]]:
+    """(x, y) of point sources of ``img`` (H, W; NaN = no data) not already in ``known``: 5 x 5 local maxima of the image
+    smoothed over 1 px less its 15 px median filter, DETECT_SIGMA x ``noise`` above it (SExtractor-style detection on
+    the background-subtracted image) and are compact (above the 15 px median at 3 px by less than half the peak)."""
+    from scipy.ndimage import maximum_filter, median_filter
+    if noise <= 0:
+        return []
+    a = np.where(np.isfinite(img), img, np.nanmedian(img) if np.isfinite(img).any() else 0.0).astype(np.float32)
+    sm = cv2.GaussianBlur(a, (0, 0), 1.0)
+    bgm = median_filter(sm[::2, ::2], size=8, mode="nearest")
+    bgm = cv2.resize(bgm, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
+    d = sm - bgm
+    pk = (d == maximum_filter(d, 5)) & (d > DETECT_SIGMA * noise) & np.isfinite(img)      # (maxima of the background-subtracted
+    # image: on a bulge's slope a star is no maximum of the light itself)
+    ys, xs = np.nonzero(pk)
+    H, W = a.shape
+    kn = np.array(known, np.float64).reshape(-1, 2)
+    out = []
+    for y, x in zip(ys, xs):
+        if not (3 <= y < H - 3 and 3 <= x < W - 3):
+            continue
+        ring3 = np.mean([d[y - 3, x], d[y + 3, x], d[y, x - 3], d[y, x + 3]])
+        if ring3 > 0.5 * d[y, x]:                       # (not compact: nebula / galaxy structure)
+            continue
+        if len(kn) and np.min((kn[:, 0] - x) ** 2 + (kn[:, 1] - y) ** 2) < min_sep * min_sep:
+            continue
+        out.append((float(x), float(y)))
+    return out
+
+
+DISC_ANNULUS = (2.0, 8.0)        # px beyond a star's source-mask radius: the annulus its local background is fitted on
+DISC_TAPER = 12.0               # px beyond a star's disc over which its plane hands the bound back to the mesh
+LOCAL_R_MAX = 20                 # px: a source whose PSF-predicted light ends within this is a star for the disc bound
+
+
+def local_background(a: np.ndarray, valid, sources=None, box: int = 32, discs: list | None = None) -> np.ndarray:
+    """The background under the sources, per channel (C, H, W) numpy, for the lower bound: the source-masked mesh
+    background of SExtractor (Bertin & Arnouts 1996; photutils Background2D) - per ``box`` x ``box`` px cell the
+    3-sigma clipped median of the pixels outside ``sources`` ((H, W) bool, ``_source_mask``), a cell with less than
+    half of them free filled from its neighbours, the mesh median-filtered over 3 x 3 cells and interpolated
+    bicubically - and the smaller of that and the 5 x 5 minimum of the image smoothed over 1 px (the bottom of a dark
+    lane narrower than a cell).
+
+    The bound had been taken from the image itself (min of a 36 px median and that 5 x 5 minimum): inside a bright
+    star's blurred halo both are the halo, and the restoration could not take that light into the star - a flat
+    plateau to ~20 px round every bright star, coloured glows after finishing (M 31 2026-10-23: +0.5-1.5 sigma at
+    11-21 px with the bound, ~0 without).
+
+    ``discs`` ((x, y, radius, extended) per source, ``_source_mask``): under each star's own disc the background is the
+    light just outside it - a plane fitted, 3-sigma clipped, on the annulus radius + 2 .. radius + 8 px (the local
+    annulus of aperture photometry), other stars' discs left out - instead of the mesh.  The mesh, a median over
+    3 x 3 cells of 32 px, cannot follow a galaxy bulge's curvature: round M 81's nucleus it lay far below the disk
+    under the stars, the bound held nothing there, and the restoration dug dark moats round every star on the bulge
+    (-1.1 / -3.7 sigma median / worst against a local fit, the stack +0.1 / -1.0; the frames' data said that zone was
+    brighter: stack - reblurred restoration +0.7-0.9 sigma at 6-12 px).  The annulus lies beyond the star's light, so
+    its halo can still go into the star; extended sources (a nucleus: the mask at its largest) keep the mesh."""
+    from scipy.ndimage import median_filter
+    C, H, W = a.shape
+    out = np.empty((C, H, W), np.float32)
+    v = np.broadcast_to(np.asarray(valid, bool), (C, H, W))
+    ny, nx = max(1, int(math.ceil(H / box))), max(1, int(math.ceil(W / box)))
+    for c in range(C):
+        img = np.where(v[c], a[c], np.nan).astype(np.float32)
+        free = np.isfinite(img) & (~sources if sources is not None else True)
+        mesh = np.full((ny, nx), np.nan, np.float64)
+        for j in range(ny):
+            for i in range(nx):
+                cell = img[j * box:(j + 1) * box, i * box:(i + 1) * box]
+                fm = free[j * box:(j + 1) * box, i * box:(i + 1) * box]
+                if fm.sum() < 0.5 * fm.size:
+                    continue
+                q = cell[fm].astype(np.float64)
+                for _ in range(3):
+                    md = np.median(q); sd = 1.4826 * np.median(np.abs(q - md))
+                    keep = np.abs(q - md) <= 3.0 * max(sd, 1e-30)
+                    if keep.all():
+                        break
+                    q = q[keep]
+                mesh[j, i] = np.median(q)
+        if not np.isfinite(mesh).any():
+            mesh[:] = np.nanmedian(img) if np.isfinite(img).any() else 0.0
+        while not np.isfinite(mesh).all():                   # (empty cells from their neighbours, outward)
+            pad = np.pad(mesh, 1, constant_values=np.nan)
+            nb = np.stack([pad[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+            with np.errstate(all="ignore"):
+                fillv = np.nanmedian(nb, 0)
+            mesh = np.where(np.isfinite(mesh), mesh, fillv)
+        mesh = median_filter(mesh, size=3, mode="nearest")
+        # (cell centres at (k + 0.5) box: cubic interpolation onto the pixel grid)
+        yy = (np.arange(H) + 0.5) / box - 0.5
+        xx = (np.arange(W) + 0.5) / box - 0.5
+        from scipy.ndimage import map_coordinates
+        gy, gx = np.meshgrid(np.clip(yy, 0, ny - 1), np.clip(xx, 0, nx - 1), indexing="ij")
+        bgc = map_coordinates(mesh, [gy, gx], order=3, mode="nearest").astype(np.float32)
+        if discs:
+            bgc = _star_disc_background(bgc, img, discs)
+        fill = np.nanmedian(img) if np.isfinite(img).any() else 0.0
+        g1 = cv2.erode(cv2.GaussianBlur(np.where(np.isfinite(img), img, fill).astype(np.float32), (0, 0), 1.0), np.ones((5, 5), np.uint8))
+        # (everywhere, the sources too: in a star's halo the 5 x 5 minimum is the halo, above the mesh, so the mesh
+        # stands; but under a galaxy's bulge - all of it inside the stars' masks - a dust lane narrower than a cell
+        # was held up at the mesh's level, flat patches in the restoration, M 31 2026-10-24)
+        lvl = np.minimum(bgc, g1)
+        out[c] = lvl.astype(np.float32)
+    return out
+
+
+def _star_disc_background(bg: np.ndarray, img: np.ndarray, discs: list) -> np.ndarray:
+    """``bg`` (H, W) under each star's disc ((x, y, radius, extended), ``_source_mask``) taken from the plane fitted on the
+    annulus radius + DISC_ANNULUS[0] .. radius + DISC_ANNULUS[1] of ``img`` (NaN = no data), outside every star's disc,
+    3-sigma clipped twice.  The plane holds inside the disc and hands over to ``bg`` by a cosine taper out to radius +
+    DISC_TAPER px - a bound that stepped at the disc's edge printed a thin dark arc there (M 81, 18 px round a bulge star).
+    The stars' planes are blended by their taper weights w_i: sum w_i plane_i + (1 - sum w_i) bg, normalised where the
+    weights add up past 1 (a minimum let a neighbour's taper, half mesh, pull a disc's bound back down).  Extended sources
+    and annuli with fewer than 24 usable pixels keep ``bg``."""
+    H, W = img.shape
+    stars = [(x, y, r) for x, y, r, ext in discs if not ext]
+    if not stars:
+        return bg
+    occupied = np.zeros((H, W), bool)
+    for x, y, r in stars:
+        ix, iy, rr_ = int(round(x)), int(round(y)), int(math.ceil(r))
+        ya, yb, xa, xb = max(0, iy - rr_), min(H, iy + rr_ + 1), max(0, ix - rr_), min(W, ix + rr_ + 1)
+        gy, gx = np.mgrid[ya:yb, xa:xb]
+        occupied[ya:yb, xa:xb] |= (gy - y) ** 2 + (gx - x) ** 2 <= r * r
+    base = bg.astype(np.float32)
+    acc = np.zeros((H, W), np.float64)
+    wsum = np.zeros((H, W), np.float64)
+    for x, y, r in stars:
+        ro = r + DISC_ANNULUS[1]
+        R_ = int(math.ceil(max(ro, r + DISC_TAPER)))
+        ix, iy = int(round(x)), int(round(y))
+        ya, yb, xa, xb = max(0, iy - R_), min(H, iy + R_ + 1), max(0, ix - R_), min(W, ix + R_ + 1)
+        gy, gx = np.mgrid[ya:yb, xa:xb]
+        d = np.sqrt((gy - y) ** 2 + (gx - x) ** 2)
+        win = img[ya:yb, xa:xb]
+        ann = (d >= r + DISC_ANNULUS[0]) & (d <= ro) & np.isfinite(win) & ~occupied[ya:yb, xa:xb]
+        if ann.sum() < 24:
+            continue
+        A = np.stack([np.ones(int(ann.sum())), (gx[ann] - x), (gy[ann] - y)], 1)
+        v = win[ann].astype(np.float64)
+        keep = np.ones(len(v), bool)
+        coef = np.linalg.lstsq(A, v, rcond=None)[0]
+        for _ in range(2):
+            res = v - A @ coef
+            sd = 1.4826 * np.median(np.abs(res[keep] - np.median(res[keep])))
+            nk = np.abs(res) <= 3.0 * max(sd, 1e-30)
+            if nk.sum() < 24 or (nk == keep).all():
+                break
+            keep = nk
+            coef = np.linalg.lstsq(A[keep], v[keep], rcond=None)[0]
+        pv = (coef[0] + coef[1] * (gx - x) + coef[2] * (gy - y)).astype(np.float32)
+        t = np.clip((d - r) / float(DISC_TAPER), 0.0, 1.0)
+        wgt = (0.5 + 0.5 * np.cos(np.pi * t)).astype(np.float32)         # 1 inside the disc, 0 at radius + DISC_TAPER
+        acc[ya:yb, xa:xb] += wgt * pv
+        wsum[ya:yb, xa:xb] += wgt
+    return np.where(wsum > 0, (acc + np.clip(1.0 - wsum, 0.0, None) * base) / np.maximum(wsum, 1.0), base).astype(np.float32)
+
 
 class ImageMMEngine:
     def __init__(self, device_name='cpu', formal_mode=False):
@@ -2306,73 +2467,21 @@ class ImageMMEngine:
         return near & ~sat
 
     @staticmethod
-    def _local_background(x_lr, valid, sources=None, box: int = 32):
-        """The background under the sources, per channel (1, C, H, W), for the lower bound: the source-masked mesh
-        background of SExtractor (Bertin & Arnouts 1996; photutils Background2D) - per ``box`` x ``box`` px cell the
-        3-sigma clipped median of the pixels outside ``sources`` ((H, W) bool, ``_source_mask``), a cell with less than
-        half of them free filled from its neighbours, the mesh median-filtered over 3 x 3 cells and interpolated
-        bicubically - and the smaller of that and the 5 x 5 minimum of the image smoothed over 1 px (the bottom of a dark
-        lane narrower than a cell).
-
-        The bound had been taken from the image itself (min of a 36 px median and that 5 x 5 minimum): inside a bright
-        star's blurred halo both are the halo, and the restoration could not take that light into the star - a flat
-        plateau to ~20 px round every bright star, coloured glows after finishing (M 31 2026-10-23: +0.5-1.5 sigma at
-        11-21 px with the bound, ~0 without)."""
+    def _local_background(x_lr, valid, sources=None, box: int = 32, discs: list | None = None):
+        """``local_background`` on the engine's tensors: (1, C, H, W) in, (1, C, H, W) out."""
         import torch
-        from scipy.ndimage import median_filter
-        _, C, H, W = x_lr.shape
-        out = torch.empty_like(x_lr)
-        a = x_lr[0].detach().cpu().numpy()
-        v = valid[0].detach().cpu().numpy()
-        ny, nx = max(1, int(math.ceil(H / box))), max(1, int(math.ceil(W / box)))
-        for c in range(C):
-            img = np.where(v[c], a[c], np.nan).astype(np.float32)
-            free = np.isfinite(img) & (~sources if sources is not None else True)
-            mesh = np.full((ny, nx), np.nan, np.float64)
-            for j in range(ny):
-                for i in range(nx):
-                    cell = img[j * box:(j + 1) * box, i * box:(i + 1) * box]
-                    fm = free[j * box:(j + 1) * box, i * box:(i + 1) * box]
-                    if fm.sum() < 0.5 * fm.size:
-                        continue
-                    q = cell[fm].astype(np.float64)
-                    for _ in range(3):
-                        md = np.median(q); sd = 1.4826 * np.median(np.abs(q - md))
-                        keep = np.abs(q - md) <= 3.0 * max(sd, 1e-30)
-                        if keep.all():
-                            break
-                        q = q[keep]
-                    mesh[j, i] = np.median(q)
-            if not np.isfinite(mesh).any():
-                mesh[:] = np.nanmedian(img) if np.isfinite(img).any() else 0.0
-            while not np.isfinite(mesh).all():                   # (empty cells from their neighbours, outward)
-                pad = np.pad(mesh, 1, constant_values=np.nan)
-                nb = np.stack([pad[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
-                with np.errstate(all="ignore"):
-                    fillv = np.nanmedian(nb, 0)
-                mesh = np.where(np.isfinite(mesh), mesh, fillv)
-            mesh = median_filter(mesh, size=3, mode="nearest")
-            # (cell centres at (k + 0.5) box: cubic interpolation onto the pixel grid)
-            yy = (np.arange(H) + 0.5) / box - 0.5
-            xx = (np.arange(W) + 0.5) / box - 0.5
-            from scipy.ndimage import map_coordinates
-            gy, gx = np.meshgrid(np.clip(yy, 0, ny - 1), np.clip(xx, 0, nx - 1), indexing="ij")
-            bgc = map_coordinates(mesh, [gy, gx], order=3, mode="nearest").astype(np.float32)
-            fill = np.nanmedian(img) if np.isfinite(img).any() else 0.0
-            g1 = cv2.erode(cv2.GaussianBlur(np.where(np.isfinite(img), img, fill).astype(np.float32), (0, 0), 1.0), np.ones((5, 5), np.uint8))
-            # (everywhere, the sources too: in a star's halo the 5 x 5 minimum is the halo, above the mesh, so the mesh
-            # stands; but under a galaxy's bulge - all of it inside the stars' masks - a dust lane narrower than a cell
-            # was held up at the mesh's level, flat patches in the restoration, M 31 2026-10-24)
-            lvl = np.minimum(bgc, g1)
-            out[0, c] = torch.from_numpy(lvl.astype(np.float32)).to(x_lr.device)
-        return out
+        out = local_background(x_lr[0].detach().cpu().numpy(), valid[0].detach().cpu().numpy(), sources, box, discs)
+        return torch.from_numpy(out)[None].to(x_lr.device)
 
     @staticmethod
-    def _source_mask(img, points, noise: float, thresh: float = 0.5, r_min: float = 3.0, r_max: int = 80, sky: tuple = (86, 96)):
+    def _source_mask(img, points, noise: float, thresh: float = 0.5, r_min: float = 3.0, r_max: int = 80, sky: tuple = (86, 96),
+                     radii: list | None = None, psf_profile=None):
         """(H, W) bool: each source at ``points`` ((x, y)) out to where its light in ``img`` (H, W) - the median of each
         1 px ring less the median at ``sky`` px - first falls below ``thresh`` x ``noise`` (the image's pixel sigma) for
         2 rings in a row; at least ``r_min``, at most ``r_max`` px (the segmentation-and-dilation source mask of the
-        background estimation, sized by each source's own measured profile)."""
+        background estimation, sized by each source's own measured profile).  ``radii``: a list that receives (x, y, radius,
+        extended) per source drawn (``_local_background``'s star discs); ``psf_profile``: the PSF's radial profile (peak 1 at
+        r = 0, 1 px steps) that sizes a star whose mask reached ``r_max``."""
         H, W = img.shape
         R = sky[1]
         yy, xx = np.mgrid[-R:R + 1, -R:R + 1]
@@ -2398,6 +2507,27 @@ class ImageMMEngine:
                     rad = float(k - 1)
                     break
             rr_ = int(math.ceil(rad))
+            if radii is not None:
+                # (a star on a galaxy's bulge never falls to the level 86-96 px away - its surroundings are brighter, and their
+                # curvature keeps every ring above the next - and its mask reaches r_max like a nucleus's (M 81: a star 63 px from
+                # the nucleus, its disc bound left at the mesh, 20 % under the disk, and a -15 sigma crescent dug beside it).  A
+                # point source's light is the PSF's: amplitude (its peak above the 8-14 px ring) x the PSF's radial profile, out
+                # to where that falls under thresh x noise.  Within LOCAL_R_MAX px it is a star; a nucleus's does not end there)
+                if rad < r_max:
+                    radii.append((float(x), float(y), float(rad), False))
+                    continue
+                r_psf = None
+                if psf_profile is not None and len(psf_profile) > 2:
+                    core = w[R - 1:R + 2, R - 1:R + 2]
+                    ring = w[(rb >= 8) & (rb <= 14)]
+                    ring = ring[np.isfinite(ring)]
+                    if np.isfinite(core).any() and ring.size:
+                        amp = float(np.nanmax(core) - np.median(ring))
+                        if amp > 0:
+                            below = np.nonzero(amp * np.asarray(psf_profile, np.float64) < thresh * noise)[0]
+                            if below.size and below[0] <= LOCAL_R_MAX:
+                                r_psf = max(float(r_min), float(below[0]))
+                radii.append((float(x), float(y), r_psf if r_psf is not None else float(rad), r_psf is None))
             ya, yb, xa, xb = max(0, iy - rr_), min(H, iy + rr_ + 1), max(0, ix - rr_), min(W, ix + rr_ + 1)
             gy, gx = np.mgrid[ya:yb, xa:xb]
             out[ya:yb, xa:xb] |= (gy - iy) ** 2 + (gx - ix) ** 2 <= rad * rad
@@ -2522,7 +2652,7 @@ class ImageMMEngine:
     def run_imagemm(self, store: FrameStore, iterations=20, upscale_factor=1,
                     huber_delta=0.05, kappa=2.0, mu=0.1, stop_epsilon=1e-5,
                     shot_noise_scale=1.0, read_noise=0.0, saturation_level=None,
-                    psf_sigma=1.0, variance_from="model", per_channel_psf=True, latent_sigma=1.0, lower_bound="local", reference_psf=True, photometry=True, noise_model="ptc", huber_sigma=2.0, halo=False, saturated_points=False, saturated_photometry=True, psf_wings=False, psf_asymmetry=True, psf_radial_wings=True, bound_sigma=1.0, bloom_grow=4, point_init=True, point_kernel=True, censor_saturated=False, wing_correction=None, callback=None, cancel=None, log=print):
+                    psf_sigma=1.0, variance_from="model", per_channel_psf=True, latent_sigma=1.0, lower_bound="local", reference_psf=True, photometry=True, noise_model="ptc", huber_sigma=2.0, halo=False, saturated_points=False, saturated_photometry=True, psf_wings=False, psf_asymmetry=True, psf_radial_wings=True, bound_sigma=1.0, bloom_grow=4, point_init=True, point_kernel=True, censor_saturated=False, wing_correction=None, star_disc_bound=True, callback=None, cancel=None, log=print):
         """The script's ``run_imagemm`` on a ``FrameStore`` (stars from ``store.stars``).  Returns the restored image
         (C, r H, r W) float32 in the frames' units; ``self.last_run_info`` says how it went."""
         torch, _, F, _ = _torch()
@@ -2978,9 +3108,27 @@ class ImageMMEngine:
                     lab0, n0 = _label(core0)
                     pts += [(float(cx_), float(cy_)) for cy_, cx_ in center_of_mass(core0, lab0, range(1, n0 + 1))]
                 gch = 1 if channels > 1 else 0
-                src = self._source_mask(x_lr[0, gch].detach().cpu().numpy(), pts, s0[gch]) if pts else None
+                if star_disc_bound:
+                    # (every star, not only the isolated catalogue: a faint star on the bulge that findstar or the isolation test left
+                    # out kept the mesh under it and its moat - M 81 crop, -2.2 sigma)
+                    pts += _detect_stars(x_lr[0, gch].detach().cpu().numpy(), s0[gch], pts)
+                discs = []
+                prof = None
+                if star_disc_bound and kernel_list_hr is not None and len(active):
+                    k_ = torch.stack([kernel_list_hr[i] for i in active]).mean(0)[gch if channels > 1 else 0].detach().cpu().numpy()
+                    cy_, cx_ = np.unravel_index(int(np.argmax(k_)), k_.shape)
+                    ky_, kx_ = np.mgrid[:k_.shape[0], :k_.shape[1]]
+                    kr_ = np.rint(np.hypot(ky_ - cy_, kx_ - cx_)).astype(int)
+                    prof = np.array([k_[kr_ == j].mean() if (kr_ == j).any() else 0.0 for j in range(LOCAL_R_MAX + 2)]) / max(float(k_.max()), 1e-30)
+                src = self._source_mask(x_lr[0, gch].detach().cpu().numpy(), pts, s0[gch], radii=discs, psf_profile=prof) if pts else None
+                if self._ext_core is not None:
+                    # (a nucleus - the extended cores told apart from the stars - keeps the mesh, whatever its clipped peak says)
+                    ec_ = self._ext_core
+                    discs = [(dx_, dy_, dr_, ext_ or bool(ec_[min(ec_.shape[0] - 1, max(0, int(round(dy_)))), min(ec_.shape[1] - 1, max(0, int(round(dx_))))]))
+                             for dx_, dy_, dr_, ext_ in discs]
                 self.last_run_info['bound_source_fraction'] = round(float(src.mean()), 4) if src is not None else 0.0
-                bg_map = self._local_background(x_lr, m_sum > 0, src)
+                self.last_run_info['bound_star_discs'] = sum(1 for d_ in discs if not d_[3])
+                bg_map = self._local_background(x_lr, m_sum > 0, src, discs=discs if star_disc_bound else None)
                 if r > 1:
                     bg_map = F.interpolate(bg_map, scale_factor=r, mode='bilinear', align_corners=False)
                 sig0 = torch.tensor(s0, device=dev, dtype=x.dtype)[None, :, None, None]

@@ -506,6 +506,7 @@ const Agent = (() => {
         <label title="Agent processes alive at once (a working task, or a chat you have open)">Agents alive at once <input type="number" id="asRunning" value="${s.max_running}" min="1" max="8"></label>
         <label title="An agent with nothing to do and nobody watching stops after this; it resumes (same chat) when needed">Stop idle agents after (min) <input type="number" id="asIdle" value="${s.idle_minutes}" min="2"></label>
         <label class="check"><input type="checkbox" id="asWake" ${s.auto_wake ? "checked" : ""}> Wake the agent when a job it started ends</label>
+        <label class="check" title="When a task is done, stopped or cancelled: its Siril sequences' frames (calibrated / registered subs, drizzle scratch) are deleted from the task's work folder. Its single images, scripts, logs, captures and exports stay; continued, the agent rebuilds a sequence from the raw subs."><input type="checkbox" id="asClean" ${s.cleanup_intermediates !== false ? "checked" : ""}> Delete a finished task's intermediate files</label>
       </fieldset>
       <div class="row gap" style="justify-content:flex-end"><button class="btn" id="asTest">Test connection</button><button class="btn primary" id="asSave">Save</button></div>
       <div id="asResult" class="small"></div>
@@ -513,7 +514,8 @@ const Agent = (() => {
     const collect = () => {
       const b = { enabled: $("#asEnabled").checked, base_url: $("#asBase").value.trim(), model: $("#asModel").value.trim(), reasoning_effort: $("#asEffort").value,
                   thinking_format: $("#asFormat").value, context_window: +$("#asCtx").value, max_tokens: +$("#asMax").value, vision: $("#asVision").checked,
-                  max_working: +$("#asWorking").value, max_running: +$("#asRunning").value, idle_minutes: +$("#asIdle").value, auto_wake: $("#asWake").checked };
+                  max_working: +$("#asWorking").value, max_running: +$("#asRunning").value, idle_minutes: +$("#asIdle").value, auto_wake: $("#asWake").checked,
+                  cleanup_intermediates: $("#asClean").checked };
       const k = $("#asKey").value;
       if (k) b.api_key = k; else if ($("#asKeyClear") && $("#asKeyClear").checked) b.api_key = "";
       return b;

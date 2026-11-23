@@ -402,6 +402,8 @@ class StackTask(Task):
          "when": {"rejection": ["auto", "winsorized", "sigma", "mad", "linear"]}},
         {"name": "stack_weighting", "label": "Frame weighting (stack -weight)", "type": "categorical", "choices": ["wfwhm", "nbstars", "noise", "nbstack", "none"],
          "default": "wfwhm", "tune": False, "hypertune": True, "pipeline": "stack_weighting"},
+        {"name": "normalisation", "label": "Normalisation (star photometry / Siril addscale)", "type": "categorical", "choices": ["photometric", "addscale"],
+         "default": "photometric", "tune": False, "hypertune": False, "pipeline": "normalisation"},
         {"name": "exposure_combine", "label": "Exposures (HDR blend 2x apart / one stack)", "type": "categorical", "choices": ["blend", "joint"],
          "default": "blend", "tune": False, "hypertune": False, "pipeline": "exposure_combine"},
         {"name": "sensitivity", "label": "Frame rejection sensitivity", "type": "float", "low": 0.5, "high": 2.0, "default": 1.0, "tune": False, "hypertune": True, "pipeline": "sensitivity"},
@@ -520,7 +522,7 @@ class StackTask(Task):
         from .. import gates
         s, ds = ctx["session"], ctx["ds"]
         sp = {**(ctx["opts"].get("stack_params") or {}),
-              **{k: p[k] for k in ("rejection", "sigma_low", "sigma_high", "stack_weighting", "exposure_combine", "sensitivity", "mode", "drizzle_pixfrac", "drizzle_kernel",
+              **{k: p[k] for k in ("rejection", "sigma_low", "sigma_high", "stack_weighting", "exposure_combine", "normalisation", "sensitivity", "mode", "drizzle_pixfrac", "drizzle_kernel",
                                    "scale", "pattern_correction", "local_norm", "crop_threshold") if k in p}}
         apply_calibration(s, {**(ctx["opts"].get("stack_params") or {}), **p})
         t = time.time()
@@ -969,7 +971,8 @@ class RestoreTask(Task):
                       "structure at 1 - 10 % of the frame <= 15 %, no more satellite trails than Cosmic Clarity's removal leaves.  Without frames to hold "
                       "out (an HDR stack, < 6 frames) the depth gained replaces the fidelity gain (logged).")
     params = (_processing_params(["background", "bg_method", "bg_smoothing", "bg_degree", "bg_correction", "deconvolution", "denoise", "white_balance", "spcc_white_ref",
-                                  "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "linear_denoise_auto", "linear_denoise_strength", "nxt_iterations"],
+                                  "bxt_mode", "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "bxt_psf_diameter", "bxt_overlap",
+                                  "linear_denoise_auto", "linear_denoise_strength", "nxt_iterations"],
                                  {"deconvolution", "denoise"},
                                  hypertune={"background": True, "bg_method": True, "bg_smoothing": True, "bg_degree": True, "bg_correction": True,
                                             "white_balance": True, "spcc_white_ref": True,
@@ -980,6 +983,9 @@ class RestoreTask(Task):
                                        "bg_correction": {"bg_method": ["auto", "graxpert", "poly", "rbf"], "background": [True]},
                                        "spcc_white_ref": {"white_balance": ["auto"]},
                                        "deconvolution": [{"deconv_method": _STRENGTH_TOOLS}, {"deconv_stars_method": _STRENGTH_TOOLS}],
+                                       "bxt_mode": [{"deconv_method": _BXT}, {"deconv_stars_method": _BXT}],
+                                       "bxt_overlap": [{"deconv_method": _BXT}, {"deconv_stars_method": _BXT}],
+                                       "bxt_psf_diameter": {"bxt_mode": ["sharpen"], "deconv_method": _BXT},
                                        "bxt_auto": [{"deconv_method": _BXT}, {"deconv_stars_method": _BXT}],
                                        "bxt_sharpen_stars": {"bxt_auto": [False], "deconv_stars_method": _BXT},
                                        "bxt_halos": {"bxt_auto": [False], "deconv_stars_method": _BXT},
@@ -1096,7 +1102,7 @@ class RestoreTask(Task):
             if "deconvolution" in a and not {"rl", "graxpert"} & {o, st}:
                 a["deconvolution"] = float(a["deconvolution"]) > 0
             if "bxt" not in (o, st):
-                for k in ("bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos"):
+                for k in ("bxt_mode", "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "bxt_psf_diameter", "bxt_overlap"):
                     a.pop(k, None)
         if "denoise_method" in a:
             a["denoise_method"] = str(a["denoise_method"]).replace("auto", ctx.get("auto_denoise", "auto"))

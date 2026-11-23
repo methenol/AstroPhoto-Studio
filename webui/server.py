@@ -88,6 +88,9 @@ STACK_DEFAULTS = {
     "stack_weighting": "wfwhm",  # stack -weight=: wfwhm | nbstars | noise | nbstack | none
     "exposure_combine": "blend",  # several exposures of the target: blend = exposures 2x apart or more stacked apart and HDR-blended
                                   # (closer ones stacked together); joint = every exposure in one stack (session._exposure_combine)
+    "cleanup_intermediates": True,  # remove a job's intermediate files when it succeeds; after Run everything also the calibrated subs (sirilpipe.cleanup)
+    "normalisation": "photometric",  # frames on one scale before Siril stacks: photometric = star flux ratios (photonorm) + -norm=add;
+                                     # addscale = Siril's location + dispersion (the sky's noise: brighter-sky nights scaled down too far)
     "drizzle_pixfrac": 0.0,    # drizzle drop size; 0 = the rule's (1 / scale)
     "drizzle_kernel": "square",  # drizzle kernel: square | point | turbo | gaussian | lanczos2 | lanczos3
     "hypertune": False,        # Run everything: before each stage, an experiment-lab study of that stage on this dataset; the stage then runs with its best trial
@@ -944,6 +947,7 @@ def _run_job(job_id: str):
                 with s.local_copy(progress):
                     job["result"] = _run_session_job(kind, s, progress, params, stack_params, export_opts)
                 job["warnings"] = _failed_steps(s, job["started"])
+                _cleanup_after(kind, s, stack_params, job)
             job["progress"] = 1.0
             job["message"] = (f"Finished with {len(job['warnings'])} failed step{'s' if len(job['warnings']) > 1 else ''}"
                               if job.get("warnings") else "Finished")
@@ -976,6 +980,32 @@ def _run_job(job_id: str):
             PREVIEW_CACHE.clear()
             _release_device_memory()
             _save_jobs(force=True)
+
+
+CLEANUP_FULL_KINDS = ("all", "mosaic")      # a complete run: the calibrated subs go too (sirilpipe.cleanup)
+
+
+def _cleanup_after(kind: str, s, stack_params: dict | None, job: dict) -> None:
+    """Intermediate files of a successful session job (stack parameter ``cleanup_intermediates``, default on): the run's
+    scratch after every job, the calibrated subs too after a complete run (sirilpipe.cleanup).  Never fails the job."""
+    from sirilpipe import cleanup
+    sp = {**stack_defaults(), **(stack_params or {})}
+    if s is None or not _truthy(sp.get("cleanup_intermediates", True)):
+        return
+    try:
+        with s.lock:
+            freed = cleanup.session_calibrated(s.dir) if kind in CLEANUP_FULL_KINDS else cleanup.session_scratch(s.dir)
+        if freed:
+            job["cleanup"] = {"freed_bytes": freed, "level": "calibrated" if kind in CLEANUP_FULL_KINDS else "scratch"}
+            job.setdefault("log", []).append([round(time.time() - (job.get("started") or time.time()), 1),
+                                              f"Intermediate files removed: {cleanup.human(freed)}"])
+            print(f"job {job.get('id')}: intermediate files removed ({cleanup.human(freed)})", flush=True)
+    except Exception as e:                                             # noqa: BLE001
+        print(f"intermediate files not removed: {e}", flush=True)
+
+
+def _truthy(v) -> bool:
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "none", "")
 
 
 def _log_job_error(s, job, kind, stack_params):

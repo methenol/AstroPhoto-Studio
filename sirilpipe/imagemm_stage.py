@@ -84,6 +84,7 @@ PARAM_KEYS = {"imagemm_iterations": "iterations", "imagemm_huber": "huber_delta"
               "imagemm_saturated_points": "saturated_points", "imagemm_bound_sigma": "bound_sigma",
               "imagemm_saturated_photometry": "saturated_photometry", "imagemm_psf_wings": "psf_wings",
               "imagemm_psf_asymmetry": "psf_asymmetry", "imagemm_psf_radial_wings": "psf_radial_wings",
+              "imagemm_star_disc_bound": "star_disc_bound",
               "imagemm_bloom_grow": "bloom_grow", "imagemm_point_init": "point_init", "imagemm_point_kernel": "point_kernel",
               "imagemm_censor_saturated": "censor_saturated"}
 LIMITS = {"iterations": (1, 200), "kappa": (1.01, 50.0), "huber_delta": (0.001, 1.0), "mu": (0.0, 1.0),
@@ -152,6 +153,7 @@ def map_params(stack_params: dict | None) -> dict:
     kw["psf_wings"] = _flag(kw["psf_wings"])
     kw["psf_asymmetry"] = _flag(kw["psf_asymmetry"])
     kw["psf_radial_wings"] = _flag(kw["psf_radial_wings"])
+    kw["star_disc_bound"] = _flag(kw["star_disc_bound"])
     if sp.get("imagemm_bound_sigma") in (None, "", "auto"):
         # the lower bound's margin by what ImageMM restores: 1 sigma was measured for its own stars (3 left dark R / B rings round the
         # bright ones), at the price of a clipped sky (the noise's low tail cut at -1.3 sigma, 0.2 % of the pixels below -1.5 sigma
@@ -355,6 +357,42 @@ def read_frame(path: str, box: tuple[int, int, int, int], place: tuple[int, int,
             a = np.repeat(a, 3, 0)
     out[y0 - y:y1 - y, x0 - x:x1 - x] = np.moveaxis(a, 0, -1)
     return out
+
+
+PROBE_FILL = 0.9            # least fraction of a probe frame's footprint with data in every channel (see probe_frame)
+
+
+def frame_fill(path: str) -> float:
+    """Of a registered frame's footprint (pixels with data in any channel), the fraction with data in every channel:
+    ~1 for an interpolated or dithered-drizzle frame, ~0 for a 1x Bayer drizzle at the identity (one colour per
+    pixel).  The footprint, not the box: a rotated alt-az frame leaves the corners of its box empty."""
+    from astropy.io import fits
+    with fits.open(path, memmap=True, do_not_scale_image_data=True) as hdul:
+        d = np.asarray(hdul[0].data)                        # (every row: a row subsample aliases with the 2 x 2 lattice)
+    if d.ndim == 2:
+        return 1.0
+    nz = d != 0
+    anyc = nz.any(axis=0)
+    return float(nz.all(axis=0).sum() / max(1, anyc.sum()))
+
+
+def probe_frame(prep: dict, keys: list[int], weight: dict[int, float]) -> int:
+    """The registered frame that places the frames on the stack (``canvas_origin``): the registration's reference frame
+    (the stack's own grid, Siril's best frame) when its pixels hold data, else the best-weighted frame that does.
+
+    In a 1x Bayer drizzle the reference frame's transform is the identity, so each output pixel receives only the
+    photosite of its own colour: green is 50 % holes, red and blue 75 % (M 81 2026-11-22: 33 % of the pixels filled
+    against 99.9 % for its neighbours).  The flip test and the origin search on that lattice measured noise (ncc 0.03,
+    best origin on the edge of the search) and M 81 / IC 434 were refused as "[0, -3] px off stack.fits".  A middle
+    frame instead of the best one met a bright trail (C 65 2026-11-16), so the fallback goes by weight."""
+    ref = prep.get("ref")
+    order = ([ref] if ref in keys else []) + sorted((k for k in keys if k != ref), key=lambda k: -weight.get(k, 0.0))
+    fills = {}
+    for k in order[:12]:
+        fills[k] = frame_fill(prep["frames"][k])
+        if fills[k] >= PROBE_FILL:
+            return k
+    return max(fills, key=fills.get) if fills else keys[len(keys) // 2]
 
 
 def canvas_origin(seq_file: str, frame_path: str, num: int, stack: np.ndarray, crop: tuple[int, int, int, int],
@@ -1196,8 +1234,9 @@ def run(session_dir: str, stack_meta: dict, stack_params: dict, progress=None, c
             # the probe that places the frames on the stack: the registration's reference frame (the stack's own grid, and the frame
             # Siril chose as the best); the middle frame only without it.  A middle frame with a bright trail measured 2198 px of
             # "residual" on frames that sat on the stack's pixels (C 65 at 2x, 2026-11-16) and the session was refused
-            best = prep.get("ref") if prep.get("ref") in keys else keys[len(keys) // 2]
+            best = probe_frame(prep, keys, {src_nums[i]: rows[i].get("weight") or 0.0 for i in sel})
             origin, ext, flip, flip_info, shift = canvas_origin(prep["seq_file"], prep["frames"][best], best, stack, tuple(crop), canvas)
+            flip_info["probe_frame"] = best
             # (the frames into the store first, each registered frame deleted as it goes; then the saturation masks are
             # registered into the space that freed and added - side by side they needed ~65 GB for M 31's 299 frames)
             store, st = build_store(work, prep, keys, names, tuple(crop), canvas, flip, region, say, checkpoint, consume=True,

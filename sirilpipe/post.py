@@ -87,7 +87,7 @@ IGNORED_KEYS: tuple = ()
 # Improved with oiii_unmix / hoo_improved).
 EXTRA_KEYS = ("star_stretch", "stretch_boost", "hdr_method", "ghs_d2", "starnet_stride", "hubble_formula",
               "cc_sharpen", "cc_stellar_amount", "cc_nonstellar_amount", "cc_denoise", "cc_denoise_model",
-              "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "linear_denoise_auto", "linear_denoise_strength", "nxt_iterations",
+              "bxt_mode", "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "bxt_psf_diameter", "bxt_overlap", "linear_denoise_auto", "linear_denoise_strength", "nxt_iterations",
               "sky_levelling", "sky_level", "sky_median_guard", "rotation")
 # Cosmic Clarity (siril-scripts CosmicClarity_Native.py) on the stretched image: off by default (an optional path); the amounts and the model are the script's defaults
 EXTRA_DEFAULTS = {"stretch_boost": 0.0, "hubble_formula": "auto", "cc_sharpen": "off", "cc_stellar_amount": 0.5, "cc_nonstellar_amount": 0.5,
@@ -96,6 +96,10 @@ EXTRA_DEFAULTS = {"stretch_boost": 0.0, "hubble_formula": "auto", "cc_sharpen": 
                   # graxpert_strength, the published ranges); off = the values below (BXT Sharpen Stars / Sharpen Nonstellar / Adjust Star Halos; the
                   # denoiser's own strength: NXT --dn, GraXpert -strength, Siril denoise -mod; NXT --it iterations, its default 2)
                   "bxt_auto": True, "bxt_sharpen_stars": 0.3, "bxt_sharpen_nonstellar": 0.55, "bxt_halos": 0.0,
+                  # BlurXTerminator's mode: sharpen = its correct-only pass, then the sharpening; correct_only = the PSF correction alone (RC-Astro's
+                  # "Correct Only": aberrations corrected, nothing sharpened - no detail the data does not hold).  PSF diameter 0 = BXT's Automatic PSF;
+                  # tile overlap = its --overlap (default 0.2)
+                  "bxt_mode": "sharpen", "bxt_psf_diameter": 0.0, "bxt_overlap": 0.2,
                   "linear_denoise_auto": True, "linear_denoise_strength": 0.7, "nxt_iterations": 2,
                   # the final sky level: off = the Midtones slider; on = the midtones that put the sky at sky_level after the black point.
                   # sky_median_guard (on) is the floor under the slider: the midtones are solved to the edge of the sky_median gate's window
@@ -133,10 +137,15 @@ PARAM_SPEC: list[dict] = [
     _S("Linear", "spcc_white_ref", "Colour calibration: white reference", ["average_spiral_galaxy", "g2v"]),
     _R("Linear", "denoise", "Light denoise before stretch (the tool: Integration & options > Noise reduction; NoiseXTerminator, GraXpert or Siril)", 0, 1, 0.05),
     _R("Linear", "deconvolution", "Deconvolution strength (the tool: Integration & options > Deconvolution; BlurXTerminator on/off, Richardson-Lucy blend, GraXpert -strength)", 0, 1, 0.05),
-    _B("Linear", "bxt_auto", "BlurXTerminator strengths from the signal-to-noise (off: the three values below)"),
-    _R("Linear", "bxt_sharpen_stars", "BlurXTerminator Sharpen Stars (when not from the signal-to-noise)", 0, 0.7, 0.01),
-    _R("Linear", "bxt_sharpen_nonstellar", "BlurXTerminator Sharpen Nonstellar (when not from the signal-to-noise)", 0, 1, 0.01),
-    _R("Linear", "bxt_halos", "BlurXTerminator Adjust Star Halos (when not from the signal-to-noise)", -0.5, 0.5, 0.01),
+    # BlurXTerminator: shown in the Integration & options panel beside the Deconvolution tools ("host": "options")
+    {**_S("Linear", "bxt_mode", "BlurXTerminator mode (sharpen: its correct-only pass, then the sharpening below; correct_only: RC-Astro's Correct Only "
+          "- the PSF aberrations corrected, nothing sharpened, no detail the data does not hold)", ["sharpen", "correct_only"]), "host": "options"},
+    {**_B("Linear", "bxt_auto", "BlurXTerminator strengths from the signal-to-noise (off: the three values below)"), "host": "options"},
+    {**_R("Linear", "bxt_sharpen_stars", "BlurXTerminator Sharpen Stars (when not from the signal-to-noise)", 0, 0.7, 0.01), "host": "options"},
+    {**_R("Linear", "bxt_sharpen_nonstellar", "BlurXTerminator Sharpen Nonstellar (when not from the signal-to-noise)", 0, 1, 0.01), "host": "options"},
+    {**_R("Linear", "bxt_halos", "BlurXTerminator Adjust Star Halos (when not from the signal-to-noise)", -0.5, 0.5, 0.01), "host": "options"},
+    {**_R("Linear", "bxt_psf_diameter", "BlurXTerminator PSF diameter in px (0: its Automatic PSF, measured on the image's stars; sharpening only)", 0, 8, 0.1), "host": "options"},
+    {**_R("Linear", "bxt_overlap", "BlurXTerminator tile overlap (its --overlap; default 0.2)", 0, 0.5, 0.05), "host": "options"},
     _B("Linear", "linear_denoise_auto", "Linear denoise strength from the signal-to-noise x the Light denoise slider (off: the strength below)"),
     _R("Linear", "linear_denoise_strength", "Linear denoise: the tool's own strength (NXT --dn, GraXpert -strength, Siril -mod; when not from the signal-to-noise)", 0, 1, 0.01),
     _R("Linear", "nxt_iterations", "NoiseXTerminator iterations (--it, when not from the signal-to-noise; NXT's default 2)", 1, 5, 1),
@@ -251,6 +260,93 @@ def _sanitize(arr: np.ndarray) -> np.ndarray:
     if 1.0 < mx <= 4.0:
         arr = arr / np.float32(mx)
     return np.clip(arr, 0.0, 1.0)
+
+
+RL_PSF_HALF = 20                 # px: the empirical PSF's half size (41 x 41)
+RL_PSF_MIN_STARS = 10
+RL_DERING_SIGMA = 3.0            # RL's local deringing: the result held at the local background - this many sigma
+
+
+def empirical_psf(img: np.ndarray, half: int = RL_PSF_HALF, nmax: int = 200) -> tuple[np.ndarray | None, int]:
+    """The image's PSF from its own stars: isolated (no other detection inside the cut-out), unsaturated (< half the image's
+    maximum) stars 50 sigma above a 36 px median background, each centred to sub-pixel accuracy (bicubic shift by its
+    Gaussian-weighted centroid), its ring at ``half`` px subtracted, normalised to unit sum, median-combined, cut at
+    ``half`` - 1 px, made point-symmetric and non-negative.  (None, n) with fewer than RL_PSF_MIN_STARS stars."""
+    from scipy import ndimage as _nd
+    g = np.nan_to_num(np.asarray(img, np.float32))
+    hp = g - cv2.blur(g, (3, 3))
+    nz = 1.4826 * float(np.median(np.abs(hp - np.median(hp)))) / math.sqrt(8.0 / 9.0)
+    if nz <= 0:
+        return None, 0
+    bg = _nd.median_filter(g[::4, ::4], 9)
+    bg = cv2.resize(bg, (g.shape[1], g.shape[0]), interpolation=cv2.INTER_LINEAR)
+    d = cv2.GaussianBlur(g, (0, 0), 1.0) - bg
+    pk = (d == _nd.maximum_filter(d, 9)) & (d > 50.0 * nz) & (g < 0.5 * float(g.max()))
+    ys, xs = np.nonzero(pk)
+    o = np.argsort(-d[ys, xs])
+    ys, xs = ys[o], xs[o]
+    allp = np.stack([xs, ys], 1).astype(np.float64)
+    R = half + 4
+    yy, xx = np.mgrid[-R:R + 1, -R:R + 1]
+    rr = np.hypot(yy, xx)
+    yh, xh = np.mgrid[-half:half + 1, -half:half + 1]
+    inner = np.hypot(yh, xh) <= half - 2
+    cuts = []
+    for y, x in zip(ys, xs):
+        if not (R < y < g.shape[0] - R - 1 and R < x < g.shape[1] - R - 1):
+            continue
+        if int((np.hypot(allp[:, 0] - x, allp[:, 1] - y) <= R * math.sqrt(2.0)).sum()) > 1:      # (no other star in the cut-out)
+            continue
+        c = g[y - R:y + R + 1, x - R:x + R + 1].astype(np.float64)
+        w = np.clip(c - np.median(c), 0, None) * np.exp(-rr ** 2 / 8.0)
+        if w.sum() <= 0:
+            continue
+        cx, cy = float((w * xx).sum() / w.sum()), float((w * yy).sum() / w.sum())
+        c = cv2.warpAffine(c.astype(np.float32), np.float32([[1, 0, -cx], [0, 1, -cy]]), c.shape[::-1], flags=cv2.INTER_CUBIC)
+        c = c - np.median(c[(rr >= half - 2) & (rr <= half + 2)])
+        c = c[4:-4, 4:-4]
+        sm_ = float(c[inner].sum())
+        if sm_ <= 0:
+            continue
+        cuts.append(c / sm_)
+        if len(cuts) >= nmax:
+            break
+    if len(cuts) < RL_PSF_MIN_STARS:
+        return None, len(cuts)
+    p = np.median(np.stack(cuts), 0)
+    p[np.hypot(yh, xh) > half - 1] = 0.0
+    p = np.clip(p, 0.0, None)
+    p = 0.5 * (p + p[::-1, ::-1])
+    return (p / p.sum()).astype(np.float32), len(cuts)
+
+
+def rl_dering(before: np.ndarray, out: np.ndarray, k: float = RL_DERING_SIGMA) -> tuple[np.ndarray, int]:
+    """RL's result ``out`` (C, H, W) not below min(local background - ``k`` sigma, ``before``), per channel: the background
+    of ``before`` under its stars (veralux_imagemm.local_background with the stars' discs - the light just outside each
+    star, not a coarse mesh under a galaxy's bulge), sigma its pixel noise.  Returns (result, pixels raised)."""
+    from . import veralux_imagemm as V
+    C = before.shape[0]
+    g = np.asarray(before[1] if C > 1 else before[0], np.float32)
+    def _noise(a):
+        hp_ = a - cv2.blur(a, (3, 3))
+        return 1.4826 * float(np.median(np.abs(hp_ - np.median(hp_)))) / math.sqrt(8.0 / 9.0)
+    nz = _noise(g)
+    if nz <= 0:
+        return out, 0
+    psf, _ = empirical_psf(g)
+    if psf is not None:
+        yh, xh = np.mgrid[:psf.shape[0], :psf.shape[1]]
+        rp = np.rint(np.hypot(yh - psf.shape[0] // 2, xh - psf.shape[1] // 2)).astype(int)
+        prof = np.array([psf[rp == j].mean() if (rp == j).any() else 0.0 for j in range(V.LOCAL_R_MAX + 2)]) / float(psf.max())
+    else:
+        prof = None
+    pts = V._detect_stars(g, nz, [])
+    discs: list = []
+    src = V.ImageMMEngine._source_mask(g, pts, nz, radii=discs, psf_profile=prof) if pts else None
+    bg = V.local_background(np.asarray(before, np.float32), np.ones(before.shape, bool), src, discs=discs)
+    lb = np.stack([np.minimum(bg[c] - k * _noise(np.asarray(before[c], np.float32)), before[c]) for c in range(C)])
+    raised = out < lb
+    return np.where(raised, lb, out).astype(np.float32), int(raised.sum())
 
 
 def normalise_scale(arr: np.ndarray) -> tuple[np.ndarray, float]:
@@ -1322,7 +1418,7 @@ class Restorer:
         t0 = time.time()
         try:
             tools.rcastro.require("bxt")
-            self.arr, meta = self._rc("bxt", self.arr, "bxtc", correct_only=True)
+            self.arr, meta = self._rc("bxt", self.arr, "bxtc", correct_only=True, **self._bxt_overlap())
             self.psf_corrected = True
             s.add("psf-correction", "rc-astro bxt", seconds=time.time() - t0, correct_only=True, flags=meta.get("flags"))
         except Cancelled:
@@ -1495,6 +1591,14 @@ class Restorer:
             else:
                 self._deconvolve_region(tool, region, d)
 
+    def _bxt_overlap(self) -> dict:
+        """BlurXTerminator's --overlap when the setting differs from its default (an at-default value is not passed)."""
+        try:
+            ov = round(float(np.clip(float(self.p.get("bxt_overlap", 0.2)), 0.0, 0.5)), 3)
+        except (TypeError, ValueError):
+            return {}
+        return {} if abs(ov - 0.2) < 1e-9 else {"overlap": ov}
+
     def _deconvolve_region(self, tool: str, region: str, d: float) -> None:
         """``tool`` on ``region`` ("both", "objects" or "stars") at strength ``d``."""
         s = self.steps
@@ -1507,6 +1611,23 @@ class Restorer:
             return
         if tool in ("auto", "bxt"):
             t0 = time.time()
+            if str(self.p.get("bxt_mode") or "sharpen") == "correct_only":
+                # the user's BlurXTerminator mode: the correct-only pass (psf_correction) is the whole of it - no sharpening
+                if self.psf_corrected:
+                    s.add("deconvolution", "rc-astro bxt", "skipped", region=region, mode="correct_only",
+                          note="BlurXTerminator mode = correct only: the PSF corrected (step psf-correction), nothing sharpened")
+                    return
+                try:
+                    tools.rcastro.require("bxt")
+                    bxt_ok = True
+                except (ToolUnavailable, ToolError):
+                    bxt_ok = False
+                if bxt_ok or tool == "bxt":
+                    # (BXT can run but its correct-only pass did not - ImageMM restored part of the image - or BXT alone was chosen and
+                    # cannot run: either way BXT does not sharpen; only Auto with BXT missing goes on down its chain)
+                    s.add("deconvolution", "rc-astro bxt", "skipped" if bxt_ok else "unavailable", region=region, mode="correct_only",
+                          note="BlurXTerminator mode = correct only: nothing sharpened (its correct-only pass: see psf-correction)")
+                    return
             try:                                                     # BlurXTerminator sharpening (auto PSF)
                 tools.rcastro.require("bxt")
                 # BXT sharpen with the 1-2 h smart-scope values (research/pro-workflow.md A5/B3: Sharpen Stars 0.25-0.35, Nonstellar 0.5-0.6, halos 0; Brecher's 0.5/0.9 are
@@ -1525,8 +1646,12 @@ class Restorer:
                     sn = 0.0
                 extra: dict = {}
                 fwhm = float(self.meta.get("fwhm_px") or 0)
-                if self.p.get("bxt_manual_psf") and 1.0 < fwhm:        # RC-Astro manual: PSF diameter = the measured star FWHM in px (max 8)
+                psf_d = float(self.p.get("bxt_psf_diameter") or 0.0)
+                if psf_d > 0:                                           # the user's PSF diameter (BXT's Automatic PSF off)
+                    extra = {"ansp": False, "nsd": round(min(8.0, psf_d), 2)}
+                elif self.p.get("bxt_manual_psf") and 1.0 < fwhm:        # RC-Astro manual: PSF diameter = the measured star FWHM in px (max 8)
                     extra = {"ansp": False, "nsd": min(8.0, fwhm)}
+                extra.update(self._bxt_overlap())
                 self.arr, meta = self._rc("bxt", self.arr, "bxt", ss=ss, sn=sn, ash=ash, **extra)
                 s.add("deconvolution", "rc-astro bxt", seconds=time.time() - t0, region=region, ss=round(ss, 3), sn=round(sn, 3), ash=ash, snr=round(snr, 2),
                       strengths="signal-to-noise" if _flag(self.p.get("bxt_auto", True)) else "manual", flags=meta.get("flags"), **extra)
@@ -1543,7 +1668,10 @@ class Restorer:
             else:
                 s.add("deconvolution", "graxpert", "unavailable", region=region, note="GraXpert is not installed")
         t0 = time.time()
-        # DESIGN: rl -iters=10..30 -alpha=3000 -tv.  fftw_timelimit=0 = FFTW "estimate" planning: with Siril's default
+        # DESIGN: rl -iters=10..30 -alpha=3000 -tv, with -mul: Richardson-Lucy's own multiplicative update.  Without it Siril
+        # runs gradient descent with a 0.0005 step (its help: "By default the gradient descent method is used with a default
+        # step size of 0.0005") and 10-30 iterations left the image as it was (M 81 2026-11-23: the brightest peak 0.7320 ->
+        # 0.7328).  fftw_timelimit=0 = FFTW "estimate" planning: with Siril's default
         # (measure, 60 s per plan) the first run on every new image size spent 10+ minutes planning FFTs (measured:
         # 1200 px crop 101 s -> 6 s once the wisdom existed; with the limit at 0 a 1800 px crop takes 13 s from scratch).
         iters = int(round(10 + 20 * d))
@@ -1552,14 +1680,34 @@ class Restorer:
             if region != "both":                                     # Siril's rl has no star / nonstellar control: blended in through the star mask
                 m = self.star_mask()
                 w = (m if region == "stars" else 1.0 - m)[None]
+            # the PSF: the image's own stars stacked (makepsf load) - Siril's makepsf stars is a fitted Gaussian / Moffat without the
+            # real wing, and RL left the wing's light where it was, a ring detached from every sharpened core (M 81: the lobe 2.5 %
+            # of the peak at 7 px).  Too few isolated stars: makepsf stars.
+            psf, n_psf = empirical_psf(self.arr[1] if self.arr.shape[0] > 1 else self.arr[0])
+            if psf is not None:
+                from astropy.io import fits as _fits
+                _fits.PrimaryHDU(psf).writeto(os.path.join(self.work, "rl_psf.fit"), overwrite=True)
+                mk = "makepsf load rl_psf.fit"
+            else:
+                mk = "makepsf stars"
             out, _ = _siril_image(self.work, s, "rl", self.arr, self.header,
-                                  f"set core.fftw_timelimit=0\nmakepsf stars\nrl -iters={iters} -alpha=3000 -tv\n"
+                                  f"set core.fftw_timelimit=0\n{mk}\nrl -iters={iters} -alpha=3000 -tv -mul\n"
                                   "set core.fftw_timelimit=60", "Deconvolution",
                                   timeout=RL_TIMEOUT)
-            res = _sanitize(out)
+            out = np.nan_to_num(np.asarray(out, np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+            # local deringing: RL's dark rings round the stars (-2.5 % of the peak at 3-5 px with a correct PSF; any regularisation
+            # left -1.5 %) held at the local background - 3 sigma (the star-disc-aware bound of the ImageMM restoration,
+            # veralux_imagemm.local_background) and never above the input: PixInsight's local deringing support, in effect
+            out, n_der = rl_dering(self.arr, out)
+            # on the input's scale: RL conserves the flux and lifts star cores above 1 (2.7 on M 81).  _sanitize divided the WHOLE
+            # result by its maximum, and the blend then mixed two scales: the galaxy and the sky came out 44 % darker.  Only the
+            # pixels above 1 are brought to 1, each pixel's channels by one factor (its colour kept), as ImageMM's restoration is.
+            from .imagemm_stage import clip_preserving_colour
+            res, n_over = clip_preserving_colour(out)
             self.arr = (self.arr + np.float32(d) * w * (res - self.arr)).astype(np.float32)     # strength = linear blend
-            s.add("deconvolution", "siril rl", seconds=time.time() - t0, region=region, iterations=iters, alpha=3000, tv=True,
-                  blend=round(d, 2), **({"through": "star mask" if region == "stars" else "inverted star mask"} if region != "both" else {}))
+            s.add("deconvolution", "siril rl", seconds=time.time() - t0, region=region, iterations=iters, alpha=3000, tv=True, method="multiplicative",
+                  psf=f"empirical ({n_psf} stars)" if psf is not None else "makepsf stars", deringed_px=n_der,
+                  blend=round(d, 2), cores_above_1=n_over, **({"through": "star mask" if region == "stars" else "inverted star mask"} if region != "both" else {}))
         except SIRIL_FAILS as e:
             s.add("deconvolution", "siril rl", "failed", time.time() - t0, region=region, note=str(e).splitlines()[0])
 

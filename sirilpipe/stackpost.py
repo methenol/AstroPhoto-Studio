@@ -30,9 +30,20 @@ def roi_box(width: int, height: int, percent: float) -> tuple[int, int, int, int
 CONVENTIONS = ("FHF", "inv", "H", "FinvF")      # tried in this order; the best IoU against the data wins
 
 
-def frame_coverage(H_list: list[list[float]], width: int, height: int, scale: float, canvas: tuple[int, int],
+def frame_sizes(sub_size, n: int) -> list[tuple[int, int]]:
+    """``sub_size`` as one (width, height) per frame: a single (w, h) is every frame's size; a list gives each its own
+    (nights of different binning: the Seestar S50 Pro's 1080 x 1920 binned and 2160 x 3840 frames in one stack)."""
+    if sub_size and isinstance(sub_size[0], (tuple, list)):
+        if len(sub_size) != n:
+            raise ValueError(f"{len(sub_size)} frame sizes for {n} homographies")
+        return [(int(w), int(h)) for w, h in sub_size]
+    return [(int(sub_size[0]), int(sub_size[1]))] * n
+
+
+def frame_coverage(H_list: list[list[float]], width, height, scale: float, canvas: tuple[int, int],
                    convention: str = "H", down: int = 4,
-                   origin: tuple[float, float] | None = None) -> tuple[np.ndarray, tuple[float, float]]:
+                   origin: tuple[float, float] | None = None,
+                   sizes: list[tuple[int, int]] | None = None) -> tuple[np.ndarray, tuple[float, float]]:
     """How many registered frames cover each (down-sampled) pixel of the -framing=max canvas.
 
     ``H_list``: 3x3 homographies (row-major, Siril's image -> reference); ``width/height``: sub size in pixels;
@@ -40,18 +51,29 @@ def frame_coverage(H_list: list[list[float]], width: int, height: int, scale: fl
     (what ``-framing=max`` + ``-maximize`` builds).  ``convention``: ``"FHF"`` = Siril's stored homography acts on
     y-flipped (top-down) pixel coordinates, i.e. ``F H F`` with ``F: y -> height - y`` (this reproduced the canvas of
     a rotating Seestar stack to 0.002 IoU and 0.3 px extent); ``"H"``, ``"inv"``, ``"FinvF"`` are the alternatives
-    the callers also try, since Siril's orientation is not documented."""
-    corners = np.array([[0, 0, 1], [width, 0, 1], [width, height, 1], [0, height, 1]], dtype=np.float64).T
-    F = np.array([[1, 0, 0], [0, -1, height], [0, 0, 1]], dtype=np.float64)
+    the callers also try, since Siril's orientation is not documented.
+
+    ``sizes``: each frame's own (width, height) in place of ``width`` x ``height`` - a frame binned 2 x 2 is half the
+    size of a full-resolution one and its homography carries the 2x.  Drawn at one size, the full-resolution frames
+    covered a quarter of their area, the "covered by every frame" crop shrank to that quarter and C 33's Veil (in the
+    middle of the field) was cut away: a stack of stars only (2026-11-23)."""
+    sizes = list(sizes) if sizes is not None else [(width, height)] * len(H_list)
+    if len(sizes) != len(H_list):
+        raise ValueError(f"{len(sizes)} frame sizes for {len(H_list)} homographies")
     polys = []
-    for h in H_list:
+    # the output side's flip is one for every frame (its height only translates all outlines alike: the origin absorbs
+    # it); the input side's is the frame's own height
+    F_out = np.array([[1, 0, 0], [0, -1, 0], [0, 0, 1]], dtype=np.float64)
+    for h, (fw, fh) in zip(H_list, sizes):
+        corners = np.array([[0, 0, 1], [fw, 0, 1], [fw, fh, 1], [0, fh, 1]], dtype=np.float64).T
+        F_in = np.array([[1, 0, 0], [0, -1, fh], [0, 0, 1]], dtype=np.float64)
         M = np.asarray(h, dtype=np.float64).reshape(3, 3)
         if convention == "inv":
             M = np.linalg.inv(M)
         elif convention == "FHF":
-            M = F @ M @ F
+            M = F_out @ M @ F_in
         elif convention == "FinvF":
-            M = F @ np.linalg.inv(M) @ F
+            M = F_out @ np.linalg.inv(M) @ F_in
         p = M @ corners
         p = (p[:2] / p[2]) * scale
         polys.append(p.T)
@@ -131,13 +153,15 @@ def valid_mask(stack: np.ndarray) -> np.ndarray:
 
 def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tuple[int, int], scale: float,
               threshold: float, group_hmats: list[list[list[float]]] | None = None,
-              footprint: np.ndarray | None = None) -> tuple[tuple[int, int, int, int], dict]:
+              footprint: np.ndarray | None = None,
+              group_sizes: list[list[tuple[int, int]]] | None = None) -> tuple[tuple[int, int, int, int], dict]:
     """Crop box for a -framing=max stack plus a report of how the coverage was obtained.
 
     Coverage by geometry (projected frame outlines, validated against the data mask with both homography
     conventions; IoU >= 0.95 required); otherwise the data mask alone (any frame covers = threshold ignored,
     reported).  ``footprint``: HDR, the area every exposure group has data in (the crop stays inside it, whichever
-    way the coverage was obtained)."""
+    way the coverage was obtained).  ``sub_size``: one (w, h) or each frame's own (``frame_sizes``); ``group_sizes``:
+    the sizes of ``group_hmats``' frames when they differ."""
     valid = valid_mask(stack)
     H, W = valid.shape
     geo_valid = valid
@@ -149,7 +173,7 @@ def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tupl
         best = (0.0, None, None)
         for conv in CONVENTIONS:
             try:
-                c, _ = frame_coverage(hmats, sub_size[0], sub_size[1], scale, (W, H), conv)
+                c, _ = frame_coverage(hmats, 0, 0, scale, (W, H), conv, sizes=frame_sizes(sub_size, len(hmats)))
             except Exception:
                 continue
             vs = cv2.resize(geo_valid.astype(np.uint8), (c.shape[1], c.shape[0]), interpolation=cv2.INTER_AREA) > 0
@@ -168,10 +192,11 @@ def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tupl
     if cov is not None and group_hmats and len(group_hmats) > 1:
         # HDR: EVERY exposure group must cover the kept area (else a single-group strip shows as a seam):
         # coverage = the smallest per-group fraction of its frames, threshold applied to that fraction
-        _, origin = frame_coverage(hmats, sub_size[0], sub_size[1], scale, (W, H), info["convention"])
+        _, origin = frame_coverage(hmats, 0, 0, scale, (W, H), info["convention"], sizes=frame_sizes(sub_size, len(hmats)))
         frac = None
-        for hg in group_hmats:
-            cg, _ = frame_coverage(hg, sub_size[0], sub_size[1], scale, (W, H), info["convention"], origin=origin)
+        for k, hg in enumerate(group_hmats):
+            gs = group_sizes[k] if group_sizes else frame_sizes(sub_size, len(hg))
+            cg, _ = frame_coverage(hg, 0, 0, scale, (W, H), info["convention"], origin=origin, sizes=gs)
             f = cg.astype(np.float32) / max(len(hg), 1)
             frac = f if frac is None else np.minimum(frac, f)
         # as a count against the smallest group: ``crop_box`` keeps pixels with coverage >= threshold x n_ref (a fraction with n_ref = 1 would
@@ -430,23 +455,26 @@ def equalize_backgrounds(img: np.ndarray, valid: np.ndarray) -> list[float]:
     return f
 
 
-def group_offset(stack: np.ndarray, hmats_group: list, hmats_all: list, sub_size: tuple[int, int], scale: float,
-                 convention: str | None = None) -> tuple[int, int, str]:
+def group_offset(stack: np.ndarray, hmats_group: list, hmats_all: list, sub_size, scale: float,
+                 convention: str | None = None, group_size=None) -> tuple[int, int, str]:
     """Pixel offset (dx, dy) of an exposure-group stack's canvas inside the canvas of all frames, from the projected
-    frame outlines (origin = minimum corner), with the homography convention validated on the stack's own data."""
+    frame outlines (origin = minimum corner), with the homography convention validated on the stack's own data.
+    ``sub_size`` / ``group_size``: one (w, h) or each frame's own, of ``hmats_all`` / ``hmats_group``."""
+    gsz = frame_sizes(group_size if group_size is not None else sub_size, len(hmats_group))
+    asz = frame_sizes(sub_size, len(hmats_all))
     valid = valid_mask(stack)
     H, W = valid.shape
     best = (-1.0, convention)
     if convention is None:
         for conv in CONVENTIONS:
-            c, _ = frame_coverage(hmats_group, sub_size[0], sub_size[1], scale, (W, H), conv)
+            c, _ = frame_coverage(hmats_group, 0, 0, scale, (W, H), conv, sizes=gsz)
             vs = cv2.resize(valid.astype(np.uint8), (c.shape[1], c.shape[0]), interpolation=cv2.INTER_AREA) > 0
             iou = float(((c > 0) & vs).sum()) / max(1.0, float(((c > 0) | vs).sum()))
             if iou > best[0]:
                 best = (iou, conv)
         convention = best[1]
-    _, (gx, gy) = frame_coverage(hmats_group, sub_size[0], sub_size[1], scale, (W, H), convention)
-    _, (ax, ay) = frame_coverage(hmats_all, sub_size[0], sub_size[1], scale, (W, H), convention)
+    _, (gx, gy) = frame_coverage(hmats_group, 0, 0, scale, (W, H), convention, sizes=gsz)
+    _, (ax, ay) = frame_coverage(hmats_all, 0, 0, scale, (W, H), convention, sizes=asz)
     return int(round(gx - ax)), int(round(gy - ay)), convention
 
 

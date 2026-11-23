@@ -784,3 +784,57 @@ def test_point_initial_tells_a_nucleus_from_a_star_without_moving_anything(tmp_p
     ext = np.zeros(core.shape, bool)
     out, _ = V.ImageMMEngine._point_initial(x, core, 1.0, [1e-3] * C, extended=ext, move=False)
     assert ext[core].all() and torch.equal(out, x)
+
+
+# ---------------------------------------------------------------- the lower bound under stars (2026-11-23, M 81 bulge moats)
+def test_star_disc_background_follows_the_surface_round_the_star_and_has_no_edge():
+    from sirilpipe import veralux_imagemm as V
+    H = W = 120
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    surface = 1.0 + 0.01 * xx + 0.005 * yy                            # a tilted galaxy disk
+    img = surface + 5.0 * np.exp(-((xx - 60) ** 2 + (yy - 60) ** 2) / (2 * 1.5 ** 2))
+    mesh = np.full((H, W), 0.5, np.float32)                           # a mesh far below the disk (the bulge's 3 x 3-cell median)
+    out = V._star_disc_background(mesh, img, [(60.0, 60.0, 10.0, False)])
+    assert abs(out[60, 60] - surface[60, 60]) < 0.01                  # under the star: the plane of its surroundings
+    assert abs(out[60, 50] - surface[60, 50]) < 0.01
+    assert abs(out[60, 60 + 10 + int(V.DISC_TAPER) + 2] - 0.5) < 1e-6  # beyond the taper: the mesh
+    step = np.abs(np.diff(out[60, 60:100]))
+    assert step.max() < 0.25 * (surface[60, 60] - 0.5)                # handed over without a step (no arc at the disc's edge)
+
+
+def test_star_disc_background_blends_overlapping_discs_and_skips_extended():
+    from sirilpipe import veralux_imagemm as V
+    img = np.full((100, 100), 2.0)
+    mesh = np.full((100, 100), 1.0, np.float32)
+    out = V._star_disc_background(mesh, img, [(40.0, 50.0, 8.0, False), (55.0, 50.0, 8.0, False)])
+    assert abs(out[50, 47] - 2.0) < 1e-3                              # between two stars: neither taper pulls it to the mesh
+    same = V._star_disc_background(mesh, img, [(50.0, 50.0, 80.0, True)])
+    assert np.array_equal(same, mesh)
+
+
+def test_detect_stars_finds_compact_peaks_not_galaxy_structure():
+    from sirilpipe import veralux_imagemm as V
+    H = W = 160
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    rng = np.random.default_rng(0)
+    img = 100.0 * np.exp(-np.hypot(xx - 80, yy - 80) / 25.0) + rng.normal(0, 0.1, (H, W))
+    img += 3.0 * np.exp(-((xx - 40) ** 2 + (yy - 110) ** 2) / (2 * 1.3 ** 2))
+    found = V._detect_stars(img.astype(np.float32), 0.1, [])
+    assert any(abs(x - 40) <= 1 and abs(y - 110) <= 1 for x, y in found)
+    assert not any(abs(x - 80) <= 3 and abs(y - 80) <= 3 for x, y in found)    # the bulge's centre is not a star
+
+
+def test_source_mask_sizes_a_bulge_star_by_the_psf():
+    from sirilpipe import veralux_imagemm as V
+    H = W = 260
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    bulge = 50.0 * np.exp(-np.hypot(xx - 130, yy - 100) / 40.0)       # everything round the star brighter than 86-96 px away
+    star = 4.0 * np.exp(-((xx - 130) ** 2 + (yy - 150) ** 2) / (2 * 1.5 ** 2))
+    prof = np.exp(-np.arange(22) ** 2 / (2 * 1.5 ** 2))
+    radii = []
+    V.ImageMMEngine._source_mask((bulge + star).astype(np.float32), [(130.0, 150.0)], 0.01, radii=radii, psf_profile=prof)
+    x, y, r, ext = radii[0]
+    assert not ext and r <= V.LOCAL_R_MAX
+    radii = []
+    V.ImageMMEngine._source_mask((bulge + star).astype(np.float32), [(130.0, 150.0)], 0.01, radii=radii)    # without the PSF: extended, as before
+    assert radii[0][3]

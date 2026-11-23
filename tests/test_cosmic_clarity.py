@@ -239,6 +239,7 @@ def test_rl_objects_through_the_star_mask_then_bxt_stars(tmp_path, monkeypatch, 
     mask[30:50, 50:70] = 1.0
     monkeypatch.setattr(post, "star_footprint_mask", lambda work, steps, arr, header: (mask, {"stars": 1}))
     monkeypatch.setattr(post, "_siril_image", lambda work, steps, name, arr, header, *a, **k: (arr * 0.5, header))
+    monkeypatch.setattr(post, "rl_dering", lambda before, out, k=3.0: (out, 0))           # (the fake RL halves the sky: routing only)
     r = _restorer(tmp_path, {"deconv_method": "rl", "deconv_stars_method": "bxt"}, {"deconvolution": 0.5})
     before = r.arr.copy()
     r.deconvolve()
@@ -255,6 +256,7 @@ def test_auto_stars_unlicensed_falls_back_to_masked_rl(tmp_path, monkeypatch, fa
     mask[30:50, 50:70] = 1.0
     monkeypatch.setattr(post, "star_footprint_mask", lambda work, steps, arr, header: (mask, {"stars": 1}))
     monkeypatch.setattr(post, "_siril_image", lambda work, steps, name, arr, header, *a, **k: (arr * 0.5, header))
+    monkeypatch.setattr(post, "rl_dering", lambda before, out, k=3.0: (out, 0))           # (the fake RL halves the sky: routing only)
     r = _restorer(tmp_path, {"deconv_method": "none", "deconv_stars_method": "auto"}, {"deconvolution": 1.0})
     before = r.arr.copy()
     r.deconvolve()
@@ -372,7 +374,8 @@ def test_darkstar_unavailable_runs_no_other_remover(tmp_path, monkeypatch, fakes
 
 def test_cc_settings_are_shown_in_the_options_panel():
     opt = {p["key"] for p in post.PARAM_SPEC if p.get("host") == "options"}
-    assert opt == {"cc_sharpen", "cc_stellar_amount", "cc_nonstellar_amount", "cc_denoise", "cc_denoise_model"}
+    assert opt == {"cc_sharpen", "cc_stellar_amount", "cc_nonstellar_amount", "cc_denoise", "cc_denoise_model",
+                   "bxt_mode", "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "bxt_psf_diameter", "bxt_overlap"}
     assert all(k in post.EXTRA_KEYS and k in post.EXTRA_DEFAULTS for k in opt)
 
 
@@ -597,3 +600,72 @@ def test_super_resolution_is_cropped_back_to_the_frame(tmp_path, cc_stub, monkey
     out, _ = cc_stub.run("superres", x, ["--scale", "2"], work=str(tmp_path))
     assert out.shape == (3, 120, 160)
     assert np.array_equal(out, np.repeat(np.repeat(x, 2, 1), 2, 2))
+
+
+def test_bxt_correct_only_mode_corrects_and_never_sharpens(tmp_path, fakes):
+    _, rc = fakes
+    r = _restorer(tmp_path, {}, {"bxt_mode": "correct_only"})
+    r.psf_correction()
+    r.deconvolve()
+    assert rc.calls == ["bxt"] and rc.params[0].get("correct_only") is True          # the correct-only pass alone
+    rec = [x for x in r.steps.records if x["step"] == "deconvolution" and x["tool"] == "rc-astro bxt"]
+    assert rec and all(x["status"] == "skipped" for x in rec)
+
+
+def test_bxt_correct_only_without_its_pass_still_does_not_sharpen(tmp_path, fakes):
+    _, rc = fakes
+    r = _restorer(tmp_path, {}, {"bxt_mode": "correct_only"})
+    r.deconvolve()                                                                    # (no psf_correction: ImageMM's case)
+    assert rc.calls == []
+
+
+def test_bxt_sharpen_mode_takes_the_psf_diameter_and_overlap(tmp_path, fakes):
+    _, rc = fakes
+    r = _restorer(tmp_path, {}, {"bxt_psf_diameter": 3.5, "bxt_overlap": 0.3})
+    r.psf_correction()
+    r.deconvolve()
+    assert rc.calls == ["bxt", "bxt"]
+    assert rc.params[0].get("overlap") == 0.3 and rc.params[0].get("correct_only") is True
+    assert rc.params[1].get("nsd") == 3.5 and rc.params[1].get("ansp") is False and rc.params[1].get("overlap") == 0.3
+
+
+def test_bxt_flags_for_the_new_options(tmp_path):
+    from sirilpipe import tools
+    import json, os
+    schema = json.load(open(os.path.join(os.path.dirname(tools.__file__), "data", "rc-astro-bxt.json")))
+    f = tools.build_flags(schema, {"ss": 0.3, "sn": 0.55, "ash": 0.0, "ansp": False, "nsd": 3.5, "overlap": 0.3})
+    assert "--no-ansp" in f and "--nsd" in f and "--overlap" in f
+
+
+def test_empirical_psf_recovers_the_stars_profile():
+    rng = np.random.default_rng(5)
+    H = W = 700                                                       # (40 stars: a real field's density, most of them isolated)
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    img = 0.05 + rng.normal(0, 1e-4, (H, W))
+    sig = 1.6
+    for _ in range(40):
+        x, y = rng.uniform(30, W - 30), rng.uniform(30, H - 30)
+        img += rng.uniform(0.05, 0.2) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sig * sig))
+    psf, n = post.empirical_psf(img.astype(np.float32))
+    assert psf is not None and n >= post.RL_PSF_MIN_STARS
+    c = psf.shape[0] // 2
+    prof = psf[c, c:c + 5] / psf[c, c]
+    assert np.allclose(prof, np.exp(-np.arange(5) ** 2 / (2 * sig * sig)), atol=0.05)
+    assert abs(psf.sum() - 1.0) < 1e-5
+
+
+def test_rl_dering_lifts_rings_below_the_local_background_and_nothing_else():
+    rng = np.random.default_rng(6)
+    H = W = 200
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    sky = 0.05 + 0.0002 * xx
+    before = np.stack([sky + rng.normal(0, 1e-3, (H, W)) + 0.3 * np.exp(-((xx - 100) ** 2 + (yy - 100) ** 2) / 8.0)] * 3).astype(np.float32)
+    out = before.copy()
+    rr = np.hypot(xx - 100, yy - 100)
+    out[:, (rr >= 4) & (rr <= 6)] -= 0.02                            # a dark ring, 20 sigma deep
+    fixed, n = post.rl_dering(before, out)
+    assert n > 0
+    ring = (rr >= 4) & (rr <= 6)
+    assert (fixed[1][ring] >= sky[ring] - 3 * 1.2e-3 - 1e-3).all()   # held at about the local background - 3 sigma
+    far = rr > 30
+    assert np.array_equal(fixed[:, far], out[:, far])                 # the noise elsewhere untouched

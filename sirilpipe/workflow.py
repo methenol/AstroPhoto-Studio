@@ -568,11 +568,15 @@ def unstackable_max_framing(seq_file: str) -> bool:
     return len(sizes) > 1 and ident
 
 
+NORMALISATIONS = ("photometric", "addscale")   # stack parameter ``normalisation`` (session._normalisation, photonorm)
+
+
 def stack_script(process_dir: str, seq: str, rej: dict, n_stacked: int, out: str = "stack_raw",
-                 weight: str = "wfwhm", output_norm: bool = True) -> str:
+                 weight: str = "wfwhm", output_norm: bool = True, norm: str = "addscale") -> str:
     """The final integration of the registered frames.  Flags: the community consensus of siril.md section 5.6
-    (``-norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm``; ``-fastnorm`` above 1000 frames)."""
-    args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", "-norm=addscale"]
+    (``-norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm``; ``-fastnorm`` above 1000 frames).
+    ``norm``: Siril's ``-norm=``; ``add`` when the frames were scaled photometrically first (photonorm)."""
+    args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", f"-norm={norm}"]
     if output_norm:
         args.append("-output_norm")
     args += ["-rgb_equal", "-maximize", "-32b", "-rejmap"]          # -rejmap: one merged rejection map (Siril docs), shown in the Diagnostics tab
@@ -586,7 +590,7 @@ def stack_script(process_dir: str, seq: str, rej: dict, n_stacked: int, out: str
 
 
 def subset_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int], ref_pos: int, rej: dict, out: str, n_stacked: int,
-                        weight: str = "wfwhm") -> str:
+                        weight: str = "wfwhm", norm: str = "addscale") -> str:
     """Stack a subset of the registered sequence with the stack's own flags (``stack_script``): ``others`` = 1-based positions (in the r_
     sequence) of the frames left out, ``ref_pos`` = the position of a frame of the subset (``setref``: the normalisation reference must be one
     of the stacked frames).  Every frame of the r_ sequence lies on the one -framing=max canvas, so the subset stack has the stack's pixel grid."""
@@ -594,12 +598,12 @@ def subset_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int
     for a, b in ranges([o - 1 for o in others]):
         lines.append(f"unselect r_{seq} {a + 1} {b + 1}")
     lines.append(f"setref r_{seq} {ref_pos}")
-    body = stack_script(process_dir, seq, rej, n_stacked, out=out, weight=weight).split("\n", 1)[1]
+    body = stack_script(process_dir, seq, rej, n_stacked, out=out, weight=weight, norm=norm).split("\n", 1)[1]
     return "\n".join(lines) + "\n" + body.replace(" -rejmap", "")
 
 
 def group_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int], ref_pos: int, rej: dict,
-                       out: str, n_stacked: int, weight: str = "wfwhm") -> str:
+                       out: str, n_stacked: int, weight: str = "wfwhm", norm: str = "addscale") -> str:
     """Stack ONE blend tier (exposure groups within ``dataset.HDR_RATIO``) of the registered sequence (HDR).  ``others`` =
     1-based positions (in the r_ sequence) of the frames of the other tiers, ``ref_pos`` = position of the best frame of
     the tier's longest exposure.
@@ -613,7 +617,7 @@ def group_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int]
     for a, b in ranges([o - 1 for o in others]):
         lines.append(f"unselect r_{seq} {a + 1} {b + 1}")
     lines.append(f"setref r_{seq} {ref_pos}")
-    args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", "-norm=addscale", "-maximize", "-32b"]
+    args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", f"-norm={norm}", "-maximize", "-32b"]
     if weight:
         args.append(f"-weight={weight}")                            # the stack's frame weighting (``weighting``)
     args.append("-filter-included")

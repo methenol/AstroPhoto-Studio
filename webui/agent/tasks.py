@@ -228,6 +228,33 @@ class TaskManager:
         for tid, s in list(self.sirils.items()):        # a Siril session whose agent is gone
             if tid not in self.bridges and now - s.last_used > 120:
                 self.close_siril(tid)
+        self.clean_finished()
+
+    CLEAN_STATES = ("done", "stopped", "cancelled")
+
+    def clean_finished(self) -> int:
+        """The agent setting ``cleanup_intermediates`` (default on): every finished task (done / stopped / cancelled) with no
+        agent alive, no Siril session and no job of its own running loses its Siril sequences' frames and ``drizztmp``
+        (sirilpipe.cleanup.agent_task) - once per finish (``cleaned`` >= ``updated``).  Returns the bytes freed."""
+        from sirilpipe import cleanup
+        if not self.settings().get("cleanup_intermediates", True):
+            return 0
+        freed = 0
+        for t in self._all():
+            tid = t.get("id")
+            if not tid or t.get("state") not in self.CLEAN_STATES or tid in self.bridges or tid in self.sirils:
+                continue
+            if (t.get("cleaned") or 0) >= (t.get("updated") or 0) or self._has_active_job(tid, t):
+                continue
+            try:
+                n = cleanup.agent_task(self.task_dir(tid))
+                freed += n
+                self.update(tid, lambda x: x.update(cleaned=time.time() + 1, cleaned_bytes=(x.get("cleaned_bytes") or 0) + n))
+                if n:
+                    log.info("agent task %s (%s): intermediate files removed (%s)", tid, t.get("state"), cleanup.human(n))
+            except Exception as e:                                    # noqa: BLE001
+                log.warning("agent task %s: intermediate files not removed: %s", tid, e)
+        return freed
 
     def _has_active_job(self, tid: str, t: dict | None = None) -> bool:
         t = t or self.load(tid)

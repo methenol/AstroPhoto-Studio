@@ -280,3 +280,23 @@ def test_auto_crop_with_groups_uses_the_threshold_not_every_frame():
     box, info = sp.auto_crop(stack, hm_a + hm_b, (W, H), 1.0, 0.3, [hm_a, hm_b])
     assert info.get("groups_all_cover")
     assert box[2] >= W - 0.3 * 76 - 12 and box[3] >= H - 0.3 * 57 - 12       # at least the 30 %-coverage area, not the 100 % one (W - 76)
+
+
+def test_coverage_of_frames_of_different_binning_draws_each_at_its_own_size():
+    """Nights of different binning (Seestar S50 Pro 1080 x 1920 binned / 2160 x 3840): the binned frames' homographies
+    carry the 2x.  Drawn at one size the full-resolution frames covered a quarter of their area and the crop of the
+    area every frame covers lost the target (C 33, 2026-11-23)."""
+    from sirilpipe import stackpost
+    full = [[1, 0, 0, 0, 1, 0, 0, 0, 1]] * 3
+    binned = [[2, 0, 0, 0, 2, 0, 0, 0, 1]] * 2
+    hm = full + binned
+    sizes = [(200, 400)] * 3 + [(100, 200)] * 2
+    cov, origin = stackpost.frame_coverage(hm, 0, 0, 1.0, (200, 400), "H", down=1, sizes=sizes)
+    assert origin == (0.0, 0.0)
+    assert (cov == 5).mean() > 0.97                                 # every frame covers the whole field
+    one, _ = stackpost.frame_coverage(hm, 100, 200, 1.0, (200, 400), "H", down=1)
+    assert (one == 5).mean() < 0.3                                  # the old single-size outline: a quarter
+    stack = np.ones((3, 400, 200), np.float32)
+    box, info = stackpost.auto_crop(stack, hm, sizes, 1.0, 1.0)
+    assert box[2] > 180 and box[3] > 380, box
+    assert stackpost.frame_sizes((10, 20), 2) == [(10, 20), (10, 20)]
