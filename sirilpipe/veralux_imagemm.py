@@ -115,6 +115,15 @@ switches (``run_imagemm`` arguments, ``imagemm_*`` settings), on by default.
     values on their common scale is the pixel's lower bound, and the saturated-core step keeps the nucleus as restored.  Result: the nucleus follows the stack to 0.5-2 % at 15 px in every channel.
 37. ``_point_initial``'s wing photometry is used only at a signal-to-noise of ``SAT_WING_SNR`` (its own sigma_F = 1.2533 sigma /
     sqrt(sum n k^2)): with the dense rings where the kernel is ~0 it returned 1e17-1e20 x the clipped light (IC 434, 2026-11-02).
+38. Each frame's transmission per channel, s_t,c: the median star flux ratio of the frame's channel c to the frames' mean image's
+    channel c (green's where a channel has fewer than 5 measurable stars), the relative normalisation y'_c = (y_c - P_t,c) / s_t,c and
+    every variance term on that channel's scale - as the stack normalises each channel of each frame - and each channel's noise floor
+    green's times the channel's measured pixel noise over green's (the floor was green's for all three).  One s_t from green for all
+    three put a frame whose colour throughput differs from the mean on the wrong red / blue scale, and the plane P_t,c fitted to
+    y_c - s_t M_c took the galaxy's unmatched light (M 81 Seestar, three nights 2026-11-20/22/23: the raw stars' R/G is 1.48 on the
+    first night and 0.73-0.82 on the others; ImageMM's nucleus R/G 1.32-1.37 against the stack's 1.69 - the 4-20 px ring's red and
+    blue at 0.70 / 0.74 of the stack, its green 0.86 - and a magenta disc; the 172 frames of one throughput alone restored to
+    1.67).  The drop of a cloudy frame (change 21) still reads green's s_t.
 34. The point a saturated star starts from is its PSF, not a delta (``point_kernel``): ``_point_initial`` deposits the light its wings' photometry
     measures through the frames' own mean kernel (``keff`` - the mean extended frame kernel convolved with g_sigma, the very basis the wing amplitude was
     least-squared on, support to 80 px) instead of through a 1 px Gaussian, because a star deposited as a delta has no halo for the restoration to
@@ -912,6 +921,32 @@ class ImageMMEngine:
         mad = np.median(np.abs(valid_pixels - med))
         return float(max(1.4826 * mad, 1e-6))
 
+    @staticmethod
+    def _channel_noise_ratio(img_np: np.ndarray) -> np.ndarray:
+        """(C,) each channel's pixel noise over green's (change 38): the robust scatter (MAD) of the 3 x 3 high-pass on the
+        frame's finite pixels, the high-pass keeping a white noise's 8/9 in every channel alike."""
+        C = img_np.shape[0]
+        g = 1 if C > 1 else 0
+        out = np.ones(C, np.float64)
+        sig = []
+        for c in range(C):
+            a = img_np[c]
+            fin = np.isfinite(a)
+            if fin.mean() < 0.5:
+                sig.append(np.nan)
+                continue
+            f = np.where(fin, a, 0.0).astype(np.float32)
+            w = fin.astype(np.float32)
+            mean3 = cv2.blur(f, (3, 3)) / np.maximum(cv2.blur(w, (3, 3)), 1e-6)
+            hp = (a - mean3)[fin & (cv2.blur(w, (3, 3)) > 0.99)]
+            hp = hp[:: max(1, hp.size // 1_000_000)]
+            sig.append(1.4826 * float(np.median(np.abs(hp - np.median(hp)))) if hp.size else np.nan)
+        if np.isfinite(sig[g]) and sig[g] > 0:
+            for c in range(C):
+                if np.isfinite(sig[c]) and sig[c] > 0:
+                    out[c] = sig[c] / sig[g]
+        return out
+
     def _mask_and_norm(self, d, norm_factor, sat_norm, saturated=None, idx=None):
         """build_mask_and_variance's mask and d_norm on the GPU.  PIPELINE (changes 4, 5): m = the finite pixels of
         the store (NaN = no data / saturated); the explicit saturation level, when given, as in the script."""
@@ -919,11 +954,12 @@ class ImageMMEngine:
         finite = torch.isfinite(d)
         d_norm = torch.clamp(torch.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0), min=0.0) / float(max(norm_factor, 1e-6))
         if idx is not None and getattr(self, "_norm", None) is not None:
-            scale_t = self._norm[1]
+            s_c = torch.tensor(np.broadcast_to(np.asarray(self._norm[1][idx], np.float64), (d_norm.shape[1],)).copy(),
+                               dtype=d_norm.dtype, device=d_norm.device)          # (change 38: per channel)
             pl = torch.tensor(self._planes[idx], dtype=d_norm.dtype, device=d_norm.device)
             X, Y = self._grid
             P = pl[:, 0, None, None] + pl[:, 1, None, None] * X[None] + pl[:, 2, None, None] * Y[None]
-            d_norm = torch.clamp((d_norm - P[None]) / float(scale_t[idx]), min=0.0)
+            d_norm = torch.clamp((d_norm - P[None]) / s_c[None, :, None, None], min=0.0)
         m = finite
         if saturated is not None:
             m = m & ~saturated
@@ -1039,7 +1075,9 @@ class ImageMMEngine:
         median is weighted by sqrt(s_t) and every frame measures the same slope: pooled unweighted, an HDR set's
         60 s + 120 s frames (s_t 0.5 / 1) mixed two variances into one slope."""
         N, C, n = cube.shape
-        w_t = np.sqrt(np.clip(np.asarray(scale_t, np.float64), 1e-6, None)).astype(np.float32)[:, None] if scale_t is not None else np.ones((N, 1), np.float32)
+        # (change 38: s_t per channel, (N, C); a (N,) scale is every channel's)
+        s_w = np.ones((N, C)) if scale_t is None else np.broadcast_to(np.asarray(scale_t, np.float64).reshape(N, -1), (N, C))
+        w_all = np.sqrt(np.clip(s_w, 1e-6, None)).astype(np.float32)
         H, W = ref_img.shape
         g = cv2.GaussianBlur(np.nan_to_num(ref_img), (0, 0), 1.0)
         grad = np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)).ravel()[pick]
@@ -1047,6 +1085,7 @@ class ImageMMEngine:
         slopes, inter = [], []
         for c in range(C):
             x = cube[:, c] - sky_t[:, c][:, None].astype(np.float32)
+            w_t = w_all[:, c][:, None]
             med = np.nanmedian(x, 0)
             var = (1.4826 * np.nanmedian(np.abs((x - med[None]) * w_t), 0)) ** 2
             ok = smooth & np.isfinite(med) & np.isfinite(var) & (np.sum(np.isfinite(x), 0) >= max(5, N // 2))
@@ -2722,7 +2761,7 @@ class ImageMMEngine:
         log(f"Loading dataset ({n_imgs} frames) and Solving PSFs...")
         var_floors = []
         sky_t = np.zeros((n_imgs, channels), np.float64)
-        scale_t = np.ones(n_imgs, np.float64)
+        scale_t = np.ones((n_imgs, channels), np.float64)                  # (change 38: per channel)
         acc = np.zeros((channels, height, width), np.float32)
         cnt = np.zeros((channels, height, width), np.float32)
         satc = np.zeros((height, width), np.int32)
@@ -2745,7 +2784,10 @@ class ImageMMEngine:
             cnt[ok] += 1
             if not self.formal_mode:
                 sigma_bg = self._robust_bg_sigma(np.where(np.isfinite(d_np), np.maximum(d_np, 0.0), 0.0) / norm_factor)
-                var_floors.append(sigma_bg * sigma_bg)
+                # (change 38) each channel's floor: green's (the script's estimate, unchanged) times the channel's pixel noise
+                # relative to green's in this frame (M 81 Seestar frames: R / B 1.06 / 1.08 x green's, varying by night) - green's
+                # floor for all three weighted every frame's R and B by green's noise
+                var_floors.append(sigma_bg * sigma_bg * self._channel_noise_ratio(d_np) ** 2 if channels > 1 else sigma_bg * sigma_bg)
             else:
                 var_floors.append(0.0)
             say(idx + 1, 2 * n_imgs, f"frame statistics {idx + 1}/{n_imgs}")
@@ -2772,6 +2814,8 @@ class ImageMMEngine:
         self.last_run_info['halo'] = [None if h_ is None else {"stars": h_[1], "light_beyond_40px": round(float(h_[0][41:].sum()), 4)}
                                       for h_ in halos]
         ref_flux = self._aperture_fluxes(ref_img, catalog) if photometry else None
+        # (change 38) every channel's reference fluxes on the mean image, for its own transmission
+        ref_flux_c = [self._aperture_fluxes(ref_all[c], catalog) for c in range(channels)] if (photometry and channels > 1) else None
         # PIPELINE (change 26): the PSF's wings from the frames' mean image.  A single frame has too few stars in R and B
         # to detect the wings (M 31: 15-28 stars; the kernel ended at ~10 px holding 100 % of the light, where the mean
         # image's 74 stars show 95 % within 10 px and the rest out to 25 px).  Each frame's kernel keeps its own core out
@@ -2878,18 +2922,29 @@ class ImageMMEngine:
             check()
             dn = d[0].cpu().numpy().copy() / norm_factor
             dn[sat[0].cpu().numpy()] = np.nan
+            g_ch = 1 if channels > 1 else 0
             if photometry and len(catalog) >= 5:
-                f_t = self._aperture_fluxes(dn[1 if channels > 1 else 0], catalog)
+                f_t = self._aperture_fluxes(dn[g_ch], catalog)
                 ok = np.isfinite(f_t) & np.isfinite(ref_flux) & (ref_flux > 0)
-                scale_t[idx] = float(np.median(f_t[ok] / ref_flux[ok])) if ok.sum() >= 5 else np.nan
-            s_ = scale_t[idx] if np.isfinite(scale_t[idx]) and scale_t[idx] > 0 else 1.0
+                s_g = float(np.median(f_t[ok] / ref_flux[ok])) if ok.sum() >= 5 else np.nan
+                scale_t[idx] = s_g
+                if ref_flux_c is not None and np.isfinite(s_g):
+                    # (change 38) each channel on its own scale: a channel without 5 measurable stars takes green's
+                    for c in range(channels):
+                        if c == g_ch:
+                            continue
+                        f_c = self._aperture_fluxes(dn[c], catalog)
+                        ok_c = np.isfinite(f_c) & np.isfinite(ref_flux_c[c]) & (ref_flux_c[c] > 0) & (f_c > 0)
+                        if ok_c.sum() >= 5:
+                            scale_t[idx, c] = float(np.median(f_c[ok_c] / ref_flux_c[c][ok_c]))
+            s_ = np.where(np.isfinite(scale_t[idx]) & (scale_t[idx] > 0), scale_t[idx], 1.0)
             for c in range(channels):
-                planes[idx, c] = self._plane_fit(dn[c] - s_ * Mn[c], tile)
+                planes[idx, c] = self._plane_fit(dn[c] - s_[c] * Mn[c], tile)
             say(idx + 1, n_imgs, f"photometry {idx + 1}/{n_imgs}")
         if photometry and len(catalog) >= 5:
             # transmission = the frame's light per second of exposure against the median frame's: with several exposure times
             # (HDR) the star flux ratio s_t alone made every 60 s frame of a 60 s + 120 s set a "transmission 0.50" cloud frame
-            dropped.update(transmission_drops(scale_t, getattr(store, "exptimes", None)))
+            dropped.update(transmission_drops(scale_t[:, 1 if channels > 1 else 0], getattr(store, "exptimes", None)))
             scale_t = np.where(np.isfinite(scale_t) & (scale_t > 0), scale_t, 1.0)
             active = [i for i in range(n_imgs) if i not in dropped]
         # the sky level of the common scale: the mean image's 5th percentile per channel (signal above it is shot noise)
@@ -2905,7 +2960,7 @@ class ImageMMEngine:
             py_, px_ = np.divmod(pick, width)
             xs_, ys_ = (px_ - width / 2) / width, (py_ - height / 2) / height
             pl = planes[active][:, :, 0:1] + planes[active][:, :, 1:2] * xs_[None, None] + planes[active][:, :, 2:3] * ys_[None, None]
-            sub = (cube[active] - pl) / scale_t[active][:, None, None]
+            sub = (cube[active] - pl) / scale_t[active][:, :, None]
             ptc = self._photon_transfer(sub.astype(np.float32), np.zeros((len(active), channels)), ref_img, pick, scale_t[active])
         else:
             ptc = None
@@ -2989,14 +3044,16 @@ class ImageMMEngine:
             say(idx + 1, n_imgs, f"PSF {idx + 1}/{n_imgs} ({n_used} stars)")
         if not active:
             raise RuntimeError("no frame passed the selection (transmission, PSF stars)")
-        var_floors = [v / (s * s) for v, s in zip(var_floors, scale_t)]
+        var_floors = [np.asarray(v, np.float64) / (s * s) for v, s in zip(var_floors, scale_t)]     # (C,): change 38
         self.last_run_info['psf_stars'] = [psf_stars.get(i, 0) for i in range(n_imgs)]
         self.last_run_info['frames_used'] = list(active)
         self.last_run_info['frames_dropped'] = {int(k): v for k, v in sorted(dropped.items())}
         self.last_run_info['var_floor_median'] = float(np.median(var_floors)) if var_floors else None
-        self.last_run_info['var_floors'] = [float(v) for v in var_floors]
+        self.last_run_info['var_floors'] = [[float(q) for q in np.atleast_1d(v)] for v in var_floors]
         self.last_run_info['kernels'] = [kernel_list_hr[i].cpu().numpy() if i in kernel_list_hr else None for i in range(n_imgs)]
-        self.last_run_info['flux_scale_p5_p50_p95'] = [round(float(v), 4) for v in np.percentile(scale_t, [5, 50, 95])]
+        self.last_run_info['flux_scale_p5_p50_p95'] = [round(float(v), 4) for v in np.percentile(scale_t[:, 1 if channels > 1 else 0], [5, 50, 95])]
+        self.last_run_info['flux_scale_channel_over_green_p5_p50_p95'] = (
+            [[round(float(v), 4) for v in np.percentile(scale_t[:, c] / scale_t[:, 1], [5, 50, 95])] for c in range(channels)] if channels > 1 else None)
 
         # 3. Initialize Latent Image x (HR)
         # (pixels without a valid sample in any frame - the core of a star saturated all night - start from the frames'
@@ -3204,9 +3261,15 @@ class ImageMMEngine:
                     # of the frame + gain x the signal above the sky
                     b_ = torch.tensor(ptc["slope"], dtype=v_src.dtype, device=v_src.device)[None, :, None, None]
                     sky_ = torch.tensor(self._norm[2], dtype=v_src.dtype, device=v_src.device)[None, :, None, None]
-                    v_batch = torch.clamp(var_floors[i] + b_ * torch.clamp(v_src - sky_, min=0.0) / float(self._norm[1][i]), min=1e-12)
+                    s_i = torch.tensor(np.broadcast_to(np.asarray(self._norm[1][i], np.float64), (channels,)).copy(), dtype=v_src.dtype,
+                                       device=v_src.device)[None, :, None, None]
+                    vf_i = torch.tensor(np.broadcast_to(np.asarray(var_floors[i], np.float64), (channels,)).copy(), dtype=v_src.dtype,
+                                        device=v_src.device)[None, :, None, None]
+                    v_batch = torch.clamp(vf_i + b_ * torch.clamp(v_src - sky_, min=0.0) / s_i, min=1e-12)
                 else:
-                    v_batch = self._variance(v_src, var_floors[i], shot_noise_scale, read_noise)
+                    vf_i = torch.tensor(np.broadcast_to(np.asarray(var_floors[i], np.float64), (channels,)).copy(), dtype=v_src.dtype,
+                                        device=v_src.device)[None, :, None, None]
+                    v_batch = self._variance(v_src, vf_i, shot_noise_scale, read_noise)
 
                 # --- RESIDUALS ---
                 if ptc is not None and huber_sigma:

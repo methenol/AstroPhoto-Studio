@@ -293,6 +293,96 @@ def test_imagemm_objects_takes_the_stars_from_the_stack(tmp_path, monkeypatch, f
     assert rc.calls == ["bxt"] and rc.params[0]["sn"] == 0.0           # no correct-only over ImageMM's objects; BXT sharpens the stars only
 
 
+@pytest.mark.parametrize("deconv,other,through", [
+    (("imagemm", "bxt"), "stars", "join star mask"),
+    (("bxt", "imagemm"), "objects", "inverted join star mask"),
+    (("imagemm", "graxpert"), "stars", "join star mask"),
+])
+def test_the_other_regions_tool_never_touches_imagemms_restoration(tmp_path, monkeypatch, fakes, fake_gx, deconv, other, through):
+    """BlurXTerminator and GraXpert run on the whole image whatever their region controls say (BXT's correction pass sharpens
+    nonstellar structure at Sharpen Nonstellar 0): on ImageMM's restored objects that was a second deconvolution with the stack's
+    wider R / B PSFs - purple-speckled arms and dust lanes (M 81 2026-11-23).  Their result is blended in through the join's star
+    mask, so ImageMM's region comes out exactly as ImageMM restored it and the tool's region exactly as the tool left it."""
+    _, rc = fakes
+    d = tmp_path / "s"
+    d.mkdir()
+    hdr = {"ROWORDER": "BOTTOM-UP", "FILTER": "Duo-Band"}
+    fitsio.write_rgb(str(d / "stack.fits"), np.full((3, 64, 64), 0.2, np.float32), hdr)
+    fitsio.write_rgb(str(d / "imagemm.fits"), np.full((3, 64, 64), 0.4, np.float32), hdr)
+    mask = np.zeros((64, 64), np.float32)
+    mask[20:40, 20:40] = 1.0
+    monkeypatch.setattr(post, "star_footprint_mask", lambda work, steps, arr, header: (mask, {"stars": 1}))
+    monkeypatch.setattr(post.Restorer, "image_fwhm", lambda self: 4.5)
+
+    def halve(src, dst):
+        arr, h = fitsio.read_rgb(src)
+        fitsio.write_rgb(dst, arr * 0.5, h)
+    monkeypatch.setattr(rc, "run", lambda product, src, dst, **p: (rc.calls.append(product), rc.params.append(p), halve(src, dst),
+                                                                   {"tool": f"rc-astro {product}", "flags": []})[-1])
+    monkeypatch.setattr(fake_gx, "deconvolve", lambda src, dst, kind="obj", **kw: (fake_gx.calls.append(kind), halve(src, dst),
+                                                                                   {"model": "test"})[-1])
+    monkeypatch.setattr(post, "conserve_star_light", lambda arr, before, fwhm: (arr, {}))
+    r = post.Restorer(str(d), {"filter": "Duo-Band", "restore_source": "imagemm.fits", "imagemm_r": 1, "imagemm_offset": [0, 0]},
+                      {"deconv_method": deconv[0], "deconv_stars_method": deconv[1]}, {**post.DEFAULTS, "deconvolution": 1.0}, None, None)
+    before = r.arr.copy()
+    r.deconvolve()
+    tool_region = mask == 1 if other == "stars" else mask == 0
+    assert np.allclose(r.arr[:, ~tool_region], before[:, ~tool_region], atol=1e-7)        # ImageMM's restoration untouched
+    assert np.allclose(r.arr[:, tool_region], 0.5 * before[:, tool_region], atol=1e-6)    # the tool's region as the tool left it
+    rec = [x for x in r.steps.records if x["step"] == "deconvolution" and x["status"] == "done" and x["tool"] != "imagemm"]
+    assert rec and all(x["params"]["through"] == through for x in rec)
+
+
+def test_the_stars_tool_is_joined_like_the_stack_its_halo_change_whole(tmp_path, monkeypatch, fakes):
+    """With the ImageMM join's stars the stars' tool is joined in the same way (``join_stars(of_itself=True)``): its star whole in
+    the footprint and its halo change - here light moved from 6-30 px into the core - out to where it ends, but none of its
+    sharpening of ImageMM's objects (a non-radial fine pattern everywhere).  Blended through the star mask, a bright star's halo
+    change was cut where the mask ended: a half-ring (M 81 2026-11-23)."""
+    _, rc = fakes
+    d = tmp_path / "s"
+    d.mkdir()
+    hdr = {"ROWORDER": "BOTTOM-UP", "FILTER": "Duo-Band"}
+    n = 160
+    yy, xx = np.mgrid[0:n, 0:n]
+    cy = cx = 80.0
+    r = np.hypot(yy - cy, xx - cx)
+    rng = np.random.default_rng(3)
+    sky = 0.05 + 2e-4 * rng.standard_normal((3, n, n))
+    stack = (sky + 0.5 * np.exp(-0.5 * (r / 2.5) ** 2) + 0.004 * np.exp(-r / 12.0)).astype(np.float32)
+    imm = (sky + 0.002 * (np.sin(xx * 1.3) * np.cos(yy * 1.7))).astype(np.float32)        # ImageMM's objects: fine structure
+    fitsio.write_rgb(str(d / "stack.fits"), stack, hdr)
+    fitsio.write_rgb(str(d / "imagemm.fits"), imm, hdr)
+    fp = np.clip(6.0 - r, 0.0, 1.0).astype(np.float32)
+    disc = r <= 6.0
+    monkeypatch.setattr(post, "star_footprint_mask", lambda work, steps, arr, header: (
+        fp, {"stars": 1, "_stars": [(cx, cy, 6.0)], "_disc": disc, "_smooth": 1.0}))
+    halo = (0.003 * np.exp(-r / 12.0) * (r > 6)).astype(np.float32)
+    from scipy.ndimage import gaussian_filter
+    pn = gaussian_filter(np.random.default_rng(5).standard_normal((n, n)), 0.8)
+    pattern = (0.0008 * pn / pn.std()).astype(np.float32)                                # the tool's sharpening: fine, non-radial
+
+    def bxt(src, dst):
+        arr, h = fitsio.read_rgb(src)
+        moved = halo.sum() / float(disc.sum())
+        fitsio.write_rgb(dst, arr - halo[None] + (moved * disc)[None] + pattern[None], h)
+    monkeypatch.setattr(rc, "run", lambda product, src, dst, **p: (rc.calls.append(product), rc.params.append(p), bxt(src, dst),
+                                                                   {"tool": f"rc-astro {product}", "flags": []})[-1])
+    r_ = post.Restorer(str(d), {"filter": "Duo-Band", "restore_source": "imagemm.fits", "imagemm_r": 1, "imagemm_offset": [0, 0]},
+                       {"deconv_method": "imagemm", "deconv_stars_method": "bxt"}, {**post.DEFAULTS, "deconvolution": 1.0}, None, None)
+    before = r_.arr.copy()
+    far = r > 60
+    r_.deconvolve()
+    ch = r_.arr - before
+    ring = (r > 9) & (r < 27)
+    assert float(np.abs(ch[:, far]).max()) < 1e-6                                       # ImageMM's objects away from the star untouched
+    # in the halo the radial change is taken (the fake tool subtracts ``halo`` from the image it is handed), the sharpening is not
+    assert np.allclose(ch[:, ring].mean(1), -float(halo[ring].mean()), rtol=0.15)
+    assert float(np.std(ch[1][ring] + halo[ring])) < 0.35 * float(np.std(pattern[ring]))
+    assert float(ch[1][r <= 3].mean()) > 0                                                # the core gained the light
+    rec = [x for x in r_.steps.records if x["tool"] == "rc-astro bxt" and x["status"] == "done"]
+    assert rec and rec[0]["params"]["through"].startswith("join")
+
+
 def test_imagemm_region_keeps_one_scale_with_an_hdr_stack_above_1(tmp_path, monkeypatch, fakes):
     """An HDR stack peaks above 1 (the blend; Sh2-131 2.13) and ImageMM's output at 1: the two parts must be joined on their
     own values and scaled together - each sanitised on its own put the stack's stars 2.13 x darker than ImageMM's sky."""
@@ -669,3 +759,28 @@ def test_rl_dering_lifts_rings_below_the_local_background_and_nothing_else():
     assert (fixed[1][ring] >= sky[ring] - 3 * 1.2e-3 - 1e-3).all()   # held at about the local background - 3 sigma
     far = rr > 30
     assert np.array_equal(fixed[:, far], out[:, far])                 # the noise elsewhere untouched
+
+
+def test_a_saturated_star_findstar_left_out_is_added_and_a_nucleus_is_not():
+    """Siril's findstar leaves out some of the brightest stars (the Moffat fit fails on the clipped plateau): the field's brightest
+    star by M 82 was not listed, so neither the ImageMM join nor the stars' tool took it and it kept the data's purple halo
+    (M 81 2026-11-23).  Every saturated core no listed star covers is added when its light falls like a star's; a clipped galaxy
+    nucleus (slow fall-off) is not, and a listed star is not added twice."""
+    n = 400
+    yy, xx = np.mgrid[:n, :n].astype(np.float64)
+    sky, sigma = 0.03, 2e-4
+    img = np.full((n, n), sky)
+    star = lambda cx, cy, a, s: a * (1 + ((xx - cx) ** 2 + (yy - cy) ** 2) / (s * s)) ** -2.5
+    img += star(100.0, 100.0, 4.0, 3.0)                                  # unlisted saturated star
+    img += star(300.0, 100.0, 4.0, 3.0)                                  # listed saturated star
+    img += 1.5 * np.exp(-np.hypot(xx - 200, yy - 300) / 18.0)              # a galaxy whose nucleus clips
+    img = np.minimum(img, 0.8)
+    arr = np.repeat(img[None], 3, 0).astype(np.float32)
+    added = post.saturated_stars_missing(arr, [(300.0, 100.0)], sigma)
+    assert len(added) == 1, added
+    cx, cy, r = added[0]
+    assert abs(cx - 100) < 0.5 and abs(cy - 100) < 0.5
+    # the footprint ends where the profile falls to 1 sigma above the sky: the Moffat's own radius there
+    s, a = 3.0, 4.0
+    r_true = s * np.sqrt((a / sigma) ** (1 / 2.5) - 1)
+    assert abs(r - r_true) <= 2.0, (r, r_true)

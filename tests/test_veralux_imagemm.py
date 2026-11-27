@@ -838,3 +838,57 @@ def test_source_mask_sizes_a_bulge_star_by_the_psf():
     radii = []
     V.ImageMMEngine._source_mask((bulge + star).astype(np.float32), [(130.0, 150.0)], 0.01, radii=radii)    # without the PSF: extended, as before
     assert radii[0][3]
+
+
+def _two_throughput_store(tmp_path, n_frames=8, N=220, rb_gain=0.55):
+    """Frames of one galaxy of one true colour (R : G : B = 1.6 : 1 : 0.8, a bright core on an exponential disc) and field stars,
+    half of them with red and blue at ``rb_gain`` x the others' throughput and a greener sky - the M 81 Seestar nights (raw star
+    R/G 1.48 one night, 0.73-0.82 the others)."""
+    rng = np.random.default_rng(38)
+    yy, xx = np.mgrid[:N, :N].astype(np.float64)
+    r = np.hypot(xx - 110, yy - 110)
+    gal = 0.9 * np.exp(-r / 4.0) + 0.25 * np.exp(-r / 22.0)
+    colour = np.array([1.6, 1.0, 0.8])
+    stars = [(45.4, 45.2, 1.0), (175.6, 45.3, 0.9), (45.2, 174.7, 1.0), (174.3, 175.4, 0.8), (110.5, 45.6, 0.7), (45.3, 110.7, 0.9),
+             (175.6, 110.4, 0.8), (110.4, 175.6, 0.7), (78.7, 46.2, 0.9), (142.4, 174.4, 0.8)]
+    st = V.FrameStore(str(tmp_path / "f.npy"), (n_frames, 3, N, N))
+    for t in range(n_frames):
+        g = np.array([rb_gain, 1.0, rb_gain]) if t % 2 else np.ones(3)
+        sky = np.array([0.05, 0.09, 0.07]) if t % 2 else np.array([0.06, 0.05, 0.05])
+        for c in range(3):
+            f = _field(N, stars, 0.0, 1.8, rng, 0.0) + cv2.GaussianBlur(colour[c] * gal, (0, 0), 1.8)
+            st.data[t, c] = g[c] * f + sky[c] + rng.normal(0, 0.002, (N, N))
+        st.stars[t] = [(x, y) for x, y, _ in stars]
+    return st, r
+
+
+def _ring_colours(img, r, rings=((0, 3), (0, 6), (6, 14), (14, 40))):
+    sky = np.array([np.median(img[c][r > 95]) for c in range(3)])
+    out = []
+    for lo, hi in rings:
+        m = (r >= lo) & (r < hi)
+        v = np.array([img[c][m].sum() - sky[c] * m.sum() for c in range(3)])
+        out.append((v[0] / v[1], v[2] / v[1]))
+    return np.array(out)
+
+
+def test_each_channel_takes_its_own_transmission(tmp_path):
+    """Change 38: a frame's red and blue are put on the frames' mean by their own star flux ratio, not green's.  With one s_t
+    from green, frames of two colour throughputs disagreed in red and blue and the robust weights took them differently in the
+    galaxy's bright core and in its faint disc: the colour changed with radius (M 81: R/G 1.37 at 4-10 px against the stack's
+    1.69 - a green nucleus in a magenta disc; here the old engine gave R/G 1.00 in the core against 1.25 in the disc).  The same
+    galaxy from frames of one throughput is the reference: with two, every ring's colour must be that one's times the frames'
+    mean red / blue gain ((1 + 0.55) / 2), whatever else the restoration does to a ring's colour."""
+    eng = V.ImageMMEngine("cpu")
+    kw = dict(iterations=25, psf_radial_wings=False, psf_asymmetry=False, log=lambda m: None)
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    st1, r = _two_throughput_store(tmp_path / "one", rb_gain=1.0)
+    ref = _ring_colours(eng.run_imagemm(st1, **kw), r)
+    eng = V.ImageMMEngine("cpu")
+    st2, _ = _two_throughput_store(tmp_path / "two", rb_gain=0.55)
+    got = _ring_colours(eng.run_imagemm(st2, **kw), r)
+    assert got == pytest.approx(ref * 0.775, rel=0.02), (got, ref * 0.775)
+    s = np.asarray(eng._norm[1])
+    assert s.shape == (8, 3)
+    assert np.median(s[1::2, 0] / s[1::2, 1]) / np.median(s[0::2, 0] / s[0::2, 1]) == pytest.approx(0.55, rel=0.05)   # measured per channel

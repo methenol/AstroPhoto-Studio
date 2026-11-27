@@ -609,15 +609,77 @@ def star_footprint_mask(work: str, steps: _Steps, arr: np.ndarray, header) -> tu
         fwhms.append(fwhm)
         radii.append(r)
         centres.append((c, y))
+    # every saturated star is a star: Siril's findstar leaves out some of the brightest (its Moffat fit fails on the clipped
+    # plateau - M 81 2026-11-23: the field's brightest star by M 82 was not listed, so neither the join nor the stars' tool took
+    # it and ImageMM's restoration kept the data's purple chromatic halo)
+    added = saturated_stars_missing(arr, centres, sigma)
+    for c, y, r in added:
+        cv2.circle(mask, (int(round(c * 16)), int(round(y * 16))), int(round(r * 16)), 1, -1, lineType=cv2.LINE_8, shift=4)
+        radii.append(r)
+        centres.append((c, y))
     m = mask.astype(np.float32)
     if fwhms:
         m = np.clip(cv2.GaussianBlur(m, (0, 0), float(np.median(fwhms)) / 2.3548), 0.0, 1.0)
-    info = {"stars": len(fwhms), "sky_sigma": round(float(sigma), 7), "k": STAR_MASK_K, "coverage": round(float(m.mean()), 4),
+    info = {"stars": len(fwhms) + len(added), "saturated_added": len(added), "sky_sigma": round(float(sigma), 7), "k": STAR_MASK_K,
+            "coverage": round(float(m.mean()), 4),
             "fwhm_median": round(float(np.median(fwhms)), 2) if fwhms else None,
             "radius_median": round(float(np.median(radii)), 2) if radii else None, "radius_max": round(float(max(radii)), 1) if radii else None,
             "_stars": [(float(c), float(y), float(r)) for (c, y), r in zip(centres, radii)], "_disc": mask.astype(bool),
             "_smooth": float(np.median(fwhms)) / 2.3548 if fwhms else 0.0}
     return m, info
+
+
+SAT_CORE_LEVEL = 0.98     # a pixel at this fraction of its channel's maximum is clipped (the stack's saturated cores)
+SAT_STAR_FALLOFF = 0.1    # a star's light at 3 x its core radius + 6 px is under this fraction of the light just outside its core;
+                          # a galaxy nucleus' is not (M 81's: 0.4)
+
+
+def saturated_stars_missing(arr: np.ndarray, centres: list, sigma: float, r_max: float = 120.0) -> list[tuple[float, float, float]]:
+    """(column, row, footprint radius) of each saturated core of ``arr`` (C, H, W; any channel at ``SAT_CORE_LEVEL`` of its maximum,
+    3 px or more) that no star of ``centres`` covers and whose light falls like a star's (``SAT_STAR_FALLOFF``, so a clipped galaxy
+    nucleus is not taken for one).  The footprint radius is where the green ring medians come down to ``STAR_MASK_K`` x the sky noise
+    ``sigma`` above the local sky (the median at 60-80 px beyond the core) - the listed stars' rule, measured instead of fitted."""
+    from scipy import ndimage as _nd
+    C, H, W = arr.shape
+    g = arr[1 if C > 1 else 0].astype(np.float32)
+    sat = np.zeros((H, W), bool)
+    for c in range(C):
+        top = float(np.nanmax(arr[c]))
+        if top > 0:
+            sat |= np.nan_to_num(arr[c]) >= SAT_CORE_LEVEL * top
+    lab, n = _nd.label(sat)
+    if not n:
+        return []
+    sizes = _nd.sum(sat, lab, range(1, n + 1))
+    coms = _nd.center_of_mass(sat, lab, range(1, n + 1))
+    pts = np.array(centres, np.float64).reshape(-1, 2)
+    out = []
+    for (cy, cx), size in zip(coms, sizes):
+        if size < 3:
+            continue
+        rc = float(np.sqrt(size / np.pi))
+        if len(pts) and float(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy).min()) <= rc + 4.0:
+            continue                                                     # findstar has it
+        R = int(rc + r_max) + 1                                         # the profile out to r_max, the sky ring inside it
+        x0, x1, y0, y1 = max(0, int(cx) - R), min(W, int(cx) + R + 1), max(0, int(cy) - R), min(H, int(cy) + R + 1)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        rb = np.rint(np.hypot(xx - cx, yy - cy)).astype(int)
+        w = g[y0:y1, x0:x1]
+        ring = lambda a, b: float(np.median(w[(rb >= a) & (rb < b)])) if ((rb >= a) & (rb < b)).any() else np.nan
+        sky = ring(int(rc) + 60, int(rc) + 80)
+        near, far = ring(int(rc) + 1, int(rc) + 3) - sky, ring(int(3 * rc + 6), int(3 * rc + 8)) - sky
+        if not (np.isfinite(near) and np.isfinite(far)) or near <= 0 or far > SAT_STAR_FALLOFF * near:
+            continue                                                     # not a star's fall-off: a nucleus
+        r = rc + 1.0
+        for k in range(int(rc) + 1, int(r_max) + 1):
+            v = ring(k, k + 1)
+            if np.isfinite(v) and v - sky < STAR_MASK_K * sigma:
+                r = float(k)
+                break
+        else:
+            r = float(r_max)
+        out.append((float(cx), float(cy), max(r, rc + 1.0)))
+    return out
 
 
 JOIN_SE = 3.0             # a star's region ends where the two images' band median agrees within this many standard errors ...
@@ -658,7 +720,7 @@ def background_difference(d: np.ndarray, sources: np.ndarray, block: int = JOIN_
 
 
 def join_stars(base: np.ndarray, other: np.ndarray, footprint: np.ndarray, stars: list, disc: np.ndarray,
-               smooth: float) -> tuple[np.ndarray, np.ndarray, dict]:
+               smooth: float, of_itself: bool = False) -> tuple[np.ndarray, np.ndarray, dict]:
     """``base`` (C, H, W) with the stars of ``other`` - two renditions of one image, one deconvolved and one not: (the joined image, the
     stars' full-weight mask, the record).
 
@@ -679,7 +741,15 @@ def join_stars(base: np.ndarray, other: np.ndarray, footprint: np.ndarray, stars
       the base image's own sky texture and fine structure stay;
     * there, where the two differ at a fine scale by more than ``JOIN_FINE_SIGMA`` x that difference's noise (the base image lost data:
       a neighbour swallowed by a saturated star's no-data zone in ImageMM, a dark gap between the two after the smooth wing), the other
-      image whole, 2 px round."""
+      image whole, 2 px round.
+
+    ``of_itself``: ``other`` is a tool's sharpening of ``base`` itself (``_deconvolve_region``: BlurXTerminator / GraXpert run on the
+    whole image, kept for one region).  Nothing was lost, so no "other image whole" patches - their fine-scale difference is the
+    very sharpening the wing zone must not take - the zone ends where every channel agrees, not their sum - and a star's wing change
+    is its azimuthal profile: per channel the median of d
+    over each 1 px ring (the star's halo moved into its core is coherent round the star, the sharpening of the structure under it
+    is not).  The Gaussian low-pass smeared the dip just outside each footprint (M 81 2026-11-23: stars +4.3 % against BXT's own
+    +2.1 %)."""
     C, H, W = base.shape
     d0 = (other - base).astype(np.float32)
     # (the background is measured clear of the stars' wings: 3 x each footprint's radius - cells holding a bright star's halo took
@@ -693,8 +763,17 @@ def join_stars(base: np.ndarray, other: np.ndarray, footprint: np.ndarray, stars
     sky_ = halo == 0
     dv = ds[sky_][:: max(1, int(sky_.sum()) // 2_000_000)]
     sd = 1.4826 * float(np.median(np.abs(dv - np.median(dv)))) if dv.size else 0.0
+    sdc = None
+    if of_itself:
+        # (per channel: a tool that equalises the channels' PSFs takes the stack's magenta halo - R and B wider than G - out of every
+        # star, a change whose channel sum is ~0; judged on the sum, the zone ended inside the halo and left a magenta ring, M 81)
+        sdc = []
+        for c in range(C):
+            v = d[c][sky_][:: max(1, int(sky_.sum()) // 2_000_000)]
+            sdc.append(1.4826 * float(np.median(np.abs(v - np.median(v)))) if v.size else 0.0)
     out = disc.astype(np.uint8).copy()
     ext = []
+    radial = np.zeros_like(d) if of_itself else None
     for cx, cy, r0 in sorted(stars, key=lambda t: -t[2]):
         h = int(min(JOIN_MAX_R, max(4.0 * r0 + 8.0, r0 + 12.0)))
         x0, x1, y0, y1 = max(0, int(cx) - h), min(W, int(cx) + h + 1), max(0, int(cy) - h), min(H, int(cy) + h + 1)
@@ -709,33 +788,62 @@ def join_stars(base: np.ndarray, other: np.ndarray, footprint: np.ndarray, stars
             n = int(sel.sum())
             if n < 8 * wb:
                 continue
-            if abs(float(np.median(dw[sel]))) <= JOIN_SE * 1.2533 * sd / np.sqrt(n):
+            if sdc is not None:
+                agree = all(abs(float(np.median(d[c, y0:y1, x0:x1][sel]))) <= JOIN_SE * 1.2533 * sdc[c] / np.sqrt(n) for c in range(C))
+            else:
+                agree = abs(float(np.median(dw[sel]))) <= JOIN_SE * 1.2533 * sd / np.sqrt(n)
+            if agree:
                 r_end = k
                 break
         r_end = float(h) if r_end is None else max(float(r_end), r0)
         if r_end > r0:
             cv2.circle(out, (int(round(cx * 16)), int(round(cy * 16))), int(round(r_end * 16)), 1, -1, lineType=cv2.LINE_8, shift=4)
         ext.append(r_end / max(r0, 1e-6))
+        if of_itself:
+            # (accumulated, brightest first: each star's profile is fitted to what the brighter stars' profiles left unexplained - a
+            # brightest-wins overlap gave a fainter neighbour inside a bright star's zone no profile of its own: a magenta ring, M 81)
+            ke = int(np.ceil(r_end)) + 2
+            zone = rb <= ke
+            if zone.any():
+                inr = (rb <= ke) & use
+                kr = rb[inr]
+                ring = np.arange(ke + 1)
+                for c in range(C):
+                    v = (d[c, y0:y1, x0:x1] - radial[c, y0:y1, x0:x1])[inr]
+                    o = np.lexsort((v, kr))
+                    ks, vs = kr[o], v[o]
+                    a, b = np.searchsorted(ks, ring, "left"), np.searchsorted(ks, ring, "right")
+                    has = b > a
+                    mid = np.where(has, 0.5 * (vs[np.minimum((a + b - 1) // 2, len(vs) - 1)] + vs[np.minimum((a + b) // 2, len(vs) - 1)]), np.nan) \
+                        if len(vs) else np.full(ke + 1, np.nan)
+                    prof = np.asarray(mid, np.float32)
+                    for k in range(ke + 1):                                 # (a ring without usable pixels takes the one inside it)
+                        if not np.isfinite(prof[k]):
+                            prof[k] = prof[k - 1] if k else 0.0
+                    if ke >= 2:
+                        prof[1:-1] = (prof[:-2] + prof[1:-1] + prof[2:]) / 3.0
+                    radial[c, y0:y1, x0:x1][zone] += prof[np.minimum(rb[zone], ke)]
     wing = out.astype(np.float32)
     if smooth > 0:
         wing = np.clip(cv2.GaussianBlur(wing, (0, 0), smooth), 0.0, 1.0)
     lp = max(2.0 * smooth, 1.0)
     keep = (~disc).astype(np.float32)
     nrm = np.maximum(cv2.GaussianBlur(keep, (0, 0), lp), 1e-6)
-    low = np.stack([cv2.GaussianBlur(d[c] * keep, (0, 0), lp) / nrm for c in range(C)])
+    low = radial if of_itself else np.stack([cv2.GaussianBlur(d[c] * keep, (0, 0), lp) / nrm for c in range(C)])
     # (where the two differ at a fine scale beyond the noise inside a star's region, the base image lost data there - a neighbour swallowed
     # by a saturated star's no-data zone, the zone's clipped specks - which a smooth wing cannot carry: a dark gap between a bright
     # star and its neighbour.  There the other image whole too; elsewhere the base image's texture and sharpening stay)
     fine = (d - np.stack([cv2.GaussianBlur(d[c], (0, 0), lp) for c in range(C)])).sum(0)
     fv = fine[sky_][:: max(1, int(sky_.sum()) // 2_000_000)]
     fs = 1.4826 * float(np.median(np.abs(fv - np.median(fv)))) if fv.size else 0.0
-    lost = (np.abs(fine) > JOIN_FINE_SIGMA * fs) & (wing > 0) if fs > 0 else np.zeros_like(disc)
+    lost = (np.abs(fine) > JOIN_FINE_SIGMA * fs) & (wing > 0) if (fs > 0 and not of_itself) else np.zeros_like(disc)
     lost = cv2.dilate(lost.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
     if smooth > 0:
         lost = np.clip(cv2.GaussianBlur(lost, (0, 0), smooth), 0.0, 1.0)
     f = np.maximum(np.clip(footprint, 0.0, 1.0), lost * wing)[None]
     joined = base + f * d + (1.0 - f) * wing[None] * low
-    info = {"join": "footprint whole, smooth wing to where the images agree, on the base image's sky",
+    info = {"join": ("footprint whole, the wing's azimuthal profile to where the images agree" if of_itself else
+                     "footprint whole, smooth wing to where the images agree, on the base image's sky"),
             "difference_sky_sigma": round(sd, 7), "wing_coverage": round(float(wing.mean()), 4),
             "background_offset_median": [round(float(np.median(B[c])), 7) for c in range(C)],
             "extension_median": round(float(np.median(ext)), 2) if ext else None, "extension_max": round(float(max(ext)), 2) if ext else None,
@@ -1101,6 +1209,7 @@ class Restorer:
             self.header["ROWORDER"] = "BOTTOM-UP"
         self.deconv = deconv_choice(self.sp)                         # (objects, stars)
         self._mask: np.ndarray | None = None
+        self._join: tuple | None = None                               # (footprints, stars, discs, smooth) of the ImageMM join (_imagemm_region)
         self._psf_image: np.ndarray | None = None                     # the image whose blur the deconvolution undoes, when not self.arr
         self._flip = flip                                          # the row order the delivered image is in (Siril's)
         self._pre_deconv: np.ndarray | None = None                 # the image before the star pass touched it
@@ -1157,6 +1266,7 @@ class Restorer:
         if stars_ is not None and disc_ is not None:
             # each star with its whole wing, on the objects' image's sky (join_stars)
             base, other = (win, img) if region == "stars" else (img, win)
+            self._join = (m, stars_, disc_, smooth_)
             self.arr, m, info["join"] = join_stars(base, other, m, stars_, disc_, smooth_)
             self._mask = m
         else:
@@ -1599,8 +1709,49 @@ class Restorer:
             return {}
         return {} if abs(ov - 0.2) < 1e-9 else {"overlap": ov}
 
+    def _imagemm_confines(self, region: str) -> bool:
+        """True when ImageMM restored the other region of this image (``_imagemm_region``): then ``region``'s tool may change only the
+        region it was chosen for, through the join's star mask, not ImageMM's restoration of the other one."""
+        return (region in ("objects", "stars") and self.source == "imagemm.fits" and self.deconv.count("imagemm") == 1
+                and self._mask is not None and self._mask.shape == self.arr.shape[-2:])
+
     def _deconvolve_region(self, tool: str, region: str, d: float) -> None:
-        """``tool`` on ``region`` ("both", "objects" or "stars") at strength ``d``."""
+        """``tool`` on ``region`` ("both", "objects" or "stars") at strength ``d``.
+
+        With ImageMM's restoration of the other region (``_imagemm_confines``) the tool's result is kept for its own region only.
+        BlurXTerminator and GraXpert run on the whole image whatever their region controls say - BXT's correction pass alone sharpens
+        nonstellar structure - and their PSF is the stack's stars': on ImageMM's already-restored objects that was a second
+        deconvolution, harder in R and B, whose PSFs the stack carries wider (M 81 2026-11-23, BXT ss 0.35 sn 0 for the stars: the disc's
+        1-2 px structure G +83 %, R/G +15 %, B/G +11 %, scales beyond 8 px unchanged - purple-speckled arms and dust lanes after the
+        stretch).  So the tool's image is joined with the image it was given exactly as ImageMM's was with the stack (``join_stars``,
+        ``of_itself``: the same stars and footprints; each footprint whole, beyond it the change's azimuthal profile out to where the two
+        agree): the disc's structure unchanged (1-2 px R/G 1.307 against 1.306), the stars' photometry as on the whole image (median
+        1.021).  Blending through the star mask instead cut a bright star's halo change at a neighbour's mask edge - a half-ring.
+        Without the join's stars (``_imagemm_region``'s plain-mask path) the tool's result is blended through that mask."""
+        confine = self._imagemm_confines(region)
+        before = self.arr
+        n0 = len(self.steps.records)
+        self._run_region_tool(tool, region, d)
+        if not confine or self.arr is before:
+            return
+        out = self.arr
+        if self._join is not None and self._join[0].shape == out.shape[-2:]:
+            m, stars_, disc_, smooth_ = self._join
+            base, other = (before, out) if region == "stars" else (out, before)
+            self.arr, _w, jinfo = join_stars(base, other, m, stars_, disc_, smooth_, of_itself=True)
+            how = {"through": "join (the stars' footprints and wing profiles)" if region == "stars" else
+                   "join (all but ImageMM's stars, their footprints and wing profiles)",
+                   "join_extension_median": jinfo.get("extension_median")}
+        else:
+            w = (self._mask if region == "stars" else 1.0 - self._mask)[None].astype(np.float32)
+            self.arr = (before + w * (out - before)).astype(np.float32)
+            how = {"through": "join star mask" if region == "stars" else "inverted join star mask"}
+        for rec in self.steps.records[n0:]:
+            if rec.get("status") == "done":
+                rec["params"].update(how, confined=f"ImageMM restored the {'objects' if region == 'stars' else 'stars'}")
+
+    def _run_region_tool(self, tool: str, region: str, d: float) -> None:
+        """``tool`` on ``region`` at strength ``d`` (``_deconvolve_region`` confines the result when ImageMM restored the other region)."""
         s = self.steps
         if tool == "imagemm":
             s.add("deconvolution", "imagemm", "unavailable", region=region,
@@ -1677,7 +1828,8 @@ class Restorer:
         iters = int(round(10 + 20 * d))
         try:
             w = 1.0
-            if region != "both":                                     # Siril's rl has no star / nonstellar control: blended in through the star mask
+            if region != "both" and not self._imagemm_confines(region):   # Siril's rl has no star / nonstellar control: blended in through the
+                # star mask (with ImageMM's other region _deconvolve_region blends it, through the same mask - not twice)
                 m = self.star_mask()
                 w = (m if region == "stars" else 1.0 - m)[None]
             # the PSF: the image's own stars stacked (makepsf load) - Siril's makepsf stars is a fitted Gaussian / Moffat without the
