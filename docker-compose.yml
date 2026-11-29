@@ -29,8 +29,13 @@ x-astrophoto: &astrophoto
         create_host_path: true
   # Siril and the tool subprocesses share memory through /dev/shm
   shm_size: "${SHM_SIZE:-8gb}"
-  # stable RC-Astro machine identity: the licence activation is tied to it (licence lives in the volume)
+  # stable RC-Astro machine identity: the licence activation is tied to it (licence lives in the volume).
+  # The hostname AND the MAC address: Docker gives a container a new random MAC on every start (a host
+  # reboot, a daemon restart, a recreate), and RC-Astro's online re-validation then finds a different
+  # computer and drops the activation (2026-11-27, 2026-11-28).  MAC_ADDRESS in .env pins it; the default
+  # is a fixed locally administered address.  Changing it means activating RC-Astro again.
   hostname: astrophoto-studio
+  mac_address: "${MAC_ADDRESS:-02:a5:70:00:00:01}"
   # Siril keeps every frame of a sequence open: thousands of subs need a high open-files limit
   ulimits:
     nofile:

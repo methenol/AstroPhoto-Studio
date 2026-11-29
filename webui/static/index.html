@@ -18,8 +18,11 @@
   <aside class="sidebar">
     <section class="card">
       <h3>Dataset</h3>
-      <select id="datasetSelect"><option value="">Scanning…</option></select>
-      <div id="combineBox" class="combine small" hidden></div>
+      <div class="row gap">
+        <select id="targetSelect" title="The target: its sessions are listed below by device, filter, exposure and gain"><option value="">Scanning…</option></select>
+        <button id="rescanLibrary" class="btn small" title="Scan the image library again for new sessions">↻</button>
+      </div>
+      <div id="sessionTree" class="stree small" hidden></div>
       <div class="row gap">
         <input id="customPath" type="text" placeholder="…or paste a folder path">
         <button id="openCustom" class="btn small">Open</button>

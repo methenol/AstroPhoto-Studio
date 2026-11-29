@@ -37,12 +37,25 @@ button, input, select { font: inherit; color: inherit; }
   display: flex; justify-content: space-between; align-items: center; }
 select, input[type=text], input[type=number] { background: var(--panel2); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; width: 100%; }
 input[type=number] { width: 90px; }
-.combine { margin-top: 8px; padding: 8px 10px; background: var(--panel2); border: 1px solid var(--line); border-radius: 7px; }
-.combine .ctitle { color: var(--muted); margin-bottom: 4px; }
-.combine label { display: flex; align-items: center; gap: 8px; padding: 2px 0; cursor: pointer; }
-.combine label.primary { cursor: default; color: var(--muted); }
-.combine .warn { color: var(--warn); }
-.combine .ctotal { margin-top: 4px; color: var(--muted); }
+#targetSelect { flex: 1; min-width: 0; }
+.stree { margin-top: 8px; padding: 6px 6px 8px; background: var(--panel2); border: 1px solid var(--line); border-radius: 7px; }
+.stree .tbody { max-height: 300px; overflow-y: auto; }
+.stree .ttitle { color: var(--muted); margin-bottom: 4px; display: flex; gap: 6px; align-items: baseline; }
+.stree .ttitle .tact { margin-left: auto; white-space: nowrap; }
+.stree .ttitle a { color: var(--accent2); text-decoration: none; }
+.stree .tn { display: flex; align-items: center; gap: 4px; padding: 1px 2px 1px calc(var(--d) * 10px); color: var(--muted); }
+.stree .tn.on { color: var(--text); }
+.stree .tn label { display: flex; align-items: center; gap: 5px; cursor: pointer; flex: none; }
+.stree .tn .tl { white-space: nowrap; }
+.stree .tn:not(.leaf) .tl { font-weight: 600; }
+.stree .tn .ts { margin-left: auto; padding-left: 6px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: var(--muted); font-size: 11px; }
+.stree .tn .cache { color: var(--good); }
+.stree .caret { width: 14px; flex: none; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 11px; line-height: 1; }
+.stree span.caret { cursor: default; }
+.stree .tn input { margin: 0; }
+.stree .warn { color: var(--warn); }
+.stree .ttotal { margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--line); color: var(--muted); }
 .kv { margin-top: 8px; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
 .kv b { color: var(--text); font-weight: 500; }
 

@@ -238,20 +238,27 @@ def _call(fn, *args, **kw):
 
 
 def read_info(path: str) -> dict:
-    """object / filter / exptime / instrument / date of one sub, from its FITS header (no pixels
+    """object / filter / exptime / gain / instrument / date of one sub, from its FITS header (no pixels
     read).  Uses ``sirilpipe.dataset`` (DWARF names, shotsInfo.json, ...); for files it does not
     count as lights (a ``stacked-*.fits`` it skips by name) the plain header is used."""
     from sirilpipe import dataset
     fr = dataset.read_frame(path)
     if fr is not None:
-        return {"object": fr.object, "filter": fr.filter, "exptime": float(fr.exptime or 0.0),
+        return {"object": fr.object, "filter": fr.filter, "exptime": float(fr.exptime or 0.0), "gain": fr.gain,
                 "instrument": fr.telescope or fr.instrument, "date": (fr.date_obs or "")[:10] or None}
     from astropy.io import fits
     h = fits.getheader(path)
     exp = h.get("EXPTIME", h.get("EXPOSURE", 0.0))
     return {"object": str(h.get("OBJECT") or "").strip(), "filter": str(h.get("FILTER") or "").strip(),
-            "exptime": float(exp or 0.0), "instrument": str(h.get("TELESCOP") or h.get("INSTRUME") or "").strip(),
+            "exptime": float(exp or 0.0), "gain": _header_gain(h), "instrument": str(h.get("TELESCOP") or h.get("INSTRUME") or "").strip(),
             "date": str(h.get("DATE-OBS") or "")[:10] or None}
+
+
+def _header_gain(h) -> float | None:
+    try:
+        return float(h["GAIN"]) if h.get("GAIN") is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 _DEVICES: dict = {}
@@ -372,16 +379,20 @@ def _library_cache_path() -> str:
     return os.path.join(CONFIG["workdir"], ".library_cache.json")
 
 
+_INFO_KEYS = ("object", "filter", "exptime", "gain", "instrument", "date")
+
+
 def _dataset_infos(items: list[tuple[str, list[str]]]) -> dict[str, dict]:
-    """Header summary (object, filter, exptime, instrument, date) of each dataset's first sub.  Kept in
+    """Header summary (object, filter, exptime, gain, instrument, date) of each dataset's first sub.  Kept in
     ``<workdir>/.library_cache.json`` keyed by folder, first file and number of files, so a header is read
-    over the network only for a new or changed dataset; the reads that are needed run in parallel."""
+    over the network only for a new or changed dataset (or one cached before a key was added, e.g. ``gain``
+    for the session tree); the reads that are needed run in parallel."""
     from concurrent.futures import ThreadPoolExecutor
     cache = _read_json(_library_cache_path()) or {}
     out, todo = {}, []
     for d, names in items:
         c = cache.get(d)
-        if c and c.get("first") == names[0] and c.get("n") == len(names):
+        if c and c.get("first") == names[0] and c.get("n") == len(names) and set(_INFO_KEYS) <= set(c.get("info") or _INFO_KEYS):
             out[d] = c.get("info") or {}
         else:
             todo.append((d, names))
@@ -390,7 +401,7 @@ def _dataset_infos(items: list[tuple[str, list[str]]]) -> dict[str, dict]:
         d, names = item
         try:
             fi = read_info(os.path.join(d, names[0]))
-            return d, {k: fi[k] for k in ("object", "filter", "exptime", "instrument", "date")}
+            return d, {k: fi.get(k) for k in _INFO_KEYS}
         except Exception:
             return d, {}
     if todo:

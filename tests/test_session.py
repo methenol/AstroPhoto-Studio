@@ -145,6 +145,28 @@ def test_status_before_and_after_scan(session):
     assert st["exptime"] == 15.0 and st["total_min"] == 3.0 and st["instrument"] == "DWARF 3"
     for k in ("has_linear", "has_starless", "has_autofinish", "calibration", "tools"):
         assert k in st
+    assert st["exposure_groups"] == [] and st["left_out"] == []
+
+
+def test_status_lists_the_groups_stacked_and_left_out(tmp_path, fake_headers, monkeypatch):
+    """The web UI's session tree lets several nights be ticked: the status says which exposure / gain groups the stack
+    uses and which ticked subs it leaves out (another filter than the main group)."""
+    base = next(iter(load("dwarf_headers.json").values()))
+    folders = []
+    for night, (exp, gain, filt, n) in enumerate([(15, 60, "Duo-Band", 12), (60, 40, "Duo-Band", 6), (60, 40, "Astro", 4)]):
+        d = tmp_path / f"DWARF_RAW_TELE_M 42_EXP_{exp}_GAIN_{gain}_{night}"
+        for i in range(n):
+            name = f"M 42_{exp}s{gain}_{filt}_202610{10 + night}04{12 + i:02d}00000_41C.fits"
+            touch(str(d / name))
+            fake_headers[name] = {**base, "EXPTIME": float(exp), "GAIN": gain, "FILTER": filt,
+                                  "DATE-OBS": f"2026-10-{10 + night}T04:{12 + i:02d}:00"}
+        folders.append(str(d))
+    monkeypatch.setattr(sess, "SirilRunner", FakeRunner)
+    s = sess.Session(folders, str(tmp_path / "out"))
+    s.scan()
+    st = s.status()
+    assert [(g["exptime"], g["gain"], g["n"]) for g in st["exposure_groups"]] == [(15.0, 60.0, 12), (60.0, 40.0, 6)]
+    assert [(g["filter"], g["exptime"], g["n"]) for g in st["left_out"]] == [("Astro", 60.0, 4)]
 
 def test_status_carries_the_verdict_of_the_newest_export(session):
     """``post.export`` measures the gates, prints the table and files the report, and consumed none of it: a render

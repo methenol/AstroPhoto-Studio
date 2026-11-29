@@ -609,6 +609,7 @@ def test_datasets_discovery(env):
     assert names == [os.path.join("M 42", "night1"), os.path.join("M 42", "night2")]      # darks/ is not a dataset
     d = r["datasets"][0]
     assert d["n_fits"] == 3 and d["object"] == "M 42" and d["filter"] == "Astro" and d["total_min"] == 0.5
+    assert d["instrument"] == "DWARF 3" and "gain" in d             # the web UI's session tree: device › filter › exposure › gain
     assert d["cached"] == {"analysed": False, "stacked": False, "denoised": False}
     assert env.client.get("/api/datasets", params={"root": "/nonexistent-xyz"}).json()["datasets"] == []
 
@@ -1170,3 +1171,22 @@ def test_mosaic_refusals(env):
     assert env.client.post("/api/v1/mosaics", json={**MOSAIC, "execution": "x"}).status_code == 400
     gone = {**MOSAIC, "panels": [{"id": "P1", "ra_deg": 1, "dec_deg": 1, "path": "nope"}, MOSAIC["panels"][1]]}
     assert env.client.post("/api/v1/mosaics", json=gone).status_code == 404
+
+
+def test_datasets_cache_without_gain_is_read_again(env, monkeypatch):
+    """A library cache written before ``gain`` was part of the summary is read again once (the session tree groups by
+    gain), then served from the cache."""
+    import json
+    c = env.client
+    c.get("/api/datasets")
+    path = os.path.join(env.work, ".library_cache.json")
+    cache = json.load(open(path))
+    for v in cache.values():
+        v["info"].pop("gain")
+    json.dump(cache, open(path, "w"))
+    calls = []
+    real = server.read_info
+    monkeypatch.setattr(server, "read_info", lambda p: calls.append(p) or real(p))
+    assert all("gain" in d for d in c.get("/api/datasets", params={"refresh": True}).json()["datasets"]) and len(calls) == 2
+    c.get("/api/datasets", params={"refresh": True})
+    assert len(calls) == 2

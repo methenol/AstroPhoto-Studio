@@ -54,7 +54,8 @@ async function init() {
   await loadDatasets();
   const last = splitFolders(store.get("lastFolder"));
   if (last.length && last.every(p => S.datasets.some(d => d.path === p))) {
-    $("#datasetSelect").value = last[0]; openDataset(last.join(S.sep));
+    $("#targetSelect").value = targetOf(S.datasets.find(d => d.path === last[0]));
+    S.treeSel = new Set(last); renderTree(); openDataset(last.join(S.sep));
   }
 }
 
@@ -62,15 +63,166 @@ async function init() {
 const splitFolders = f => String(f || "").split(S.sep).filter(Boolean);
 const targetKey = d => String(d?.object || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 
-async function loadDatasets() {
-  const r = await api("/api/datasets");
-  const sel = $("#datasetSelect");
+/* The library: a target dropdown, then a tree of that target's sessions (folders) by device → filter → exposure →
+   gain.  Every session folder the telescopes write holds one device, filter, exposure and gain (its first sub's header
+   says which); the ticked sessions are opened as one dataset (the folders joined with the server's separator: its own
+   cache, analysis and stack), so a parent's box ticks every session under it. */
+const targetOf = d => targetKey(d) || `path:${d.path}`;
+const targetLabel = d => d.object || d.name;
+const fmtMin = m => m == null ? "?" : m >= 120 ? `${(m / 60).toFixed(1)} h` : `${(+m).toFixed(m < 10 ? 1 : 0)} min`;
+const fmtExp = e => e == null ? "? s" : e >= 1 ? `${+(+e).toFixed(2)} s` : `1/${Math.round(1 / e)} s`;
+const sumMin = ds => ds.reduce((a, d) => a + (d.total_min || 0), 0);
+const sumSubs = ds => ds.reduce((a, d) => a + (d.n_fits || 0), 0);
+const TREE_LEVELS = [
+  { key: d => d.instrument || "", label: v => v || "Unknown device", cmp: (a, b) => a.localeCompare(b) },
+  { key: d => d.filter || "", label: v => v || "No filter", cmp: (a, b) => a.localeCompare(b) },
+  { key: d => d.exptime ?? "", label: v => v === "" ? "Unknown exposure" : fmtExp(v), cmp: (a, b) => (+a || 0) - (+b || 0) },
+  { key: d => d.gain ?? "", label: v => v === "" ? "gain ?" : `gain ${+(+v).toFixed(1)}`, cmp: (a, b) => (+a || 0) - (+b || 0) },
+];
+
+async function loadDatasets(refresh = false) {
+  const r = await api(`/api/datasets${refresh ? "?refresh=1" : ""}`);
   S.datasets = r.datasets; S.sep = r.sep || ":";
-  if (!r.datasets.length) { sel.innerHTML = `<option value="">No FITS folders under ${r.root}</option>`; return; }
-  sel.innerHTML = `<option value="">Select a dataset…</option>` + r.datasets.map(d => {
-    const tag = d.cached.denoised ? " ✓✓✓" : d.cached.stacked ? " ✓✓" : d.cached.analysed ? " ✓" : "";
-    return `<option value="${esc(d.path)}">${esc(d.object || d.name)}${d.date ? " · " + d.date : ""} — ${d.n_fits}× ${d.exptime || "?"}s ${d.filter || ""} (${d.total_min} min)${tag}</option>`;
-  }).join("");
+  const sel = $("#targetSelect");
+  if (!r.datasets.length) { sel.innerHTML = `<option value="">No FITS folders under ${esc(r.root)}</option>`; renderTree(); return; }
+  const targets = new Map();
+  for (const d of r.datasets) {
+    const k = targetOf(d);
+    if (!targets.has(k)) targets.set(k, { label: targetLabel(d), ds: [] });
+    targets.get(k).ds.push(d);
+  }
+  const keep = sel.value;
+  sel.innerHTML = `<option value="">Select a target…</option>` + [...targets].sort((a, b) => a[1].label.localeCompare(b[1].label, undefined, { numeric: true }))
+    .map(([k, t]) => `<option value="${esc(k)}">${esc(t.label)} — ${t.ds.length} session${t.ds.length > 1 ? "s" : ""} · ${fmtMin(sumMin(t.ds))}</option>`).join("");
+  if (keep && targets.has(keep)) sel.value = keep;
+  renderTree();
+}
+
+function targetSessions() {
+  const k = $("#targetSelect").value;
+  return k ? S.datasets.filter(d => targetOf(d) === k) : [];
+}
+
+/* the sessions under a tree node: nested {label, id, children | ds} */
+function buildTree(ds, level = 0, id = "") {
+  if (level === TREE_LEVELS.length) {
+    return [...ds].sort((a, b) => (a.name || "").localeCompare(b.name || "", undefined, { numeric: true }))
+      .map(d => ({ id: `${id}|${d.path}`, leaf: d, ds: [d] }));
+  }
+  const L = TREE_LEVELS[level], groups = new Map();
+  for (const d of ds) { const v = L.key(d); if (!groups.has(v)) groups.set(v, []); groups.get(v).push(d); }
+  return [...groups].sort((a, b) => L.cmp(a[0], b[0]))
+    .map(([v, g]) => ({ id: `${id}|${v}`, label: L.label(v), ds: g, children: buildTree(g, level + 1, `${id}|${v}`) }));
+}
+
+/* a session's label: its start (from the DWARF / Seestar folder name) or date, else the folder name */
+function sessionLabel(d) {
+  const m = /(\d{4}-\d{2}-\d{2})-(\d{2})-(\d{2})/.exec(d.name || "");
+  return m ? `${m[1]} ${m[2]}:${m[3]}` : d.date || d.name;
+}
+
+function renderTree() {
+  const box = $("#sessionTree");
+  const ds = targetSessions();
+  if (!ds.length) { box.hidden = true; box.innerHTML = ""; return; }
+  S.treeSel ||= new Set(); S.treeClosed ||= new Set();
+  const state = n => { const c = n.ds.filter(d => S.treeSel.has(d.path)).length; return c === 0 ? "none" : c === n.ds.length ? "all" : "some"; };
+  const stats = n => `${sumSubs(n.ds)}× · ${fmtMin(sumMin(n.ds))}`;
+  const statsTitle = n => `${n.ds.length} session${n.ds.length > 1 ? "s" : ""}, ${sumSubs(n.ds)} subs, ${fmtMin(sumMin(n.ds))} of exposure`;
+  const node = (n, depth) => {
+    const st = state(n), closed = S.treeClosed.has(n.id);
+    if (n.leaf) {
+      const d = n.leaf, tag = d.cached?.denoised ? "✓✓✓" : d.cached?.stacked ? "✓✓" : d.cached?.analysed ? "✓" : "";
+      return `<div class="tn leaf${st === "all" ? " on" : ""}" style="--d:${depth}" title="${esc(d.path)}\n${statsTitle(n)}">
+        <span class="caret"></span><label><input type="checkbox" data-node="${esc(n.id)}" ${st === "all" ? "checked" : ""}>
+        <span class="tl">${esc(sessionLabel(d))}</span></label>
+        <span class="ts">${stats(n)}${tag ? ` <span class="cache" title="This session on its own is cached: ✓ analysed, ✓✓ stacked, ✓✓✓ restored">${tag}</span>` : ""}</span></div>`;
+    }
+    return `<div class="tn${st !== "none" ? " on" : ""}" style="--d:${depth}" title="${statsTitle(n)}">
+        <button class="caret" data-toggle="${esc(n.id)}" aria-expanded="${!closed}" title="${closed ? "Expand" : "Collapse"}">${closed ? "▸" : "▾"}</button>
+        <label><input type="checkbox" data-node="${esc(n.id)}" ${st === "all" ? "checked" : ""} data-some="${st === "some" ? 1 : ""}">
+        <span class="tl">${esc(n.label)}</span></label><span class="ts">${stats(n)}</span></div>` +
+      (closed ? "" : n.children.map(c => node(c, depth + 1)).join(""));
+  };
+  const tree = buildTree(ds), byId = new Map();
+  const index = ns => ns.forEach(n => { byId.set(n.id, n); if (n.children) index(n.children); });
+  index(tree);
+  const chosen = ds.filter(d => S.treeSel.has(d.path));
+  const scroll = $(".tbody", box)?.scrollTop || 0;
+  box.innerHTML = `<div class="ttitle" title="The target's sessions by device › filter › exposure › gain. Ticked sessions are stacked together; a box ticks every session under it.">Sessions to stack
+      <span class="tact"><a href="#" data-all="1">all</a> · <a href="#" data-all="0">none</a></span></div>` +
+    `<div class="tbody">${tree.map(n => node(n, 0)).join("")}</div><div class="ttotal" id="treeTotal">${treeTotal(chosen)}</div>`;
+  $(".tbody", box).scrollTop = scroll;
+  box.hidden = false;
+  $$("input[data-some='1']", box).forEach(cb => (cb.indeterminate = true));
+  $$("input[data-node]", box).forEach(cb => cb.onchange = () => {
+    const n = byId.get(cb.dataset.node);
+    const on = state(n) !== "all";
+    n.ds.forEach(d => on ? S.treeSel.add(d.path) : S.treeSel.delete(d.path));
+    renderTree(); scheduleTreeOpen();
+  });
+  $$("[data-toggle]", box).forEach(b => b.onclick = () => {
+    const id = b.dataset.toggle; S.treeClosed.has(id) ? S.treeClosed.delete(id) : S.treeClosed.add(id); renderTree();
+  });
+  $$("[data-all]", box).forEach(a => a.onclick = ev => {
+    ev.preventDefault();
+    ds.forEach(d => a.dataset.all === "1" ? S.treeSel.add(d.path) : S.treeSel.delete(d.path));
+    renderTree(); scheduleTreeOpen();
+  });
+}
+
+/* the selection's totals, and once it is open what the stack uses of it (the server's own grouping, dataset.scan):
+   a ticked session of another filter, frame size or camera than the main group is listed as not stacked */
+function treeTotal(chosen) {
+  if (S.treePending) return `<span class="muted">Opening ${chosen.length} session${chosen.length > 1 ? "s" : ""}…</span>`;
+  if (!chosen.length) return `<span class="muted">Tick the sessions to stack.</span>`;
+  const lines = [`${chosen.length} session${chosen.length > 1 ? "s" : ""} · ${sumSubs(chosen)} subs · ${fmtMin(sumMin(chosen))}`];
+  const st = S.status;
+  const open = st && splitFolders(S.folder).length === chosen.length && chosen.every(d => splitFolders(S.folder).includes(d.path));
+  if (open) {
+    const eg = st.exposure_groups || [];
+    if (eg.length > 1) lines.push(`Stacked: ${eg.map(g => `${g.n}× ${fmtExp(g.exptime)} gain ${+(+g.gain).toFixed(1)}`).join(", ")}`);
+    for (const g of st.left_out || [])
+      lines.push(`<span class="warn" title="${esc(g.reason || "Only the subs of one filter, frame size and camera are stacked: the group with the most exposure time, with its other exposures and gains")}">⚠ Not stacked: ${g.n}× ${fmtExp(g.exptime)} ${esc(g.filter || "no filter")} gain ${+(+g.gain).toFixed(1)}${g.reason ? ` (${esc(g.reason)})` : g.filter !== st.filter ? " (another filter)" : " (another frame size or camera)"}</span>`);
+  }
+  return lines.join("<br>");
+}
+
+function scheduleTreeOpen() {
+  clearTimeout(S.treeTimer);
+  S.treePending = true;
+  const t = $("#treeTotal"); if (t) t.innerHTML = treeTotal(targetSessions().filter(d => S.treeSel.has(d.path)));
+  S.treeTimer = setTimeout(async () => {               // ticking several boxes in a row opens the dataset once
+    S.treePending = false;
+    const paths = targetSessions().filter(d => S.treeSel.has(d.path)).map(d => d.path);
+    rememberSelection($("#targetSelect").value, paths);
+    if (!paths.length) { closeDataset(); renderTree(); return; }
+    await openDataset(paths.join(S.sep));
+  }, 600);
+}
+
+function rememberSelection(target, paths) {
+  if (!target) return;
+  const m = store.get("targetSelection", {}); m[target] = paths; store.set("targetSelection", m);
+}
+
+/* a target chosen in the dropdown: the sessions ticked for it last time, or its only session; with several sessions
+   and no earlier choice nothing is ticked: which nights, filters and exposures go into the stack is the user's choice */
+function selectTarget(k) {
+  clearTimeout(S.treeTimer); S.treePending = false;
+  const ds = targetSessions();
+  const remembered = (store.get("targetSelection", {})[k] || []).filter(p => ds.some(d => d.path === p));
+  S.treeSel = new Set(remembered.length ? remembered : ds.length === 1 ? [ds[0].path] : []);
+  renderTree();
+  if (S.treeSel.size) openDataset([...S.treeSel].join(S.sep)); else closeDataset();
+}
+
+function closeDataset() {
+  S.folder = null; S.status = null; S.frames = []; store.set("lastFolder", "");
+  if (typeof Explore !== "undefined") Explore.reset();
+  $("#datasetTitle").textContent = "No dataset open"; $("#datasetTitle").title = "";
+  $("#datasetInfo").innerHTML = ""; $("#exportsList").innerHTML = "";
+  updateSteps(); renderFrames(); showPlaceholder(true);
 }
 
 /* ------------------------------------------------------------ params UI */
@@ -190,45 +342,23 @@ async function openDataset(folder) {
     const parts = r.status.folders || [folder];
     $("#datasetTitle").textContent = `${r.status.object || ""} · ${parts.length > 1 ? `${parts.length} sessions stacked together` : folder}`;
     $("#datasetTitle").title = parts.join("\n");
-    const sel = $("#datasetSelect");
-    if (!parts.includes(sel.value)) sel.value = S.datasets.some(d => d.path === parts[0]) ? parts[0] : "";
-    renderCombine();
+    if (!S.treePending) {                       // a newer tick waits to be opened: the tree keeps showing it
+      const first = S.datasets.find(d => d.path === parts[0]);
+      $("#targetSelect").value = first ? targetOf(first) : "";
+      S.treeSel = new Set(parts);
+      if (first) rememberSelection(targetOf(first), parts);
+      renderTree();
+    }
     const nb = r.status.narrowband;
-    $("#datasetInfo").innerHTML = `<span>Object</span><b>${r.status.object || "–"}</b><span>Filter</span><b>${r.status.filter || "–"} ${nb ? "(dual-band → HOO)" : "(broadband RGB)"}</b>${parts.length > 1 ? `<span>Sessions</span><b>${parts.length}</b>` : ""}<span>Frames</span><b>${r.status.n_files}</b>${r.status.telescope ? `<span>Telescope</span><b>${r.status.telescope}</b>` : ""}<span>Calibration</span><b class="small" title="${calibTitle(r.status.calibration)}">${r.status.calibration ? r.status.calibration.summary : "black level from header"}</b><span>Cache</span><b class="small">${r.status.workdir.split("/").slice(-2).join("/")}</b>`;
+    $("#datasetInfo").innerHTML = `<span>Object</span><b>${r.status.object || "–"}</b><span>Filter</span><b>${r.status.filter || "–"} ${nb ? "(dual-band → HOO)" : "(broadband RGB)"}</b>${parts.length > 1 ? `<span>Sessions</span><b>${parts.length}</b>` : ""}<span>Frames</span><b>${(r.status.exposure_groups || []).length > 1 ? r.status.exposure_groups.reduce((a, g) => a + g.n, 0) : r.status.n_files}</b>${r.status.telescope ? `<span>Telescope</span><b>${r.status.telescope}</b>` : ""}<span>Calibration</span><b class="small" title="${calibTitle(r.status.calibration)}">${r.status.calibration ? r.status.calibration.summary : "black level from header"}</b><span>Cache</span><b class="small">${r.status.workdir.split("/").slice(-2).join("/")}</b>`;
     updateSteps(); renderFrames(); loadCalibration(); loadAutofinish();
     if (r.status.stacked) schedulePreview(0); else showPlaceholder(true);
     refreshExports(); refreshDiag();
     attachActiveJob();
-  } catch (e) { toast(e.message, true); renderCombine(); }
-}
-
-/* Other sessions of the open dataset's target (e.g. the nights of a multi-night project), to stack
-   together with it: ticking one opens the combined dataset (its own cache, analysis and stack). */
-function renderCombine() {
-  const box = $("#combineBox");
-  const primary = S.datasets.find(d => d.path === $("#datasetSelect").value);
-  const key = targetKey(primary);
-  const same = key ? S.datasets.filter(d => targetKey(d) === key) : [];
-  if (same.length < 2) { box.hidden = true; box.innerHTML = ""; return; }
-  const chosen = new Set(splitFolders(S.folder));
-  const dates = same.map(d => d.date);
-  const row = d => {
-    const isPrimary = d.path === primary.path;
-    const label = d.date && dates.filter(x => x === d.date).length === 1 ? d.date : d.name;
-    const filt = d.filter !== primary.filter
-      ? ` <span class="warn" title="Another filter than ${esc(primary.filter || "the first session")}: only the subs of the filter with the most exposure time are stacked">⚠ ${esc(d.filter || "no filter")}</span>` : "";
-    return `<label class="${isPrimary ? "primary" : ""}" title="${esc(d.path)}"><input type="checkbox" data-path="${esc(d.path)}"
-      ${chosen.has(d.path) || isPrimary ? "checked" : ""} ${isPrimary ? "disabled" : ""}>
-      <span>${esc(label)} · ${d.n_fits}× ${d.exptime ?? "?"}s · ${d.total_min ?? "?"} min${filt}</span></label>`;
-  };
-  const sel = same.filter(d => chosen.has(d.path) || d.path === primary.path);
-  box.innerHTML = `<div class="ctitle">Stack together with other sessions of ${esc(primary.object)}:</div>` + same.map(row).join("") +
-    (sel.length > 1 ? `<div class="ctotal">${sel.length} sessions · ${sel.reduce((a, d) => a + d.n_fits, 0)} subs · ${sel.reduce((a, d) => a + (d.total_min || 0), 0).toFixed(1)} min</div>` : "");
-  box.hidden = false;
-  $$("input:not([disabled])", box).forEach(cb => cb.onchange = () => {
-    const paths = $$("input:checked", box).map(c => c.dataset.path);
-    openDataset(paths.join(S.sep));
-  });
+  } catch (e) {
+    toast(e.message, true);
+    if (!S.treePending) { S.treeSel = new Set(splitFolders(S.folder)); renderTree(); }
+  }
 }
 
 function calibTitle(c) {
@@ -798,7 +928,10 @@ function switchTab(name) {
 
 /* ------------------------------------------------------------ bindings */
 function bindUI() {
-  $("#datasetSelect").onchange = e => openDataset(e.target.value);
+  $("#targetSelect").onchange = e => selectTarget(e.target.value);
+  $("#rescanLibrary").onclick = async () => {
+    try { await loadDatasets(true); toast(`Library scanned: ${S.datasets.length} sessions`); } catch (e) { toast(e.message, true); }
+  };
   $("#openCustom").onclick = async () => {
     const p = $("#customPath").value.trim(); if (!p) return;
     await openDataset(p);

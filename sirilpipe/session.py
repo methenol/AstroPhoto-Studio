@@ -1627,6 +1627,10 @@ class Session:
             "has_autofinish": os.path.exists(self._p("autofinish.json")),
             "denoised": restoration_done(self.dir), "deconvolved": os.path.exists(self._p("restore_meta.json")),
             "star_remover": os.path.exists(self._p("starless.fits")), "autofinished": os.path.exists(self._p("autofinish.json")),
+            # what of the chosen folders the stack uses and leaves out (the web UI's session tree shows both: a ticked
+            # night of another filter, size or camera is not stacked, see ``dataset.scan``)
+            "exposure_groups": [g.summary() for g in fs.hdr_groups()] if fs else [],
+            "left_out": clean_json(fs.other_groups) if fs else [],
             "exports": exports, "export_gates": gates, "stack_meta": clean_json(meta),
             "calibration_checked": os.path.exists(self._p("calibration.json")),
             "calibration": clean_json({"summary": (self.calib_report or {}).get("summary"), **(self.calib_report or {})})

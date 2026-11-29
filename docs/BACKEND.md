@@ -22,8 +22,10 @@ docker compose up -d --build         # NVIDIA profile (default); --profile cpu f
 | `IMAGEMM=cuda\|cpu\|off` | add PyTorch for the optional ImageMM multi-frame restoration and for Cosmic Clarity (+ torchvision, onnxruntime; cuda adds ~4 GB) |
 | `LOCAL_COPY=true` | jobs read the subs from a copy on the output volume (NAS shares): copied when a stage first reads them, cleared at the start of every job and deleted at its end |
 
-The container's hostname is fixed (`astrophoto-studio`) because the RC-Astro licence is bound to the
-machine identity. Activation is done once in the web UI (*Tools* card: paste the 8-letter code from
+The container's hostname (`astrophoto-studio`) and MAC address (`MAC_ADDRESS` in `.env`) are fixed because
+the RC-Astro licence is bound to the machine identity: without a fixed MAC, Docker picks a new random one at
+every container start (host reboot, daemon restart, recreate) and RC-Astro's next online re-validation drops
+the activation. Change `MAC_ADDRESS` only together with a new activation. Activation is done once in the web UI (*Tools* card: paste the 8-letter code from
 rc-astro.com/account); the licence and the models then live in `OUTPUT_DIR/.home/.config/RC-Astro`.
 Do not copy that folder to another container: each container counts as a computer.
 

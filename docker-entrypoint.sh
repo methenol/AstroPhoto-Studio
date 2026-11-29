@@ -30,8 +30,11 @@ PREPARE_HOME='
     done'
 prepare_home() { sh -c "$PREPARE_HOME"; }
 
-# one line per tool in the container log (no licence is touched: read-only queries)
-report_tools() {
+# one line per tool in the container log (read-only queries), run AS THE USER THE SERVER RUNS AS: the tools keep per-user
+# state in $HOME, and RC-Astro rewrites its licence file on ordinary use.  Run as root, the CLI computed root's machine
+# identity (root can read /sys/class/dmi/id/product_uuid), rewrote .home/.config/RC-Astro/rc-astro.cfg as a root-owned
+# file and deactivated the licence at every container start (2026-11-27 rebuild, 2026-11-28 reboot, 2026-11-29 redeploy).
+REPORT_TOOLS='
     echo "[tools] siril:    $(siril-cli -v 2>/dev/null | tail -n 1 || echo missing)"
     echo "[tools] graxpert: $(/opt/graxpert/bin/python /opt/graxpert/gx_run.py -v 2>/dev/null | tail -n 1 || echo missing)"
     if [ -x "$STARNET_DIR/starnet2" ]; then
@@ -41,11 +44,11 @@ report_tools() {
     fi
     if [ -x "$RCASTRO_BIN" ]; then
         echo "[tools] rc-astro: schemaVersion $(LD_LIBRARY_PATH="$TOOL_LD_LIBRARY_PATH" "$RCASTRO_BIN" --json --no-banner 2>/dev/null \
-            | python -c 'import json,sys; print(json.load(sys.stdin).get("schemaVersion"))' 2>/dev/null || echo '?')"
+            | python -c "import json,sys; print(json.load(sys.stdin).get(\"schemaVersion\"))" 2>/dev/null || echo "?")"
     else
         echo "[tools] rc-astro: installer not provided (vendor/ at build time)"
-    fi
-}
+    fi'
+report_tools() { sh -c "$REPORT_TOOLS"; }
 
 if [ "$(id -u)" != "0" ]; then
     prepare_home 2>/dev/null || true
@@ -86,7 +89,8 @@ if ! as_user sh -c "test -w '$OUT' && mkdir -p '$HOME'"; then
     exit 1
 fi
 
-# prepare the tool directories as the user (so everything is owned by it), then report and start
+# prepare the tool directories and report the tools as the user (so everything is owned by it, and RC-Astro sees the
+# same computer as the server's own runs), then start
 as_user sh -c "$PREPARE_HOME" || true
-report_tools
+as_user sh -c "$REPORT_TOOLS" || true
 exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups "$@"
