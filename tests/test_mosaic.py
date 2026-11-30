@@ -174,3 +174,82 @@ def test_a_failed_panel_is_a_hole_not_a_failed_mosaic(panel_dir):
     FakePanel.fail = True
     rep, sol, stack, meta = mosaic.stack_panel(host, panel, {}, None, "P1", FakePanel)
     assert rep["status"] == "failed" and rep["error"] == "only 2 usable frames" and sol is None and stack is None and meta is None
+
+
+# --------------------------------------------------------------------------- the ROI centred on the plate-solved target
+
+def test_catalogue_names_resolve_as_astrocontroller_matches_them():
+    from sirilpipe import catalog
+    assert catalog.normalize_name("Messier 76") == catalog.normalize_name("M 76") == "m76"
+    assert catalog.normalize_name("NGC 0650") == "ngc650"
+    assert {catalog.normalize_name(n) for n in ("Sh2-157", "SH2-157", "Sh 2-157", "Sharpless 2-157")} == {"sh2-157"}
+    assert catalog.resolve("M 76")["id"] == "NGC 650" and catalog.resolve("C 20")["id"] == "NGC 7000"
+    assert catalog.resolve("B 33")["name"] == "Horsehead Nebula" and catalog.resolve("Crab Nebula")["id"] == "NGC 1952"
+    assert catalog.resolve("83.633,22.014") == {"ra": 83.633, "dec": 22.014, "id": None, "name": None, "source": "coordinates"}
+    assert catalog.resolve("C 20 P1") is None and catalog.resolve("") is None and catalog.resolve("400,0") is None
+
+
+def test_roi_box_at_centres_on_the_point_and_shrinks_or_clamps_at_the_edges():
+    box, fit = stackpost.roi_box_at(1000, 600, 30, 400.0, 250.0)
+    x, y, w, h = box
+    assert fit == "centred" and (w, h) == stackpost.roi_box(1000, 600, 30)[2:]
+    assert abs(x + (w - 1) / 2 - 400) <= 0.5 and abs(y + (h - 1) / 2 - 250) <= 0.5
+    (x, y, w, h), fit = stackpost.roi_box_at(1000, 600, 90, 300.0, 300.0)       # 900 wide centred on x = 300 would leave the frame: the width shrinks
+    assert fit == "reduced" and x >= 0 and y >= 0 and x + w <= 1000 and y + h <= 600 and abs(x + (w - 1) / 2 - 300) <= 0.5
+    (x, y, w, h), fit = stackpost.roi_box_at(1000, 600, 30, 20.0, 300.0)         # too near the edge for a 256 px centred box
+    assert fit == "clamped" and x == 0 and (w, h) == stackpost.roi_box(1000, 600, 30)[2:]
+    with pytest.raises(ValueError):
+        stackpost.roi_box_at(1000, 600, 30, 1200.0, 300.0)
+
+
+def target_session(tmp_path, obj="M 76", dx=-60, dy=110, solved=True):
+    """linear.fits whose plate solution puts ``obj`` (dx, dy) px from the frame's centre, like a goto that landed off."""
+    from sirilpipe import catalog
+    pos = catalog.resolve(obj)
+    s = Session.__new__(Session)
+    s.dir, s.process = str(tmp_path), str(tmp_path / "process")
+    s.cancel_flag, s.pause_flag = threading.Event(), threading.Event()
+    W, H, scale = 1200, 2000, 2.25 / 3600
+    hdr = header(pos["ra"], pos["dec"], W, H, scale)
+    hdr["CRPIX1"], hdr["CRPIX2"] = (W - 1) / 2 + dx + 1, (H - 1) / 2 + dy + 1         # the target sits at the reference pixel
+    if not solved:
+        hdr = fitsio.strip_wcs(hdr)
+    arr = np.random.default_rng(0).random((3, H, W), dtype=np.float32)
+    fitsio.write_rgb(s._p("linear.fits"), arr, hdr)
+    (tmp_path / "stack_meta.json").write_text(json.dumps({"object": obj}))
+    return s, arr, pos
+
+
+def test_roi_is_centred_on_the_plate_solved_target(tmp_path):
+    s, arr, pos = target_session(tmp_path)
+    info = s._apply_roi({"roi_crop_percent": 20})
+    x, y, w, h = info["box"]
+    c = info["center"]
+    assert c["on"] == "target" and c["fit"] == "centred" and c["catalog_id"] == "NGC 650"
+    assert c["offset_px"] == [pytest.approx(-60, abs=0.01), pytest.approx(110, abs=0.01)]
+    out, hdr = fitsio.read_rgb(s._p("linear.fits"))
+    assert np.array_equal(out, arr[:, y:y + h, x:x + w])
+    tx, ty = WCS(hdr, naxis=2).wcs_world2pix(pos["ra"], pos["dec"], 0)               # the target, in the cropped image
+    assert abs(float(tx) - (w - 1) / 2) <= 0.5 and abs(float(ty) - (h - 1) / 2) <= 0.5
+
+
+def test_roi_frame_mode_keeps_the_frame_centre(tmp_path):
+    s, _, _ = target_session(tmp_path)
+    s._apply_roi({"roi_crop_percent": 20, "roi_center": "frame"})
+    assert s.meta["roi"]["center"]["on"] == "frame" and s.meta["roi"]["box"][:2] == list(stackpost.roi_box(1200, 2000, 20)[:2])
+
+
+def test_roi_falls_back_to_the_frame_centre_with_the_reason(tmp_path):
+    (tmp_path / "a").mkdir()
+    s, _, _ = target_session(tmp_path / "a", solved=False)
+    info = s._apply_roi({"roi_crop_percent": 20})
+    assert info["center"]["on"] == "frame" and "plate solution" in info["center"]["reason"]
+    assert info["box"] == list(stackpost.roi_box(1200, 2000, 20))
+    (tmp_path / "b").mkdir()
+    s, _, _ = target_session(tmp_path / "b")
+    info = s._apply_roi({"roi_crop_percent": 20, "roi_target": "Not An Object 9"})
+    assert info["center"]["on"] == "frame" and "not in the object catalogue" in info["center"]["reason"]
+    (tmp_path / "c").mkdir()
+    s, _, _ = target_session(tmp_path / "c")
+    info = s._apply_roi({"roi_crop_percent": 20, "roi_target": "M 1"})                  # far outside this field
+    assert info["center"]["on"] == "frame" and "outside" in info["center"]["reason"]

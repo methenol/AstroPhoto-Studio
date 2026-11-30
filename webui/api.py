@@ -153,6 +153,22 @@ def _roi_percent(body: dict) -> float | None:
     return pct
 
 
+def _roi_centring(body: dict) -> dict:
+    """A request's ``roi_center`` (target | frame) and ``roi_target`` (a catalogue name or "ra,dec"), when given."""
+    out = {}
+    c = body.get("roi_center")
+    if c not in (None, ""):
+        if str(c).lower() not in ("target", "frame"):
+            raise HTTPException(400, f"roi_center must be 'target' or 'frame', not {c!r}")
+        out["roi_center"] = str(c).lower()
+    t = body.get("roi_target")
+    if t not in (None, ""):
+        if not isinstance(t, str):
+            raise HTTPException(400, f"roi_target must be a catalogue name or 'ra,dec' in degrees, not {t!r}")
+        out["roi_target"] = t.strip()
+    return out
+
+
 def _outputs(j: dict) -> list[dict]:
     res = j.get("result") if isinstance(j.get("result"), dict) else {}
     out = []
@@ -293,8 +309,10 @@ def submit(body: dict = Body(...)):
     as they are; stack_params.hypertune = true runs an experiment of every stage first, hypertune_trials
     trials each, and each stage with its best trial: hours), profile (a name from /profiles), stack_params / params (override the
     profile and the defaults), preset (a processing preset of the web UI), export (quality,
-    upscale, tiff), roi_crop_percent (keep this percentage of the frame's width and height around its centre, cut after the
-    restoration; omitted or 0: the whole frame), client_ref (the client's id for this job: submitting it again returns the job
+    upscale, tiff), roi_crop_percent (keep this percentage of the frame's width and height, cut after the
+    restoration; omitted or 0: the whole frame), roi_center (target, the default: centred on the plate-solved position of the
+    dataset's object | frame: the frame's centre), roi_target (the target when not the dataset's object: a catalogue name or
+    "ra,dec" in degrees), client_ref (the client's id for this job: submitting it again returns the job
     already queued or done instead of a second one), label (shown in the Jobs panel)."""
     PROFILES = srv.PROFILES
     srv._load_jobs()
@@ -325,7 +343,7 @@ def submit(body: dict = Body(...)):
     roi = _roi_percent(body)
     job = srv.start_job({
         "kind": kind, "folder": os.pathsep.join(folders),
-        "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), **({"roi_crop_percent": roi} if roi else {})},
+        "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), **({"roi_crop_percent": roi} if roi else {}), **_roi_centring(body)},
         "params": {**srv.PRESETS.get(preset or "", {}), **prof.get("params", {}), **(body.get("params") or {})},
         "export": body.get("export") or {},
         "origin": body.get("origin") or "api", "profile": profile, "client_ref": ref,

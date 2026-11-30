@@ -1131,6 +1131,18 @@ def test_no_roi_is_the_default(env):
     wait_state(env.client, j["id"])
 
 
+def test_roi_centring_reaches_the_job(env):
+    j = submit(env, roi_crop_percent=10, roi_center="Frame", roi_target=" M 76 ")
+    sp = server.JOBS[j["id"]]["stack_params"]
+    assert sp["roi_center"] == "frame" and sp["roi_target"] == "M 76"
+    wait_state(env.client, j["id"])
+
+
+def test_bad_roi_center_is_refused(env):
+    r = env.client.post("/api/v1/jobs", json={"path": "M 42/night1", "roi_crop_percent": 10, "roi_center": "middle"})
+    assert r.status_code == 400 and "roi_center" in r.json()["detail"]
+
+
 @pytest.mark.parametrize("bad", [-5, 100, 140, "lots"])
 def test_bad_roi_crop_percent_is_refused(env, bad):
     r = env.client.post("/api/v1/jobs", json={"path": "M 42/night1", "roi_crop_percent": bad})

@@ -60,7 +60,7 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   bxt | graxpert | rl | imagemm (multi-frame, slow, needs torch) | none. An explicit choice runs alone; failures recorded.
 - `denoise_method`: auto (NXT, else GraXpert, else Siril) | nxt | graxpert | siril | none.
 - `satellite_removal` (Cosmic Clarity on the stack), `graxpert_psfsize` (0 = measured FWHM),
-  `roi_crop_percent` (keep this % of the frame round the centre, after restoration), `star_remover` (run starnet in all).
+  `roi_crop_percent` (keep this % of the frame, after restoration; centred on the plate-solved target by default: `roi_center` target | frame, `roi_target` = a catalogue name or "ra,dec" when the object name is not the target), `star_remover` (run starnet in all).
 - `autofinish` / `hypertune`: never - the pipeline's auto-finish is broken and is forced off for agent jobs; you do the finishing.
 
 ## params (finishing; render / export)

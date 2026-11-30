@@ -26,6 +26,37 @@ def roi_box(width: int, height: int, percent: float) -> tuple[int, int, int, int
     return (width - w) // 2, (height - h) // 2, w, h
 
 
+def roi_box_at(width: int, height: int, percent: float, cx: float, cy: float) -> tuple[tuple[int, int, int, int], str]:
+    """The ``roi_box`` crop centred on the pixel position (cx, cy) (0-based, e.g. the plate-solved target) instead of the frame's
+    centre: ``(box, fit)``.  The box keeps (cx, cy) at its centre (to the nearest pixel): ``fit`` "centred" at the requested size,
+    "reduced" when a side had to shrink so the box stays inside the frame and still centred (never below ``ROI_MIN_SIDE``), or
+    "clamped" when even that is too small - the requested box then pushed inside the frame, the target as near its centre as the
+    frame allows.  ValueError when (cx, cy) is outside the frame."""
+    if not (-0.5 <= cx < width - 0.5 and -0.5 <= cy < height - 0.5):
+        raise ValueError(f"({cx:.1f}, {cy:.1f}) is outside the {width} x {height} frame")
+    _, _, w0, h0 = roi_box(width, height, percent)
+    fit = "centred"
+
+    def axis(full: int, want: int, c: float) -> tuple[int, int, str]:
+        room = 2 * int(math.floor(min(c + 0.5, full - 0.5 - c)))            # the widest even box centred on c inside [0, full)
+        if want <= room:
+            n, how = want, "centred"
+        elif room >= min(ROI_MIN_SIDE, full):
+            n, how = room, "reduced"
+        else:
+            n, how = want, "clamped"
+        start = int(round(c - (n - 1) / 2.0))
+        return min(max(start, 0), full - n), n, how
+
+    x, w, fx = axis(width, w0, cx)
+    y, h, fy = axis(height, h0, cy)
+    for how in ("clamped", "reduced"):
+        if how in (fx, fy):
+            fit = how
+            break
+    return (x, y, w, h), fit
+
+
 # ======================================================================= coverage / crop
 CONVENTIONS = ("FHF", "inv", "H", "FinvF")      # tried in this order; the best IoU against the data wins
 

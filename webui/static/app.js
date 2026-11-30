@@ -562,6 +562,7 @@ function stackParams() {
     denoise_method: g("denoise_method").value, superres_method: g("superres_method").value, satellite_removal: g("satellite_removal").checked,
     graxpert_psfsize: parseFloat(g("graxpert_psfsize").value) || 0,
     roi_crop_percent: Math.max(0, Math.min(100, parseFloat(g("roi_crop_percent").value) || 0)),
+    roi_center: g("roi_center").value, roi_target: g("roi_target").value.trim(),
     star_remover: g("star_remover").checked, cleanup_intermediates: g("cleanup_intermediates").checked,
     autofinish: g("autofinish").checked,
     hypertune: g("hypertune").checked,

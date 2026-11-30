@@ -1312,8 +1312,10 @@ class Session:
             return out
 
     def _apply_roi(self, sp: dict, progress=None) -> dict | None:
-        """The region of interest: ``roi_crop_percent`` of the frame's width and height, around its centre, cut from the restored
-        ``linear.fits``.  After the restoration on purpose: the gradient model and the colour calibration need the sky and the stars of
+        """The region of interest: ``roi_crop_percent`` of the frame's width and height, cut from the restored ``linear.fits`` around the
+        target (``roi_center`` "target", the default: the plate solution places the target's catalogue position - the dataset's object,
+        or ``roi_target`` - and the crop is centred there, so a goto that landed a little off is undone; ``_roi_target_centre``) or around
+        the frame's centre (``roi_center`` "frame", and whenever the target cannot be placed: the reason is in ``roi.center``).  After the restoration on purpose: the gradient model and the colour calibration need the sky and the stars of
         the whole frame, and a tight crop around a nebula has neither.  ``stack.fits`` stays whole, so restoring again (with another
         percentage) starts from the full frame; every later product (star removal, auto-finish, export) is made from the crop."""
         meta = self.meta
@@ -1332,6 +1334,16 @@ class Session:
         H, W = arr.shape[1:]
         x, y, w, h = stackpost.roi_box(W, H, pct)
         info = {"percent": pct, "box": [x, y, w, h], "frame": [W, H]}
+        if str(sp.get("roi_center") or "target").lower() == "target":
+            centre = _roi_target_centre(hdr, W, H, pct, str(sp.get("roi_target") or "").strip() or str(meta.get("object") or ""))
+            info["center"] = centre
+            if centre.get("box"):
+                x, y, w, h = centre.pop("box")
+                info["box"] = [x, y, w, h]
+            else:
+                log.warning("ROI crop centred on the frame: %s", centre.get("reason"))
+        else:
+            info["center"] = {"on": "frame", "reason": "roi_center = frame"}
         if (w, h) != (W, H):
             hdr = hdr.copy()
             for key, off in (("CRPIX1", x), ("CRPIX2", y)):          # the plate solution follows the crop (SIP terms are relative to CRPIX)
@@ -1673,6 +1685,33 @@ def _autostretch(img: np.ndarray, target: float = 0.2) -> np.ndarray:
     m = float(np.median(x)) or 1e-3
     mid = np.clip((m * (target - 1)) / (target * (2 * m - 1) - m), 1e-3, 0.999)
     return np.clip(((mid - 1) * x) / (((2 * mid - 1) * x) - mid), 0, 1).astype(np.float32)
+
+
+def _roi_target_centre(hdr, width: int, height: int, percent: float, target: str) -> dict:
+    """Where the target-centred ROI goes: the plate solution of ``linear.fits`` (``hdr``, the solve of stack.fits carried through the
+    restoration) maps the target's catalogue position (sirilpipe.catalog: the dataset's object name, or ``roi_target`` = a name or
+    "ra,dec" in degrees) to a pixel, and the box is centred there (stackpost.roi_box_at) - a goto that landed a little off is
+    undone.  The result says what was done: {"on": "target", "target", "ra", "dec", "pixel", "offset_px", "fit", "box"}, or
+    {"on": "frame", "reason"} when there is no solution, the name is not in the catalogue or the target is outside the frame."""
+    from sirilpipe import catalog
+    from sirilpipe.mosaic import solved_wcs
+    if not target:
+        return {"on": "frame", "reason": "the dataset has no object name (set roi_target)"}
+    pos = catalog.resolve(target)
+    if pos is None:
+        return {"on": "frame", "target": target, "reason": f"{target!r} is not in the object catalogue (set roi_target to a name or 'ra,dec')"}
+    wcs = solved_wcs(hdr)
+    if wcs is None:
+        return {"on": "frame", "target": target, "reason": "the image has no plate solution (plate solving failed or was skipped)"}
+    try:
+        px, py = wcs.all_world2pix(pos["ra"], pos["dec"], 0) if wcs.sip is not None else wcs.wcs_world2pix(pos["ra"], pos["dec"], 0)
+        px, py = float(px), float(py)
+        box, fit = stackpost.roi_box_at(width, height, percent, px, py)
+    except Exception as e:
+        return {"on": "frame", "target": target, "ra": pos["ra"], "dec": pos["dec"], "reason": f"target not placed in the frame: {e}"}
+    return {"on": "target", "target": target, "catalog_id": pos.get("id"), "ra": round(pos["ra"], 6), "dec": round(pos["dec"], 6),
+            "pixel": [round(px, 1), round(py, 1)], "offset_px": [round(px - (width - 1) / 2.0, 1), round(py - (height - 1) / 2.0, 1)],
+            "fit": fit, "box": list(box)}
 
 
 def _wcs_summary(h) -> dict:

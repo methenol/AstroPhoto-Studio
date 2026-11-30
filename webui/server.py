@@ -84,7 +84,10 @@ STACK_DEFAULTS = {
     "deconv_stars_method": "auto",  # deconvolution of the stars, the same choices (post.deconv_choice; a request naming only deconv_method: the stars follow it)
     "denoise_method": "auto",  # linear noise reduction: auto = NXT when licensed, else GraXpert / Siril; nxt | graxpert | siril (that tool only); none.  CC Denoise: cc_denoise
     "rejection": "auto",       # stack rejection: auto = winsorized (MAD for drizzle > 1x); winsorized | sigma | mad | linear | median | none (workflow.REJECTIONS)
-    "roi_crop_percent": 0.0,   # region of interest: keep this percentage of the frame's width and height around its centre, cut after the restoration; 0 = the whole frame
+    "roi_crop_percent": 0.0,   # region of interest: keep this percentage of the frame's width and height, cut after the restoration; 0 = the whole frame
+    "roi_center": "target",    # where the ROI crop is centred: target = the plate-solved position of the dataset's object (sirilpipe.catalog), undoing a goto
+                               # that landed a little off; frame = the frame's centre.  A target that cannot be placed: the frame's centre, the reason in meta roi.center
+    "roi_target": "",          # the ROI's target when not the dataset's object name: a catalogue name ("M 76", "C 20", "Sh2-157") or "ra,dec" in degrees
     "stack_weighting": "wfwhm",  # stack -weight=: wfwhm | nbstars | noise | nbstack | none
     "exposure_combine": "blend",  # several exposures of the target: blend = exposures 2x apart or more stacked apart and HDR-blended
                                   # (closer ones stacked together); joint = every exposure in one stack (session._exposure_combine)
