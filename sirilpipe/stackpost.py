@@ -617,6 +617,7 @@ def align_to_reference(ref: np.ndarray, img: np.ndarray, valid_ref: np.ndarray, 
     for c in range(img.shape[0]):
         M_tot = np.zeros((2, 3))
         cur = img[c]
+        w_c = None                                    # validity of the resampled plane; None = plane not resampled
         n_st = 0
         for _ in range(4):
             # a windowed centroid under-measures a shift (by ~0.7 for a 1 px offset): iterate on the resampled plane
@@ -636,7 +637,7 @@ def align_to_reference(ref: np.ndarray, img: np.ndarray, valid_ref: np.ndarray, 
             rep.append(None)
             continue
         rep.append({"stars": int(n_st), "dx": float(centre[0]), "dy": float(centre[1]), "affine": M_tot.round(8).tolist()})
-        if cur is not img[c]:
+        if w_c is not None:                           # (``cur is not img[c]`` is always true: img[c] is a new view)
             out[c] = cur
             vm &= w_c
             moved = True

@@ -269,6 +269,26 @@ def test_psf_match_and_subpixel_alignment_make_groups_agree():
     assert np.abs(d).max() < 0.06 * ref3[1].max() and np.median(np.abs(d)) < 1e-3
 
 
+def test_alignment_with_an_already_aligned_channel():
+    """A channel whose first star fit is already below 0.03 px is left as is while the others are resampled (B 33 five nights
+    2026-11-30: UnboundLocalError on the resampled validity, since ``cur is not img[c]`` is always true for a numpy view)."""
+    rng = np.random.default_rng(5)
+    H, W = 320, 420
+    pos = [(int(y), int(x)) for y, x in zip(rng.integers(25, H - 25, 90), rng.integers(25, W - 25, 90))]
+    fl = 10 ** rng.uniform(2.5, 3.3, 90)
+    ref = _stars_img((H, W), pos, fl, 2.0) / 1e3
+    moved = _stars_img((H, W), pos, fl, 2.0, shift=(0.8, -0.5)) / 1e3
+    ref3, img3 = np.stack([ref] * 3), np.stack([ref, moved, moved])        # channel 0 already aligned
+    v = np.ones((H, W), bool)
+    out, vi, rep = sp.align_to_reference(ref3, img3, v, v, [None] * 3, [None] * 3)
+    assert np.array_equal(out[0][vi], img3[0][vi])
+    assert abs(rep[1]["dx"] - 0.8) < 0.1 and abs(rep[1]["dy"] + 0.5) < 0.1
+    m = vi.copy()
+    m[:20] = m[-20:] = False
+    m[:, :20] = m[:, -20:] = False
+    assert np.median(np.abs(out[1] - ref)[m]) < 1e-3
+
+
 def test_auto_crop_with_groups_uses_the_threshold_not_every_frame():
     """Two dithered groups: the kept area is where >= 30 % of each group's frames cover, not where every frame of both groups does
     (a fractional coverage with n_ref = 1 collapsed the threshold to 100 %: a two-night IC 1805 came out 855 x 444 px)."""
