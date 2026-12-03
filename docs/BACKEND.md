@@ -48,13 +48,43 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    master files; raw calibration frames are stacked by Siril. `-cfa -equalize_cfa -cc=dark`.
 3. **Register** — 2-pass homography registration; per-frame FWHM, roundness, background and star
    counts go to `frames.json` and the Frames tab; weak frames (clouds, trailing) are excluded.
+   **Warm and cold pixels from the lights** (`defect_map`, on; `sirilpipe/defects.py`): after the registration, a pixel
+   that stands more than 4σ above (or below) the median of its eight same-colour neighbours in at least half of the
+   calibrated subs - in a part of the sensor the sky moved across, which the registration's transforms tell, so no star
+   can do it - is corrected in every sub by Siril's `seqcosme_cfa` with that pixel list before the registration is
+   applied.  It catches what the dark left: IC 1805 (DWARF 3, lights 42-45 °C, the nearest dark 39 °C) had 0.43 % of its
+   pixels persistently warm, invisible to `-cc=dark 3 3`, and the linear stack's sky noise came out 4-6 % lower without
+   them.  `dark_optimisation` (off) adds Siril's `calibrate -bias -dark -opt`; it is refused, with the reason in
+   `state.json`, when the bias master's level is above the dark's (DWARF 3's only bias is its flats').
 4. **Integrate** — `seqapplyreg` with Bayer drizzle (1×, pixfrac 1; 2× only for well-sampled, large
-   sets), `-framing=max`, winsorized sigma rejection, additive-scale normalisation, wFWHM weights,
-   32-bit output; auto-crop to the covered area; plate solve.
+   sets), `-framing=max`, photometric normalisation, then Siril's `stack` with **noise weights** and, by default,
+   **compare-warp artifact rejection** instead of a per-pixel clipping; 32-bit output; auto-crop to the covered area;
+   plate solve.
+   *Rejection* (`rejection`, `sirilpipe/compare_warp.py`): the HSC survey's compare-warp algorithm (Aihara et al. 2019,
+   PASJ 71, 114, §4.3, arXiv:1905.12221) - every registered sub is matched to one Gaussian PSF no sub is sharper than
+   (exactly, in Fourier space), a 2σ-clipped mean of them is the static sky, each sub minus it is searched for 5σ
+   footprints of either sign (PSF-smoothed, grown by 2.4 PSF σ), and a footprint more than half of whose pixels appear
+   in at most `min(0.4 N, 2 + 0.03 N)` subs is a transient - satellites, planes, cosmic rays, warm pixels - set to no
+   data in that sub (Siril's stack ignores 0); one wholly inside a compact source of the static model (a star's PSF
+   residual: LSST's doPreserveContainedBySource) is kept.  Siril then averages with `rej n`.  Why: per-pixel clipping
+   "will tend to reject pixels in the cores of stars on the best-seeing exposures, and brighter stars will experience
+   more rejection" (Bosch et al. 2018, arXiv:1705.06766, §3.3.2) - against the same frames stacked linearly, winsorized
+   4/3σ took IC 1805's brightest stars down by R 5.4 / G 0.7 / B 7.0 % and C 34's (Seestar S50) by R 16-18 / G 4 /
+   B 10 %; compare-warp kept every star to 0.1 %.  The share of subs clipped per pixel is the Diagnostics tab's
+   rejection map, the report `stack_meta.artifact_rejection`.  Auto is MAD for drizzle above 1×, where a 2× drop leaves
+   too few subs with data at a pixel to compare; Siril's clippings stay selectable.
+   *Weights* (`stack_weighting`, default `noise`): on subs of one flux scale the maximum-S/N combination weights each by
+   F²/σ² (Zackay & Ofek 2017, ApJ 836, 187, arXiv:1512.06872, eqs. 9 and 18), Siril's noise weight once the subs are
+   normalised; wFWHM ignores transparency and sky brightness.  Same frames, noise vs wFWHM: IC 1805 sky noise −13 % for
+   star peaks −3.5 % (star S/N +13 %), C 34 noise −7..10 % for peaks −1.5 %.  Together, on IC 1805, against the previous
+   default (winsorized + wFWHM): sky noise 11-14 % lower per channel, star light unbiased at every brightness.
 5. **Restore** (linear) — GraXpert AI background extraction; plate solve (NOMAD, then Gaia DR3, retried); BlurXTerminator correct-only;
    SPCC colour calibration (sensor and filter from the headers; narrowband mode for dual-band filters); BlurXTerminator sharpen with
    the 1-2 h values of research/pro-workflow.md (Sharpen Stars 0.25-0.35, Nonstellar 0.5-0.6, halos 0; the lower end on noisy data); NoiseXTerminator `--dn` 0.8 .. 0.5 on the linear
-   data (GraXpert denoise 0.8 .. 0.6, or Siril, as fallbacks).  `deconv_method = imagemm` runs VeraLux ImageMM (`sirilpipe/veralux_imagemm.py`) on the subs instead: the stack's own calibrated, cosmetic-corrected Bayer-drizzle frames with its registration, per-colour saturation masks (pixels within `imagemm_bloom_grow` px of them left out, and within 0.75 x the equivalent radius of a large saturated patch), then the multi-frame restoration with per-frame kernels (plus the optics' static asymmetry and an extended wing to 80 px joined from unsaturated and saturated stars, with its per-channel colour and lobe measured on the saturated stars); a saturated star starts as a point at the light PSF photometry of its unsaturated wings measures, centred on its missing data, and deposited **through the frames' own mean kernel rather than as a 1 px delta** (`imagemm_point_kernel`: a delta has no halo for the restoration to refine against, and kept 0.71 of the stack's r0-12 star light where the kernel keeps 0.82, C 49 2026-11-01; the shape each star was deposited with is recorded in `point_initial`), and where the frames' data are sparse it becomes the restored image's PSF at its wings' colour, joined to the restoration with the restoration's own structure kept and the PSF's tail fading on; saturated galaxy nuclei get their colour from their wings; the result is put on the stack's photometric scale per channel from the unsaturated stars' flux ratios (sky offset from the median); no BlurXTerminator.
+   data (GraXpert denoise 0.8 .. 0.6, or Siril, as fallbacks).  `deconv_method = imagemm` runs VeraLux ImageMM (`sirilpipe/veralux_imagemm.py`) on the subs instead: the stack's own calibrated, cosmetic-corrected Bayer-drizzle frames with its registration, the stack's compare-warp transients as missing data (`imagemm_cosmetic`, default `compare_warp`; `siril` is the former
+   `seqfind_cosme_cfa 3 3`, which on DWARF 3 subs took 7-8 % of the faint stars' light and left a 512 px IC 1805 crop
+   restored with stars of FWHM 2.52 px against 2.26, 18-27 % more noise and faint-star colours off by up to 18 %),
+   per-colour saturation masks (pixels within `imagemm_bloom_grow` px of them left out, and within 0.75 x the equivalent radius of a large saturated patch), then the multi-frame restoration with per-frame kernels (plus the optics' static asymmetry and an extended wing to 80 px joined from unsaturated and saturated stars, with its per-channel colour and lobe measured on the saturated stars); a saturated star starts as a point at the light PSF photometry of its unsaturated wings measures, centred on its missing data, and deposited **through the frames' own mean kernel rather than as a 1 px delta** (`imagemm_point_kernel`: a delta has no halo for the restoration to refine against, and kept 0.71 of the stack's r0-12 star light where the kernel keeps 0.82, C 49 2026-11-01; the shape each star was deposited with is recorded in `point_initial`), and where the frames' data are sparse it becomes the restored image's PSF at its wings' colour, joined to the restoration with the restoration's own structure kept and the PSF's tail fading on; saturated galaxy nuclei get their colour from their wings; the result is put on the stack's photometric scale per channel from the unsaturated stars' flux ratios (sky offset from the median); no BlurXTerminator.
    Before restoring, the frames' whole-pixel origin on stack.fits' canvas is measured (Siril rounds its `-framing=max` box
    differently by up to 1 px, and an HDR stack's canvas is the union of the exposure groups' own boxes): the correlation
    decides when it is confident, and where a real sky leaves it flat - best 0.49, the whole search within 0.003 - the

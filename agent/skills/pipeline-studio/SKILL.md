@@ -41,9 +41,17 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   >= 100 sharp dithered subs; the reason lands in stack_meta `resampling_reason`); 2/3/4 with
   `superres_method=cosmic_clarity` (stack at 1x, CC super-resolution on the finished image).
 - `drizzle_pixfrac` (0 = 1/scale), `drizzle_kernel` square | point | turbo | gaussian | lanczos2 | lanczos3.
-- `rejection`: auto | winsorized | sigma | mad | linear | median | none; `sigma_low` 4 / `sigma_high` 3.
-- `stack_weighting`: wfwhm | nbstars | noise | nbstack | none. `sensitivity` 0.5-2 (frames dropped: 1.0 keeps 90 %).
-  wfwhm ignores exposure time; `noise` weights longer (less noisy) subs more when exposures are mixed.
+- `rejection`: auto (= compare_warp at 1x, MAD for drizzle > 1x) | compare_warp | winsorized | sigma | mad | linear |
+  median | none; `sigma_low` 4 / `sigma_high` 3 (Siril's clippings only). compare_warp = the HSC survey's artifact
+  rejection (Aihara et al. 2019): subs matched to one Gaussian PSF, compared with a 2-sigma-clipped static-sky model,
+  footprints seen in at most 2 + 0.03 N subs taken out of those subs (stack_meta `artifact_rejection`), then Siril's
+  linear mean - stars keep their light (winsorized lost up to 7 % (DWARF) / 18 % (Seestar R) on bright stars).
+- `stack_weighting`: noise (default) | wfwhm | nbstars | nbstack | none. `sensitivity` 0.5-2 (frames dropped: 1.0 keeps
+  90 %). noise = Zackay & Ofek's F^2 / sigma^2 on the normalised subs (star S/N +13 % on IC 1805 vs wfwhm); wfwhm ignores
+  transparency, sky brightness and exposure time.
+- `defect_map` (default on): warm / cold pixels found on the lights (persistent over their same-colour neighbours where
+  the sky moved across them), corrected by Siril seqcosme_cfa before the registration is applied (state.json `defect_map`).
+  `dark_optimisation` (default off): Siril calibrate -opt, refused when the bias is above the dark (recorded why).
 - `exposure_combine` (several exposure times / gains of one target - join the nights with ':' - every group is used,
   each calibrated with its own darks): `blend` (default) stacks exposures within 2x of each other together and
   HDR-blends tiers 2x apart or more (inverse variance in radiance, clipped cores from the short subs); `joint` = one

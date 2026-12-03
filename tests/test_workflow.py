@@ -83,7 +83,8 @@ def test_demosaic_mode():
 
 def test_rejection_winsorized_never_gesdt():
     rs = w.decide_resampling({}, 100, 3.0)
-    assert w.rejection({}, rs) == {"type": "w", "name": "winsorized", "low": 4.0, "high": 3.0}
+    assert w.rejection({}, rs) == {"type": "n", "name": "compare_warp", "low": 4.0, "high": 3.0, "compare_warp": True}
+    assert w.rejection({"rejection": "winsorized"}, rs) == {"type": "w", "name": "winsorized", "low": 4.0, "high": 3.0}
     assert w.rejection({"sigma_low": 3, "sigma_high": 2.5}, rs)["low"] == 3.0
     two = w.decide_resampling({"scale": 2}, 300, 1.5)
     assert w.rejection({}, two)["type"] == "a"
@@ -122,8 +123,10 @@ def test_max_framing_without_offsets_is_detected(tmp_path):
 
 def test_stack_script_flags():
     rs = w.decide_resampling({}, 100, 3.0)
-    s = w.stack_script("/p", "pp_light", w.rejection({}, rs), 100)
+    s = w.stack_script("/p", "pp_light", w.rejection({"rejection": "winsorized"}, rs), 100, weight="wfwhm")
     assert "stack r_pp_light rej w 4 3 -norm=addscale -output_norm -rgb_equal -maximize -32b -rejmap -weight=wfwhm -filter-included -out=stack_raw" in s
+    s2 = w.stack_script("/p", "pp_light", w.rejection({}, rs), 100, weight=w.weighting({}))
+    assert "stack r_pp_light rej n 4 3 " in s2 and "-weight=noise" in s2      # the defaults: compare-warp's linear mean, noise weights
     assert "-fastnorm" not in s
     assert "-fastnorm" in w.stack_script("/p", "pp_light", w.rejection({}, rs), 1001)
     assert "-output_norm" not in w.stack_script("/p", "light", w.rejection({}, rs), 10, output_norm=False)

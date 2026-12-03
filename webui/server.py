@@ -77,18 +77,20 @@ STACK_DEFAULTS = {
     "local_norm": True,
     "sensitivity": 1.0,      # frame-rejection aggressiveness
     "pattern_correction": True,
+    "defect_map": True,      # warm / cold pixels found on the lights (persistent over same-colour neighbours where the sky moved), Siril seqcosme_cfa (sirilpipe.defects)
+    "dark_optimisation": False,  # Siril calibrate -opt (needs a bias of the lights' offset; refused and recorded otherwise); not validated on a dataset yet
     "denoise_iters": 2000,
     "ai_deconvolution": True,
     "deconv_method": "auto",   # deconvolution of the objects: auto = BlurXTerminator when licensed, else GraXpert, else Siril RL; bxt | graxpert | rl (that tool only);
                                # imagemm = VeraLux ImageMM (needs torch); none.  Cosmic Clarity Sharpen is the finishing setting cc_sharpen (stretched image)
     "deconv_stars_method": "auto",  # deconvolution of the stars, the same choices (post.deconv_choice; a request naming only deconv_method: the stars follow it)
     "denoise_method": "auto",  # linear noise reduction: auto = NXT when licensed, else GraXpert / Siril; nxt | graxpert | siril (that tool only); none.  CC Denoise: cc_denoise
-    "rejection": "auto",       # stack rejection: auto = winsorized (MAD for drizzle > 1x); winsorized | sigma | mad | linear | median | none (workflow.REJECTIONS)
+    "rejection": "auto",       # stack rejection: auto = compare_warp (MAD for drizzle > 1x); compare_warp | winsorized | sigma | mad | linear | median | none
     "roi_crop_percent": 0.0,   # region of interest: keep this percentage of the frame's width and height, cut after the restoration; 0 = the whole frame
     "roi_center": "target",    # where the ROI crop is centred: target = the plate-solved position of the dataset's object (sirilpipe.catalog), undoing a goto
                                # that landed a little off; frame = the frame's centre.  A target that cannot be placed: the frame's centre, the reason in meta roi.center
     "roi_target": "",          # the ROI's target when not the dataset's object name: a catalogue name ("M 76", "C 20", "Sh2-157") or "ra,dec" in degrees
-    "stack_weighting": "wfwhm",  # stack -weight=: wfwhm | nbstars | noise | nbstack | none
+    "stack_weighting": "noise",  # stack -weight=: noise (Zackay & Ofek's F^2 / sigma^2 on normalised frames) | wfwhm | nbstars | nbstack | none
     "exposure_combine": "blend",  # several exposures of the target: blend = exposures 2x apart or more stacked apart and HDR-blended
                                   # (closer ones stacked together); joint = every exposure in one stack (session._exposure_combine)
     "cleanup_intermediates": True,  # remove a job's intermediate files when it succeeds; after Run everything also the calibrated subs (sirilpipe.cleanup)
@@ -117,7 +119,8 @@ STACK_DEFAULTS = {
     "imagemm_variance": "model",   # variance at the model prediction ("data": the script's, noisy on faint skies)
     "imagemm_psf_channels": True,  # one PSF per colour channel (the script: green for all)
     "imagemm_lower_bound": "local",  # latent >= the local background - 3 sigma (LBCA): no dark moat round stars; "global", False
-    "imagemm_cosmetic": True,      # Siril find_cosme on every sub: warm / cold pixels (ImageMM has no rejection)
+    "imagemm_cosmetic": "compare_warp",  # single-frame defects kept out of ImageMM: compare_warp = the stack's HSC artifact rejection on ImageMM's
+                                         # registered frames (missing data); siril = seqfind_cosme_cfa 3 3 (takes light from undersampled stars); off
     "imagemm_latent_sigma": 1.0,   # g_sigma of the latent (Eq. 11; the paper's 1 px at r = 1, the script's 0.45)
     "imagemm_bound_sigma": None,   # lower bound's margin below the local background (latent sigma); None = by what ImageMM restores:
                                    # 3 for the objects only (the noise left alone), 1 for its stars (3 left rings, 0 a halo)

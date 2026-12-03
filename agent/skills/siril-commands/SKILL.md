@@ -93,11 +93,25 @@ stack r_all rej w 4 3 -norm=addscale -output_norm -rgb_equal -maximize -32b -wei
 ```
 Demosaiced / mono sequences: `seqapplyreg all -framing=max -interp=lanczos4 -filter-included`, same `stack`.
 - Result: `<work>/stack.fit`. Mixed exposures: `-weight=noise`. More than ~1000 subs: add `-fastnorm`.
-- Rejection is a choice: `rej w <low> <high>` winsorized sigma (4 3 is what the studio's own stacks use; a lower
-  high limit removes more trails and more signal), `s` sigma, `a` MAD, `l` linear fit, `m` median, `n` none. Look
-  at the stack for surviving trails and at the rejection percentages in the log. Avoid `g` (GESDT) on this version.
-- Weighting is a choice: `-weight=wfwhm` (sharpness), `noise` (cleaner subs count more - mixed exposures or sky
-  brightness), `nbstars`, or none.
+- Rejection is a choice: `rej w <low> <high>` winsorized sigma (a lower high limit removes more trails and more
+  signal), `s` sigma, `a` MAD, `l` linear fit, `m` median, `n` none. Look at the stack for surviving trails and at the
+  rejection percentages in the log. Avoid `g` (GESDT) on this version.
+  What any per-pixel clipping does to stars (measured 2026-11-30 against the same registered frames stacked with
+  `rej n`): subs of different seeing are not draws from one distribution, so clipping takes the top of the best subs'
+  star cores and the sparse R/B samples of the wings, more the brighter the star (Bosch et al. 2018, HSC pipeline 3.3.2).
+  `rej w 4 3`: IC 1805 (DWARF 3) brightest stars R -5.4 % / G -0.7 % / B -7.0 %; C 34 (Seestar, 1x Bayer drizzle) R -16..18 %
+  / G -4 % / B -10 % - star colours shift green, and the PSF a deconvolution sees depends on brightness. `rej n` keeps the
+  stars but also every warm pixel and trail: on IC 1805 its sky noise was 6 % higher (warm pixels the dark left, a
+  sensor-fixed defect every sub puts somewhere else on the rotating field). Siril tools that take defects out before a
+  linear stack: `calibrate ... -cc=dark` (the dark's own hot pixels), `seqcosme_cfa <seq> <list>` (a pixel list - one found
+  on the lights by persistence is what the studio's `defect_map` does), `calibrate -opt` (scales the dark; needs a bias of
+  the lights' own offset - DWARF 3's only bias, 200 ADU, is above its darks, so it does not apply there).
+  `seqfind_cosme_cfa 3 3` on DWARF 3 subs changed ~2 % of all pixels and 85-90 % of the stars (faint ones -7..8 %, the
+  worst 5 % of stars -90 %): an undersampled star's core looks like a hot pixel to a neighbour test.
+- Weighting is a choice: `-weight=noise` (each sub by 1 / its sky noise after normalisation: Zackay & Ofek's
+  maximum-S/N weight F^2 / sigma^2 on frames of one flux scale), `wfwhm` (sharpness, ignores transparency and sky),
+  `nbstars`, or none. Measured on the same frames, noise vs wfwhm: IC 1805 sky noise -13 % for star peaks -3.5 % (star
+  S/N +13 %); C 34 noise -7..10 % for peaks -1.5 %.
 - "different image sizes but no registration data" after `-framing=max`: re-apply with `-framing=current`.
 
 ### Drizzle or demosaic, and the scale

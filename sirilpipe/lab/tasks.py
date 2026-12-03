@@ -393,15 +393,15 @@ class StackTask(Task):
                       "them), and the auto-crop keeping "
                       "at least 90 % of the baseline's field (a synthetic stack without banding correction came out cropped to a third of it).")
     params = [
-        {"name": "rejection", "label": "Rejection algorithm (auto: winsorized, MAD for drizzle > 1x)", "type": "categorical",
-         "choices": ["auto", "winsorized", "sigma", "mad", "linear", "median", "none"],
+        {"name": "rejection", "label": "Rejection algorithm (auto: compare-warp, MAD for drizzle > 1x)", "type": "categorical",
+         "choices": ["auto", "compare_warp", "winsorized", "sigma", "mad", "linear", "median", "none"],
          "default": "auto", "tune": False, "hypertune": True, "pipeline": "rejection"},
         {"name": "sigma_low", "label": "Rejection σ low", "type": "float", "low": 1.5, "high": 8.0, "default": 4.0, "tune": True, "hypertune": True, "pipeline": "sigma_low",
          "when": {"rejection": ["auto", "winsorized", "sigma", "mad", "linear"]}},
         {"name": "sigma_high", "label": "Rejection σ high", "type": "float", "low": 1.5, "high": 8.0, "default": 3.0, "tune": True, "hypertune": True, "pipeline": "sigma_high",
          "when": {"rejection": ["auto", "winsorized", "sigma", "mad", "linear"]}},
         {"name": "stack_weighting", "label": "Frame weighting (stack -weight)", "type": "categorical", "choices": ["wfwhm", "nbstars", "noise", "nbstack", "none"],
-         "default": "wfwhm", "tune": False, "hypertune": True, "pipeline": "stack_weighting"},
+         "default": "noise", "tune": False, "hypertune": True, "pipeline": "stack_weighting"},
         {"name": "normalisation", "label": "Normalisation (star photometry / Siril addscale)", "type": "categorical", "choices": ["photometric", "addscale"],
          "default": "photometric", "tune": False, "hypertune": False, "pipeline": "normalisation"},
         {"name": "exposure_combine", "label": "Exposures (HDR blend 2x apart / one stack)", "type": "categorical", "choices": ["blend", "joint"],
@@ -415,6 +415,8 @@ class StackTask(Task):
          "default": "square", "tune": False, "hypertune": True, "pipeline": "drizzle_kernel", "when": {"mode": ["auto", "drizzle"]}},
         {"name": "scale", "label": "Drizzle scale", "type": "categorical", "choices": [1.0, 1.5, 2.0], "default": 1.0, "tune": False, "pipeline": "scale"},
         {"name": "pattern_correction", "label": "Row banding correction (seqfixbanding)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "pattern_correction"},
+        {"name": "defect_map", "label": "Warm / cold pixels from the lights (seqcosme_cfa)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "defect_map"},
+        {"name": "dark_optimisation", "label": "Dark optimisation (calibrate -opt; needs a bias)", "type": "bool", "default": False, "tune": False, "hypertune": False, "pipeline": "dark_optimisation"},
         {"name": "local_norm", "label": "Per-frame background (seqsubsky)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "local_norm"},
         {"name": "crop_threshold", "label": "Crop: minimum frame coverage", "type": "float", "low": 0.1, "high": 1.0, "default": 1.0, "tune": False, "hypertune": False,
          "pipeline": "crop_threshold"},
@@ -523,7 +525,7 @@ class StackTask(Task):
         s, ds = ctx["session"], ctx["ds"]
         sp = {**(ctx["opts"].get("stack_params") or {}),
               **{k: p[k] for k in ("rejection", "sigma_low", "sigma_high", "stack_weighting", "exposure_combine", "normalisation", "sensitivity", "mode", "drizzle_pixfrac", "drizzle_kernel",
-                                   "scale", "pattern_correction", "local_norm", "crop_threshold") if k in p}}
+                                   "scale", "pattern_correction", "local_norm", "crop_threshold", "defect_map", "dark_optimisation") if k in p}}
         apply_calibration(s, {**(ctx["opts"].get("stack_params") or {}), **p})
         t = time.time()
         from .. import post
@@ -929,7 +931,7 @@ IMAGEMM_PARAMS = [
     _imm("imagemm_variance", "variance from", "categorical", "model", choices=["model", "data"]),
     _imm("imagemm_psf_channels", "one PSF per channel", "bool", True),
     _imm("imagemm_lower_bound", "lower bound", "categorical", "local", choices=["local", "global", False]),
-    _imm("imagemm_cosmetic", "cosmetic correction of the subs", "bool", True),
+    _imm("imagemm_cosmetic", "single-frame defects (compare-warp / Siril find_cosme / off)", "categorical", "compare_warp", choices=["compare_warp", "siril", "off"]),
     _imm("imagemm_latent_sigma", "latent sigma", "float", 1.0, low=0.3, high=2.0),
     _imm("imagemm_bound_sigma", "lower bound's margin (latent sigma; unset = 3 for the objects only, 1 for its stars)", "float", None, low=0.0, high=3.0),
     _imm("imagemm_halo", "halo", "bool", False),

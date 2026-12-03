@@ -42,6 +42,7 @@ DRIZZLE_1X = {"scale": 1.0, "pixfrac": 1.0, "kernel": "square"}
 DRIZZLE_2X = {"scale": 2.0, "pixfrac": 0.5, "kernel": "square"}
 DRIZZLE_KERNELS = ("square", "point", "turbo", "gaussian", "lanczos2", "lanczos3")   # seqapplyreg -kernel= (Siril 1.4 drizzle)
 # stack rej: Siril's letters; GESDT ("g") is left out (bug #1993, fixed only in 1.4.5); percentile clipping takes fractions, not sigmas
+REJECTION_CHOICES = ("auto", "compare_warp", "winsorized", "sigma", "mad", "linear", "median", "none")   # stack param ``rejection``
 REJECTIONS = {"winsorized": "w", "sigma": "s", "mad": "a", "linear": "l", "median": "m", "none": "n"}
 WEIGHTINGS = ("wfwhm", "nbstars", "noise", "nbstack", "none")                       # stack -weight= (Siril 1.4); none = no weighting
 # Banding (CMOS row noise): Siril's own tool, run on the calibrated CFA subs BEFORE registration, where the pattern still lies along the sensor rows
@@ -78,6 +79,8 @@ class Unit:
     calib: dict = field(default_factory=dict)   # calibration report (dark/flat/bias choices)
     masters: dict = field(default_factory=dict)  # kind -> absolute master path actually passed to Siril
     group: int = 0                 # exposure group (one per exposure time and gain; 0 when there is only one)
+    dark_opt: bool = False         # calibrate -bias -dark -opt (Siril's dark optimisation; masters then keep the bias)
+    dark_opt_refused: str | None = None   # why the optimisation was not applied although asked for
 
     @property
     def calibrated(self) -> bool:
@@ -149,12 +152,23 @@ def _decide_resampling(params: dict, n_included: int, median_fwhm: float | None,
 
 
 def rejection(params: dict, resampling: dict) -> dict:
-    """Rejection type and sigmas: auto = Winsorized (``w``); MAD (``a``) for drizzled data above 1x (the Siril stacking
-    doc calls it the most effective for the sparse R/B coverage); never GESDT (bug #1993 fixed only in 1.4.5).
-    ``rejection`` names one of REJECTIONS explicitly."""
+    """Rejection type and sigmas: auto = compare-warp (``sirilpipe.compare_warp``: transient footprints out of the frames,
+    then Siril's linear mean, ``rej n``); MAD (``a``) for drizzled data above 1x (the Siril stacking doc calls it the most
+    effective for the sparse R/B coverage; a 2x drop leaves too few frames with data at a pixel for the PSF-matched
+    comparison).  Per-pixel clipping takes light from star cores and wings, more the brighter the star (Bosch et al. 2018,
+    3.3.2) - measured against the same frames stacked linearly, winsorized 4 / 3 sigma lost R 5.4 / G 0.7 / B 7.0 % on
+    IC 1805's (DWARF 3) brightest stars and R 16-18 / G 4 / B 10 % on C 34's (Seestar S50, 1x Bayer drizzle: the sparse
+    R / B samples of a star's wing); compare-warp kept them to 0.1 %.  Never GESDT (bug #1993 fixed only in 1.4.5).
+    ``rejection`` names ``compare_warp`` or one of REJECTIONS explicitly."""
     lo = float(params.get("sigma_low", 4.0) or 4.0)
     hi = float(params.get("sigma_high", 3.0) or 3.0)
     want = str(params.get("rejection") or "auto").lower()
+    if want == "auto" and not (resampling["mode"] == "drizzle" and resampling.get("scale", 1.0) > 1.0):
+        want = "compare_warp"
+    if want == "compare_warp":
+        # no per-pixel rejection in Siril: the transient footprints are taken out of the frames first (sirilpipe.compare_warp),
+        # and the integration stays a linear weighted mean, so every star keeps one PSF (HSC PDR2 4.3; Bosch et al. 2018, 3.3.2)
+        return {"type": "n", "name": "compare_warp", "low": lo, "high": hi, "compare_warp": True}
     if want in REJECTIONS:
         kind = REJECTIONS[want]
     else:
@@ -164,10 +178,16 @@ def rejection(params: dict, resampling: dict) -> dict:
 
 
 def weighting(params: dict) -> str:
-    """The stack's frame weighting (``-weight=``): ``stack_weighting`` one of WEIGHTINGS; default wfwhm (siril.md 5.6)."""
-    w = str(params.get("stack_weighting") or "wfwhm").lower()
+    """The stack's frame weighting (``-weight=``): ``stack_weighting`` one of WEIGHTINGS; default ``noise``.
+
+    Zackay & Ofek (2017, ApJ 836, 187, "How to coadd images I", arXiv:1512.06872, eqs. 9 / 18): for frames on one flux scale
+    the maximum-S/N combination weights each by F_j^2 / sigma_j^2 - Siril's noise weight 1 / (k_j sigma_j)^2 once the frames
+    are normalised (photometrically: sirilpipe.photonorm).  Siril's wFWHM weight ignores transparency and sky noise.  Measured
+    on the same registered frames, noise against wFWHM: IC 1805 (DWARF 3) sky noise 13 % lower for star peaks 3.5 % lower,
+    a matched-filter S/N 13 % higher; C 34 (Seestar S50) noise 7-10 % lower for peaks <= 1.5 % lower."""
+    w = str(params.get("stack_weighting") or "noise").lower()
     if w not in WEIGHTINGS:
-        w = "wfwhm"
+        w = "noise"
     return "" if w == "none" else w
 
 
@@ -314,7 +334,13 @@ def calibrate_script(unit: Unit, debayer: bool, force: bool = False) -> str:
     m = unit.masters
     if unit.calibrated or debayer or force:
         args = ["calibrate light"]
-        if m.get("dark"):
+        if m.get("dark") and m.get("bias") and unit.dark_opt:
+            # dark optimisation (Siril docs, calibrate -opt: "requires the supply of bias and dark masters, and automatically
+            # calculates the coefficient to be applied to dark" - the one that minimises the noise of light - dark): the bias is
+            # taken out of light and dark and the dark's thermal part scaled, so a dark from another temperature fits the lights
+            args.append(quote("-bias=" + m["bias"]))
+            args.append(quote("-dark=" + m["dark"]))
+        elif m.get("dark"):
             args.append(quote("-dark=" + m["dark"]))
         elif m.get("bias"):
             args.append(quote("-bias=" + m["bias"]))
@@ -329,6 +355,8 @@ def calibrate_script(unit: Unit, debayer: bool, force: bool = False) -> str:
             args.append("-cfa")
             if m.get("flat"):
                 args.append("-equalize_cfa")
+        if m.get("dark") and m.get("bias") and unit.dark_opt:
+            args.append("-opt")
         args.append("-prefix=pp_")
         lines.append(" ".join(args))
     return "\n".join(lines) + "\n"
@@ -572,9 +600,9 @@ NORMALISATIONS = ("photometric", "addscale")   # stack parameter ``normalisation
 
 
 def stack_script(process_dir: str, seq: str, rej: dict, n_stacked: int, out: str = "stack_raw",
-                 weight: str = "wfwhm", output_norm: bool = True, norm: str = "addscale") -> str:
+                 weight: str = "noise", output_norm: bool = True, norm: str = "addscale") -> str:
     """The final integration of the registered frames.  Flags: the community consensus of siril.md section 5.6
-    (``-norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm``; ``-fastnorm`` above 1000 frames).
+    (``-norm=addscale -output_norm -rgb_equal -maximize -32b``, the weighting ``weighting()`` chose; ``-fastnorm`` above 1000 frames).
     ``norm``: Siril's ``-norm=``; ``add`` when the frames were scaled photometrically first (photonorm)."""
     args = [f"stack r_{seq}", f"rej {rej['type']} {rej['low']:g} {rej['high']:g}", f"-norm={norm}"]
     if output_norm:
@@ -590,7 +618,7 @@ def stack_script(process_dir: str, seq: str, rej: dict, n_stacked: int, out: str
 
 
 def subset_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int], ref_pos: int, rej: dict, out: str, n_stacked: int,
-                        weight: str = "wfwhm", norm: str = "addscale") -> str:
+                        weight: str = "noise", norm: str = "addscale") -> str:
     """Stack a subset of the registered sequence with the stack's own flags (``stack_script``): ``others`` = 1-based positions (in the r_
     sequence) of the frames left out, ``ref_pos`` = the position of a frame of the subset (``setref``: the normalisation reference must be one
     of the stacked frames).  Every frame of the r_ sequence lies on the one -framing=max canvas, so the subset stack has the stack's pixel grid."""
@@ -603,7 +631,7 @@ def subset_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int
 
 
 def group_stack_script(process_dir: str, seq: str, n_reg: int, others: list[int], ref_pos: int, rej: dict,
-                       out: str, n_stacked: int, weight: str = "wfwhm", norm: str = "addscale") -> str:
+                       out: str, n_stacked: int, weight: str = "noise", norm: str = "addscale") -> str:
     """Stack ONE blend tier (exposure groups within ``dataset.HDR_RATIO``) of the registered sequence (HDR).  ``others`` =
     1-based positions (in the r_ sequence) of the frames of the other tiers, ``ref_pos`` = position of the best frame of
     the tier's longest exposure.

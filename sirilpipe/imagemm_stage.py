@@ -117,6 +117,26 @@ def _flag(v) -> bool:
     return str(v).strip().lower() not in ("false", "0", "off", "no", "none", "") and bool(v)
 
 
+COSMETIC_METHODS = ("compare_warp", "siril", "off")
+
+
+def cosmetic_method(v) -> str:
+    """``imagemm_cosmetic``: how warm / cold pixels and other single-frame defects are kept out of the restoration.
+    ``compare_warp`` (default; ``True`` and unset mean it): the transient footprints of the HSC compare-warp algorithm
+    (sirilpipe.compare_warp) on the registered frames become missing data.  ``siril``: Siril's ``seqfind_cosme_cfa 3 3`` on every
+    calibrated sub, as before 2026-11-30 - measured on IC 1805 (DWARF 3, five subs, ~300 unsaturated stars each) it changed
+    ~2 % of every sub's pixels and 85-90 % of the stars, the faint third losing a median 7-8 % of its light and the worst 5 %
+    of stars over 90 % (an undersampled star's core stands out from its neighbours like a hot pixel).  ``off``: neither."""
+    if v is None or v is True:
+        return "compare_warp"
+    t = str(v).strip().lower()
+    if t in COSMETIC_METHODS:
+        return t
+    if t in ("find_cosme", "cosme"):
+        return "siril"
+    return "compare_warp" if _flag(v) else "off"
+
+
 def map_params(stack_params: dict | None) -> dict:
     """VeraLux ``run_imagemm`` keyword arguments (+ ``formal_mode``) from ``stack_params``, the script's GUI defaults
     where unset, clamped to its spin-box ranges.  ``imagemm_r`` is the super-resolution factor (1..3; the script
@@ -785,12 +805,13 @@ def clean_intermediates(process: str, seq: str) -> None:
     shutil.rmtree(os.path.join(process, "drizztmp"), ignore_errors=True)
 
 
-def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[dict], say, checkpoint, cosmetic: bool = True,
+def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[dict], say, checkpoint, cosmetic: bool | str = True,
                      subsky: bool = False, defer_masks: bool = False, local=None) -> dict:
     """Steps 1-3 of the module docstring.  Returns {"seq", "frames" (file number -> registered frame), "masks" (file
     number -> registered saturation mask, may be empty), "stars" (file number -> findstar list), "saturation"}.
     ``local``: library paths -> {library path: file to read} (Session.local_copy), for the raw frames."""
     from .siril import SirilRunner, quote, ranges
+    cosmetic = cosmetic_method(cosmetic)
     process = os.path.join(session_dir, "process")
     state = read_json(os.path.join(process, "state.json"), {}) or {}
     seq, n = state.get("seq"), int(state.get("n") or 0)
@@ -813,7 +834,7 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
     # clipping across frames, ImageMM has only its Huber weights - on an alt-az mount's rotating field a warm pixel the
     # dark map misses traces a dotted arc through the restoration (IC 1805)
     base = seq
-    if cosmetic:
+    if cosmetic == "siril":
         lines.append(f"seqfind_cosme{'' if state.get('debayer') else '_cfa'} {seq} 3 3 -prefix=imc_")
         base = f"imc_{seq}"
     # the frames the stack integrated: a Bayer-drizzle stack's CFA frames are drizzled again with its own transforms
@@ -842,7 +863,7 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
             os.symlink(f"{seq}_{k:05d}.fit", dst)
     else:
         bkg = sub
-    if cosmetic or subsky or not (state.get("debayer") or drizzle):  # (any Siril processing to run)
+    if cosmetic == "siril" or subsky or not (state.get("debayer") or drizzle):  # (any Siril processing to run)
         runner.run("\n".join(lines) + "\n", "imagemm_debayer_subsky", expect=[f"{bkg}_.seq"] if bkg != f"imm_{seq}" or subsky else [],
                    count_glob=f"{bkg}_[0-9]*.fit", total=len(nums), label="ImageMM: cosmetic correction, debayer" + (" + background (seqsubsky)" if subsky else ""))
     if subsky:
@@ -868,6 +889,18 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
     lines = [f"cd {quote(process)}", f"seqapplyreg {bkg} {rs} {reg_args}", "setfindstar reset", f"seqfindstar r_{bkg}"]
     runner.run("\n".join(lines) + "\n", "imagemm_register", expect=[f"r_{bkg}_.seq"],
                count_glob=f"r_{bkg}_[0-9]*.fit", total=len(nums), label="ImageMM: registering the frames")
+    cosmetic_report = {"choice": cosmetic}
+    if cosmetic == "compare_warp":
+        # the frames' transients (warm pixels the dark left, cosmic rays, satellites, planes) out of the restoration as missing
+        # data: ImageMM's Huber weights bound an outlier's pull, they do not remove it (a warm pixel on an alt-az mount's turning
+        # field traced a dotted arc, IC 1805)
+        from . import compare_warp
+        row_of = {src["nums"][i]: i for i in inc}
+        cw_frames = {k: os.path.join(process, f"r_{bkg}_{k:05d}.fit") for k in nums}
+        cw_fwhm = {k: float(rows[row_of[k]].get("fwhm") or 0.0) * scale for k in nums}
+        rep = compare_warp.run(os.path.join(process, f"r_{bkg}_.seq"), cw_frames, cw_fwhm, progress=say, normalise=True)
+        rep.pop("rejection_map", None)
+        cosmetic_report.update(rep)
     _remove(os.path.join(process, f"{bkg}_*"))
     _remove(os.path.join(process, f"imm_*{seq}_*"))
     _remove(os.path.join(process, f"imc_{seq}_*"))
@@ -917,7 +950,8 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
             "masks": {k: os.path.join(process, f"r_immsat_{k:05d}.fit") for k in nums} if masks else {},
             "stars": {k: os.path.join(process, "cache", f"r_{bkg}_{k:05d}.lst") for k in nums},
             "seq_file": os.path.join(process, f"r_{bkg}_.seq"), "resampling": "drizzle" if drizzle else INTERP, "drizzle_reach": reach,
-            "mask_seq_file": os.path.join(process, "r_immsat_.seq") if masks else None, "saturation": sat_info}
+            "mask_seq_file": os.path.join(process, "r_immsat_.seq") if masks else None, "saturation": sat_info,
+            "cosmetic": cosmetic_report}
 
 
 def build_store(work: str, prep: dict, keys: list[int], names: list[str], box: tuple[int, int, int, int],
@@ -944,7 +978,10 @@ def build_store(work: str, prep: dict, keys: list[int], names: list[str], box: t
         # the footprint's edge: within the Lanczos-4 kernel's reach of the outside a registered pixel is interpolated
         # against zeros (attenuated, not missing) and the debayer's edge rows are extrapolated - they were fitted as
         # data and printed bands along the image borders (M 31, 2026-10-22).  Footprint shrunk by EDGE_ERODE px.
-        foot = (~bad.all(-1)).astype(np.uint8)
+        # (holes inside the footprint - a transient footprint the compare-warp step took out, a pixel no drizzle drop reached in
+        # any colour - are missing data, not edge: only the outer boundary is eroded)
+        from scipy.ndimage import binary_fill_holes
+        foot = binary_fill_holes(~bad.all(-1)).astype(np.uint8)
         e_ = max(EDGE_ERODE_DRIZZLE, int(prep.get("drizzle_reach") or 0)) if prep.get("resampling") == "drizzle" else EDGE_ERODE
         foot = cv2.erode(foot, np.ones((2 * e_ + 1, 2 * e_ + 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=1)
         bad |= (foot == 0)[..., None]
@@ -1209,7 +1246,7 @@ def run(session_dir: str, stack_meta: dict, stack_params: dict, progress=None, c
     try:
         if old and os.path.exists(os.path.join(work, "frames.npy")):
             sig = _signature(keys, crop, region, float(meta.get("scale") or 1.0), old.get("signature", {}).get("flip"),
-                             _flag(sp.get("imagemm_cosmetic", True)), _flag(sp.get("imagemm_subsky", False)))
+                             cosmetic_method(sp.get("imagemm_cosmetic")), _flag(sp.get("imagemm_subsky", False)))
             if old.get("signature") == sig:
                 store = V.FrameStore(os.path.join(work, "frames.npy"))
                 store.stars = [[tuple(s) for s in st] for st in old["stars"]]
@@ -1219,7 +1256,7 @@ def run(session_dir: str, stack_meta: dict, stack_params: dict, progress=None, c
         if store is None:
             shutil.rmtree(work, ignore_errors=True)
             t1 = time.time()
-            prep = siril_preprocess(session_dir, meta, inc, rows, say, checkpoint, defer_masks=True, local=local, cosmetic=_flag(sp.get("imagemm_cosmetic", True)),
+            prep = siril_preprocess(session_dir, meta, inc, rows, say, checkpoint, defer_masks=True, local=local, cosmetic=cosmetic_method(sp.get("imagemm_cosmetic")),
                                     subsky=_flag(sp.get("imagemm_subsky", False)))
             if meta.get("framing") == "ref":
                 # (a stack in the reference frame's framing - imagemm_siril: the agent's own stacks): its box among the frames,
@@ -1249,11 +1286,12 @@ def run(session_dir: str, stack_meta: dict, stack_params: dict, progress=None, c
                          "stars_median": float(np.median(st["stars"])),
                          "invalid_fraction_median": float(np.median(st["invalid_fraction"])),
                          "saturated_fraction_median": float(np.median(st["saturated_fraction"])),
+                         "cosmetic": prep.get("cosmetic"),
                          "seconds": round(time.time() - t1, 1)}
             clean_intermediates(process, prep["seq"])
             if keep:
                 write_json(sig_path, clean_json({"signature": _signature(keys, crop, region, float(meta.get("scale") or 1.0), flip,
-                                                                         _flag(sp.get("imagemm_cosmetic", True)),
+                                                                         cosmetic_method(sp.get("imagemm_cosmetic")),
                                                                          _flag(sp.get("imagemm_subsky", False))),
                                                  "stars": store.stars, "names": store.names, "info": prep_info}))
 

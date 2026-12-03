@@ -179,10 +179,13 @@ def test_build_space_prunes_tools_and_keeps_style_choices():
 # ----------------------------------------------------------------------------- stacking options
 def test_rejection_weighting_and_drizzle_options():
     rs = {"mode": "drizzle", "scale": 1.0}
-    assert workflow.rejection({}, rs)["type"] == "w"
+    auto = workflow.rejection({}, rs)                     # auto at 1x: compare-warp (linear Siril mean, transients taken out first)
+    assert auto["type"] == "n" and auto["name"] == "compare_warp" and auto["compare_warp"]
+    assert workflow.rejection({"rejection": "winsorized"}, rs)["type"] == "w"
     assert workflow.rejection({}, {"mode": "drizzle", "scale": 2.0})["type"] == "a"
     assert workflow.rejection({"rejection": "linear"}, rs) == {"type": "l", "name": "linear", "low": 4.0, "high": 3.0}
-    assert workflow.weighting({}) == "wfwhm" and workflow.weighting({"stack_weighting": "none"}) == "" and workflow.weighting({"stack_weighting": "x"}) == "wfwhm"
+    assert workflow.weighting({}) == "noise" and workflow.weighting({"stack_weighting": "none"}) == "" and workflow.weighting({"stack_weighting": "x"}) == "noise"
+    assert workflow.weighting({"stack_weighting": "wfwhm"}) == "wfwhm"
     out = workflow.decide_resampling({"drizzle_pixfrac": 0.7, "drizzle_kernel": "gaussian"}, 50, 3.0)
     assert out["pixfrac"] == 0.7 and out["kernel"] == "gaussian"
     assert workflow.decide_resampling({}, 50, 3.0)["pixfrac"] == 1.0

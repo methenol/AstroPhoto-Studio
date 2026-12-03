@@ -200,6 +200,7 @@ CROP_SIZE = 79
 TV_EPS = 1e-4
 BG_ANNULUS = (25.0, 38.0)        # px: a PSF cut-out's background (change 19)
 AP_RADIUS = 8.0                  # px: its normalising aperture flux
+AP_RADIUS_INT = 8                # (the same, for the box slice that the missing-data test reads)
 MIN_STAR_SNR = 20.0              # aperture SNR a star needs to enter the PSF stack
 WING_JOIN = 5.0                  # px: a frame's kernel is its own inside, the mean image's radial wing beyond (change 28)
 SAT_BLEND = 3.0              # px over which a saturated star's photometric core joins the restoration
@@ -380,14 +381,30 @@ class PSFSolver:
             # (2 px more each side for the sub-pixel shift)
             if (margin + 2 < ix < w_img - margin - 2) and (margin + 2 < iy < h_img - margin - 2):
                 big = data_2d[iy - margin - 2:iy + margin + 3, ix - margin - 2:ix + margin + 3]
-                if not np.isfinite(big).all():
+                # PIPELINE (change 39): missing pixels are judged where they matter - the star's core and aperture (the
+                # tests below), and the background annulus - not anywhere in the 85 px box.  The box-wide test skipped a star
+                # for any hole: once the frames carry the stack's artifact rejection as missing data (imagemm_cosmetic
+                # compare_warp, 0.5 % of the pixels in ~50 px footprints), most boxes held one and IC 1805's frames kept a
+                # median of 5 PSF stars instead of 10 (52 of 144 frames dropped for too few)
+                c_ = margin + 2                                       # (the star's pixel in the padded box)
+                if not np.isfinite(big[c_ - AP_RADIUS_INT:c_ + AP_RADIUS_INT + 1, c_ - AP_RADIUS_INT:c_ + AP_RADIUS_INT + 1]).mean() >= 0.9:
                     continue
+                big = np.ascontiguousarray(big, np.float32)
+                holes = ~np.isfinite(big)
+                if holes.any():
+                    # (the bicubic shift would spread a hole over its 4 x 4 support: shift the filled box, then blank the holes'
+                    # shifted footprint again)
+                    big = np.where(holes, np.float32(np.nanmedian(big)), big)
                 # PIPELINE (change 10): aligned to the star's fitted centre (findstar's sub-pixel position) by a
                 # bicubic shift, as the docstring says ("aligns and stacks"); the script cut at the integer pixel and
                 # the +-0.5 px scatter blurred the stacked PSF (IC 1805's donut: its ring 13-15 % of the peak too faint)
                 m_ = np.float32([[1, 0, x - ix], [0, 1, y - iy]])
                 big = cv2.warpAffine(np.ascontiguousarray(big, np.float32), m_, (big.shape[1], big.shape[0]),
                                      flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+                if holes.any():
+                    hs = cv2.warpAffine(holes.astype(np.float32), m_, (big.shape[1], big.shape[0]),
+                                        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT) > 0
+                    big[cv2.dilate(hs.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)] = np.nan
                 cutout = big[2:-2, 2:-2].copy()
                 # PIPELINE (change 17): the other stars inside the box are masked (an empirical PSF's standard
                 # practice): with 81 px boxes in a cluster most cut-outs hold neighbours, which lifted the kernel's

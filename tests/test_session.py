@@ -235,11 +235,12 @@ def test_run_stack_writes_stack_and_meta(session):
               "fwhm_px", "siril_version", "nights", "is_dualband", "plate_solve"):
         assert k in on_disk, k
     assert on_disk["mode"] == "drizzle" and on_disk["scale"] == 1.0 and on_disk["rejection"] == \
-        {"type": "winsorized", "low": 3.0, "high": 3.0}
+        {"type": "compare_warp", "low": 3.0, "high": 3.0}                      # the default: transients out first, Siril's linear mean
+    assert on_disk["artifact_rejection"]["applied"] is False                   # (the fake Siril writes no registered frames)
     assert on_disk["n_total"] == 12 and on_disk["n_frames"] == meta["n_frames"] and on_disk["pixel_scale"] == pytest.approx(2.75, abs=0.01)
     assert on_disk["crop"][2] <= 80 and on_disk["shape"] == on_disk["crop"][2:]
     stack_script = dict(FakeRunner.log)["stack"]
-    assert "rej w 3 3" in stack_script and "-weight=wfwhm" in stack_script
+    assert "rej n 3 3" in stack_script and "-weight=noise" in stack_script
     # the inherited WCS is not kept, plate solving then fails softly
     FakeRunner.fail_stages = {"platesolve"}
     r = session.plate_solve()

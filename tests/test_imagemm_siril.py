@@ -152,7 +152,7 @@ def test_main_keeps_progress_off_stdout_and_names_a_fit(tmp_path, monkeypatch, c
 
     def fake_run(session, meta, params, progress=None):
         import logging
-        assert params["imagemm_iterations"] == 7 and params["imagemm_cosmetic"] is True       # overrides on the pipeline's defaults
+        assert params["imagemm_iterations"] == 7 and params["imagemm_cosmetic"] == "compare_warp"   # overrides on the pipeline's defaults
         for k in range(20000):                                                                 # ~1 MB of progress
             progress(k, 20000, f"Iter {k // 181}/150 - Img {k % 181}/181")
         logging.getLogger("sirilpipe.x").info("an INFO line of the stage")
