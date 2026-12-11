@@ -152,7 +152,7 @@ PARAM_SPEC: list[dict] = [
     _S("Stretch", "stretch_method", "Stretch tool (statstretch: Seti Astro Statistical Stretch, the default; ghs2: Siril ght, the GHS two-pass recipe; autoghs, modasinh, autostretch: Siril commands; hms: VeraLux HyperMetric Stretch)",
        ["statstretch", "ghs2", "autoghs", "modasinh", "autostretch", "hms"]),
     _R("Stretch", "stretch", "Background level after the stretch (Brecher 0.09-0.11) / Statistical Stretch median target for a small target", 0.04, 0.35, 0.01),
-    _R("Stretch", "stretch_boost", "Statistical Stretch curves boost (the script's 0-1): lifts the midtones above the median; auto-finish raises it until the subject stands 2.5 x the sky above it", 0, 1, 0.05),
+    _R("Stretch", "stretch_boost", "Statistical Stretch curves boost (the script's 0-1): lifts the midtones above the median (more boost compresses the bright parts)", 0, 1, 0.05),
     _R("Stretch", "hdr", "Highlights (bright cores): 0 = off, 1 = the published values (GHS HP < 1, Statistical Stretch -hdr 0.15, Wavescale HDR 1.5)", 0, 1.5, 0.05),
     _R("Stretch", "contrast", "GHS second pass: local intensity b (3-5, ghsastro)", 0.25, 13, 0.25),
     _B("Stretch", "auto_stretch", "Adapt the background to the object's size (frame-filling object: top of Brecher's band)"),
@@ -1363,7 +1363,10 @@ class Restorer:
                 # the nebula fills the frame).  skyref's own smooth model stands when GraXpert cannot run.
                 try:
                     E = np.moveaxis(skyref_mod.emission(refs, info, self.arr.shape[1:]), -1, 0)
-                    resid = self.arr - E
+                    # where the scaled survey over-predicts the image (a bright core it does not match) the residual holes far below the sky;
+                    # GraXpert follows a hole as a broad dip, and subtracting it lifted the frame's middle (M 42 purple glow): rejected by fit's
+                    # own sigma clip in the modeller's input only (skyref.floor_overprediction)
+                    resid, info["overprediction"] = skyref_mod.floor_overprediction(self.arr - E, bgm)
                     off = float(max(0.0, -float(np.percentile(resid, 0.01)))) + 1e-4
                     src, dst = self._file((resid + off).astype(np.float32), "skyref_bge_in.fits"), self._out("skyref_bge_out.fits")
                     tools.graxpert.background_extraction(src, dst, smoothing=smoothing, correction="subtraction", gpu=self.gpu, progress=s.sub,
@@ -1397,7 +1400,8 @@ class Restorer:
                       method=info["method"], model=model_by, gradient_scale_px=info["gradient_scale_px"], coverage=info["coverage"],
                       gradient_range=round(info["gradient_range"], 2), survey_coefficients=info["survey_coefficients"], credit=info["credit"],
                       star_halos=info.get("star_halos", []), line_profiles=lines,
-                      sky_level=None if level is None else round(level, 6), clipped_fraction=round(clipped, 6))
+                      sky_level=None if level is None else round(level, 6), clipped_fraction=round(clipped, 6),
+                      survey_overprediction=info.get("overprediction"))
                 return
             except Cancelled:
                 raise

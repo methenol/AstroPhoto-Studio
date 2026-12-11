@@ -42,15 +42,43 @@ def test_run_writes_report_with_a_measurement_per_decision(session):
     assert os.path.exists(os.path.join(session, "autofinish.json"))
     p, rep = out["params"], out["report"]
     assert set(p) >= set(post.DEFAULTS)
-    assert p["stretch_method"] == "statstretch" and p["stretch"] == 0.10 and p["hdr"] in (0.0, 1.0) and 0.0 <= p["black_point"] < 0.1
-    assert p["sky_levelling"] is True and p["sky_level"] == 0.10 and 0.0 <= p["stretch_boost"] <= 1.0
+    assert p["stretch_method"] in ("statstretch", "ghs2", "autoghs", "modasinh", "autostretch", "hms")
+    assert p["stretch"] == 0.10 and p["hdr"] in af.HDR_LEVELS and 0.0 <= p["black_point"] < 0.1
+    assert p["sky_levelling"] is True and p["sky_level"] == 0.10 and p["stretch_boost"] in af.STAT_BOOSTS
     assert 1.0 <= p["saturation"] <= 4.0 and p["star_reduction"] in (0.2, 0.3, 0.4, 0.5, 0.6) and p["scnr"] in (0.0, 0.6)
-    assert p["luminance_denoise"] == 0.6 and p["chroma_denoise"] == 0.95 and 0.5 <= p["local_contrast"] <= 0.875
-    assert p["grade_temperature"] == 0 and p["grade_contrast"] == 0
+    assert p["local_contrast"] in af.LC_LEVELS and p["sharpen"] in af.SHARPEN_LEVELS and p["grade_contrast"] in af.GRADE_CONTRASTS
+    assert p["chroma_denoise"] == 0.95 and p["grade_temperature"] == 0
     for s in rep["steps"]:
         assert s["why"] and "to" in s and "from" in s
-    assert {"stretch", "stretch_boost", "black_point", "hdr", "luminance_denoise", "saturation", "star_reduction"} <= {s["step"] for s in rep["steps"]}
+    assert {"stretch_method", "stretch", "black_point", "hdr", "luminance_denoise", "local_contrast", "sharpen", "saturation", "star_reduction",
+            "grade_contrast", "halo_suppress"} <= {s["step"] for s in rep["steps"]}
     assert rep["class"].startswith("broadband")
+    again = af.run(session, {"object": "NGC 1", "filter": "IRCUT"}, {}, None, None)["params"]
+    assert again == p                                                  # deterministic: the same image gives the same settings
+
+
+def test_zone_score_prefers_the_unclipped_stretch():
+    """The zone score falls when the bright zone is blown out and when the faint zone is crushed: a moderate tone curve beats both."""
+    rng = np.random.default_rng(1)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w]
+    r2 = ((yy - 128) ** 2 + (xx - 128) ** 2) / 40.0 ** 2
+    lin = 0.01 + 0.002 * np.exp(-r2 / 4) * (1 + 0.5 * np.sin(xx / 3.0)) + 0.2 * np.exp(-r2) * (1 + 0.3 * np.sin(yy / 2.5))
+    lin = (lin + rng.normal(0, 0.0003, lin.shape)).astype(np.float32)
+    zones, _ = af.zone_masks(lin)
+    sky, top = np.percentile(lin, 50), lin.max()
+    x = np.clip((lin - sky) / (top - sky), 0, 1)
+    moderate = 0.1 + 0.85 * np.arcsinh(40 * x) / np.arcsinh(40)
+    blown = np.clip(0.1 + 6 * moderate - 0.6, 0, 1)
+    dark = 0.1 + 0.85 * x ** 2
+    s_mod = af.zone_fidelity(lin, moderate, zones)
+    assert s_mod["score"] > af.zone_fidelity(lin, blown, zones)["score"]
+    assert s_mod["score"] > af.zone_fidelity(lin, dark, zones)["score"]
+    assert af.best([{"score": 0.900, "feasible": True, "v": 1}, {"score": 0.901, "feasible": True, "v": 2}, {"score": 0.95, "feasible": False}])["v"] == 1
+    # tools tied on structure: the one keeping the most colour wins, not the first listed
+    tied = [{"score": 0.9148, "chroma": 0.30, "feasible": True, "v": "stat"}, {"score": 0.9159, "chroma": 0.33, "feasible": True, "v": "ghs"},
+            {"score": 0.9000, "chroma": 0.60, "feasible": True, "v": "far"}]
+    assert af.best(tied)["v"] == "ghs"
 
 
 def test_run_references_only_defined_names():

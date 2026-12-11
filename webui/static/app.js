@@ -432,7 +432,19 @@ function updateSteps() {
 const AF_LABELS = { sky_L: "Sky brightness", sky_C: "Sky colour cast", sig_L50: "Object midtones", sig_L90: "Object highlights",
   peak_L: "Brightest structure", detail: "Structure contrast", detail_snr: "Structure / grain", C50: "Colourfulness",
   C90: "Colour (vivid parts)", star_frac: "Star coverage", star_C: "Star colour", sky_noise: "Sky grain",
-  sky_blotch: "Sky colour mottle", obj_blotch: "Object colour mottle" };
+  sky_blotch: "Sky colour mottle", obj_blotch: "Object colour mottle", "zone structure": "Structure shown (faint / mid / bright)",
+  colourfulness: "Colourfulness", sky_pixel_noise: "Sky grain", "subject gamut / colour noise": "Gamut / colour noise",
+  "star-ring blue excess": "Star-ring colour" };
+// a decision's measurement: a number, the candidates it tried (value + score, ✗ = failed a gate), or a small object
+function afMeasure(v) {
+  if (v === null || v === undefined) return "–";
+  if (typeof v === "number") return (+v).toFixed(Math.abs(v) < 0.1 && v !== 0 ? 3 : 2);
+  if (Array.isArray(v)) return v.map(c => (c && typeof c === "object")
+    ? `${esc(c.value ?? "")}${c.score !== undefined && c.score !== null ? " (" + (+c.score).toFixed(3) + ")" : c.sky_pixel_noise !== undefined ? " (" + c.sky_pixel_noise + ")" : c.blue_excess !== undefined ? " (" + c.blue_excess + ")" : ""}${c.feasible === false || c.pass === false ? " ✗" : ""}${c.error ? " (failed)" : ""}`
+    : esc(c)).join(", ");
+  if (typeof v === "object") return Object.entries(v).slice(0, 6).map(([k, x]) => `${esc(k)} ${typeof x === "number" ? (+x).toPrecision(3) : (x && typeof x === "object" ? "…" : esc(x))}`).join(", ");
+  return esc(v);
+}
 function renderAutofinish(res) {
   const box = $("#afReport");
   if (!res || !res.report) { box.hidden = true; box.innerHTML = ""; return; }
@@ -443,7 +455,7 @@ function renderAutofinish(res) {
   // one row per decision: what was set, from what measured value, and why
   const rows = steps.map(st => `<tr><td>${esc(st.step ?? st.param ?? st.name ?? "")}</td>` +
     `<td class="mono">${st.from !== undefined ? fv(st.from) + " → " : ""}<b>${fv(st.to ?? st.value)}</b></td>` +
-    `<td>${st.measured !== undefined ? esc(AF_LABELS[st.measured] || st.measured) + (st.before !== undefined ? ": " + fv(st.before) + " → " + fv(st.after) : "") : ""}` +
+    `<td>${st.measured !== undefined && st.measured !== null ? esc(AF_LABELS[st.measured] || st.measured) + (st.before !== undefined && st.before !== null ? ": " + afMeasure(st.before) + (st.after !== undefined && st.after !== null ? " → " + afMeasure(st.after) : "") : "") : ""}` +
     `${st.target !== null && st.target !== undefined ? ` <span class="muted">(aim ${fv(st.target)})</span>` : ""}</td>` +
     `<td class="muted">${esc(st.why ?? st.reason ?? "")}</td></tr>`).join("");
   const sec = r.seconds !== undefined ? `<span>${fmtDur(r.seconds)}</span>` : "";

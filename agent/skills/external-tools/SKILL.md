@@ -1,12 +1,15 @@
 ---
 name: external-tools
-description: The restoration toolbox - for each restoration task (gradient, deconvolution, noise reduction, star separation, sharpening, super-resolution) every candidate you have, Siril's own commands first and then the tools Siril drives (GraXpert, StarNet2, RC-Astro, Cosmic Clarity), with each one's method, what it is good at, what it costs, its options, and its behaviour as measured in this studio - and how to compare candidates on a crop. No candidate is the default. Read before choosing a tool for any restoration step.
+description: The restoration toolbox - for each restoration task (gradient, deconvolution, noise reduction, star separation, sharpening, super-resolution) the tools you have, with RC-Astro BlurXTerminator / NoiseXTerminator / StarXTerminator as the primary tools for deconvolution, noise reduction and star separation when licensed, and Siril, GraXpert, StarNet2 and Cosmic Clarity as the gradient tools and the alternatives - each one's method, options, how to run it correctly, its behaviour as measured in this studio, and how to QC its result. Read before every restoration step.
 ---
 # The restoration toolbox
 
-For each task below there are several ways to do it. None is "the" way: the right one depends on this data
-(sampling, noise, how the object fills the frame, how dense the stars are) and you find it by reasoning and by
-trying. `status` lists what is installed and licensed. Siril's commands run in the `siril` session; the other
+**Deconvolution, noise reduction and star separation: the RC-Astro tool runs first, every task, when licensed**
+(BXT, NXT, SXT). Alternatives are run beside it on the same input and used only when the side-by-side at 1:1 and the
+measurements show them better on this data - with the comparison shown. An RC-Astro result with a defect is a cause
+to find (input above 1, settings, place in the chain, a defect already in the input), then a rerun - not a reason to
+switch tools by assumption. Gradient removal, sharpening and super-resolution have no RC-Astro tool: choose among
+the candidates by measurement. `status` lists what is installed and licensed. Siril's commands run in the `siril` session; the other
 tools through `run_tool` (FITS in, FITS out with the input's header; the plate solution is kept except after
 super-resolution).
 
@@ -19,8 +22,9 @@ super-resolution).
    candidates and a couple of strengths on it - seconds each.
 4. Compare each result **with its own input**: `compare_images` at 1:1, `star_analysis` (FWHM, elongation, ring
    dip), `diff_images` (what was removed or added, star flux kept), `image_stats` (noise).
-5. Choose the one that gives the most of what you wanted with none of the harm. "None of them" is a valid result:
-   an optional step that does not help is skipped. Then run the choice on the full frame and check it once more.
+5. Choose the one that gives the most of what you wanted with none of the harm. Then run it on the full frame and
+   run the full visual QC again (full frame + 1:1 at the object, its edge, sky, a bright star, a corner). Any defect:
+   back to the cause, rerun, QC again.
 
 ## Gradient / background
 | candidate | method | suits | costs / watch |
@@ -34,15 +38,15 @@ Judge: `background_map` before / after; `diff_images` - the removed light must b
 object's shape; the object's outskirts against `reference_image source=survey`.
 
 ## Deconvolution (linear data, after colour calibration)
-Whether to deconvolve at all is the first question: it needs signal (it amplifies noise) and it is most useful
-where blur, not sampling, limits detail. Measure the stars first (`star_analysis`).
+BXT runs on every task (when licensed). Measure the stars first (`star_analysis`) so its result can be judged. The
+Siril and GraXpert methods below are alternatives to compare beside BXT, never to use without that comparison.
 | candidate | method | measured here / watch |
 |---|---|---|
+| **`run_tool bxt` - primary** (ss sharpen stars 0-1, sn sharpen nonstellar 0-1, ash halos, nsd 0 = automatic PSF; correct_only) | AI deconvolution trained on real optics; corrects aberrations across the field and sharpens stars and structure separately | **Run it on every task.** Linear, after gradient removal, input max <= 1 (`run_tool` refuses more: a value above 1 makes the CLI rescale the whole image - which dims it and clips cores, the most likely cause of the "clipped star cores" once measured here). Start at the tool's defaults, then try `sn` and `ss` on either side; compare at 1:1. Conserved star light in the measurements here when run on [0, 1] input; over-set: dark rims, worm texture - lower the strength, do not drop the tool. `correct_only` alone fixes aberrations without sharpening (an optional first pass before colour calibration), it is not the deconvolution. Check star hue at 1:1 against the input; a change there is a finding to trace (input, settings), not a reason to skip BXT. |
 | `makepsf stars [-sym] -savepsf=psf.fit` then `rl -loadpsf=psf.fit -iters= [-mul] [-tv \| -fh] -alpha= [-gdstep=]` | Richardson-Lucy with the PSF measured from this image's stars | the default gradient-descent mode with its default step changed nothing measurable in 10 - 50 iterations; `-mul` (multiplicative) with 10 iterations and `-tv` tightened stars about 7 % with their light kept and noise up about 20 %, and pushed star cores above 1 (rescale before tools that expect [0, 1]). More iterations / weaker regularisation (higher alpha): sharper, then rings and noise. |
 | `sb -loadpsf= -alpha= -iters=` | Split Bregman | sharper per iteration than RL; negative ringing round stars appeared at its defaults - check minima |
 | `wiener -loadpsf= -alpha=` | Wiener filter | very sensitive to alpha; a wrong value destroys the image |
 | `makepsf blind` / `manual` | PSF without stars / from optics | when stars are saturated or too few |
-| `run_tool bxt` (ss stars, sn nonstellar, nsd 0 = automatic PSF, correct_only) | AI deconvolution; `correct_only` fixes optical aberrations (elongated corner stars) without sharpening | conserved star light in every measurement here; over-set: dark rims, worm texture. `correct_only` belongs before colour calibration. Needs a licence. |
 | `run_tool graxpert_deconv_obj` / `_stellar` (strength, psfsize = star FWHM px) | AI deconvolution, objects / stars model | the objects model conserved light but often changed little; the stars model changed star brightness by -55 % to +75 % and coloured star cores on several fields - if used, measure and report it |
 | star-masked application | deconvolve, then blend with the original through a star or object mask (`pm`) | lets stars and object take different strengths |
 | nothing | | undersampled or noisy data may gain nothing |
@@ -51,12 +55,12 @@ structure crisper at 1:1 with no worms or rims, noise not much higher.
 
 ## Noise reduction
 Two moments: lightly on linear data (so later steps do not amplify the worst of it) and properly on the stretched
-starless image (where what you see is what you get). Either may be skipped if the data does not need it.
+starless image (where what you see is what you get). NXT is the tool; the others are alternatives to compare beside it.
 | candidate | method | measured here / watch |
 |---|---|---|
+| **`run_tool nxt` - primary** (`dn`, or `di` + `dc` - never `dn` with them) | AI, separate intensity and colour strengths; keeps structure better than the classical filters | **Run it on every task**, at least on the stretched starless image (strengths about 0.6 - 0.9, judged at 1:1); lightly (low `dn`) on linear data when the noise would be amplified by later steps. colour denoise belongs on the starless image - on a star layer it amplifies false colour. Needs a licence. |
 | `denoise [-mod=] [-da3d \| -sos=n] [-vst] [-indep]` | Siril's NL-Bayes; `-mod` blends with the original | `-mod=0.8` took sky noise to roughly 1/4, `-da3d` a little further, both softening stars slightly: best on a starless image |
 | `run_tool graxpert_denoise` (strength) | AI | above about 0.8 smears faint detail |
-| `run_tool nxt` (`dn`, or `di` + `dc` - never `dn` with them) | AI, separate intensity and colour strengths | colour denoise belongs on the starless image - on a star layer it amplifies false colour. Needs a licence. |
 | `run_tool cc_denoise` (mode full / luminance, strength, color_strength) | AI | stretched data only |
 | `epf`, `wavelet` + `wrecons`, `fmedian` | classical filters | light, targeted touches |
 Judge at 1:1 in the sky and on the faintest real structure: grain down, structure kept, no worms, not plastic.
@@ -65,9 +69,9 @@ Low-frequency blotches that no denoiser removes mean the stretch asks more than 
 ## Star separation
 | candidate | measured here / watch |
 |---|---|
+| **`run_tool sxt` - primary** (stars=true, unscreen=false on linear data) | writes `<output>-stars.fit`; clean on nebulae that fill the frame. **Run it on every task**; StarNet may be compared beside it on the object at 1:1. Needs a licence. |
 | `starnet [-stretch] [-upscale]` in Siril | Siril's own StarNet integration: `-stretch` for linear data; loads the starless result and writes `starless_<name>` and `starmask_<name>` (the stars). `-upscale` helps on very small stars. |
 | `run_tool starnet` (linear, stride, stars_output) | the same network run directly |
-| `run_tool sxt` (stars=true, unscreen=false on linear data) | writes `<output>-stars.fit`; clean on nebulae that fill the frame. Needs a licence. |
 | `run_tool cc_darkstar` | digs holes on noisy linear data; better after noise reduction |
 StarNet can take faint nebulosity with the star wings on frame-filling objects. Under a very bright star every
 remover leaves a smooth patch in the starless image; the star image holds the rest.
@@ -88,4 +92,5 @@ solution). Compare at 1:1 with the input: real edges crisper, no invented textur
 - Cosmic Clarity sharpen / denoise / super-resolution expect stretched data (on linear data they change flux);
   DarkStar and satellite take linear data. `cc_satellite` repaints trails: prefer stack rejection.
 - A plate solve may flip the image: never compare or combine a file from before it with one from after.
-- A tool that is not licensed or installed is reported as such; choose among the rest and say so.
+- A tool that is not licensed or installed is reported as such (quote `status`); use the best alternative with the
+  same QC and say so. A tool that fails is not "unavailable": read the error, fix input or options, rerun.

@@ -280,6 +280,34 @@ def emission(refs: np.ndarray, info: dict, shape, factor: int = FACTOR) -> np.nd
     return np.stack([sum(up[..., i] * float(k[name][c]) for i, (name, _) in enumerate(SURVEYS)) for c in range(3)], -1).astype(np.float32)
 
 
+def floor_overprediction(resid: np.ndarray, sky: np.ndarray, clip: float = GRADIENT_CLIP) -> tuple[np.ndarray, dict]:
+    """The input of the background extraction that follows the survey: ``resid`` = image - scaled survey emission (3, H, W), its pixels below the
+    sky model ``sky`` (``fit``'s sigma-clipped large-scale model, (3, H, W)) by more than ``clip`` x the sky's pixel noise set to that model.
+
+    Sky + gradient + emission the survey lacks only adds light, so a residual far below the sky is the survey over-predicting the image (a bright
+    core the scaled survey does not match: M 42, DWARF 3 2026-12-06, resid -0.036 in G at the Trapezium, ~100 x the gradient).  GraXpert's model
+    is trained on sky under non-negative objects and follows such a hole as a broad dip (-1.2e-3 over +-800 px), and subtracting that dip lifted
+    the whole middle of the frame - a neutral raw glow that the colour calibration turned purple.  ``fit`` rejects these blocks by the same
+    sigma clip and its smooth model fills them; this does the same in the modeller's input only (the image itself is the stack minus the
+    model, never filled).  Clamping to the clip boundary instead left a 400 px plateau at -3 sigma that GraXpert still followed (-1.2e-4).  Returns
+    (residual with the rejected pixels on the sky model, info)."""
+    out = np.array(resid, dtype=np.float32, copy=True)
+    info = {"clip": clip, "sigma": [], "rejected_fraction": []}
+    for c in range(out.shape[0]):
+        d = out[c][::3, ::3] - sky[c][::3, ::3]
+        med = float(np.median(d))
+        # the sky's pixel noise from below the sky only (emission and stars sit above it): 1.4826 x the median distance of the lower values
+        # from the sky level (a one-sided MAD; finish.lower_half_sigma measures the spread around the lower half's own median, ~0.6 sigma)
+        lo = d[d <= med]
+        sig = float(1.4826 * np.median(med - lo)) if lo.size >= 16 else 0.0
+        level = sky[c] + med
+        low = out[c] < level - clip * sig
+        out[c] = np.where(low, level, out[c])               # rejected, as in fit: the clipped sky model stands in (the clip boundary itself is a hole)
+        info["sigma"].append(round(float(sig), 8))
+        info["rejected_fraction"].append(round(float(low.mean()), 6))
+    return out, info
+
+
 def bright_stars(wcs, shape, factor: int = FACTOR, path: str | None = None) -> list[tuple[str, float, float, float]]:
     """The catalogued bright stars (Siril's stars.csv) whose halo can reach the field: (name, magnitude, x, y) on the grid reduced by ``factor``,
     within HALO_R_MAX reference pixels of it.  Empty when the catalogue is not there."""

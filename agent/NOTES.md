@@ -16,3 +16,7 @@ time, never carried over from an earlier task. Methods and procedures go in skil
   curves or compositing code.
 - Super-resolution, when asked for, is applied at its proper place in the chain (on the developed, denoised starless
   image, before the stars are recombined), not bolted on at the end.
+- Quality first, never rushed (2026-12-04): measured quality at every stage; no step is skipped or cut short. The
+  licensed RC-Astro tools (BlurXTerminator, NoiseXTerminator, StarXTerminator) are used on every task - Siril RL and
+  other alternatives never replace them untested. Every step is visually checked (full frame and 1:1); any issue is
+  resolved at its cause before moving on. The delivered picture is the best these tools can make from the data.

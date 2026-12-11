@@ -86,3 +86,28 @@ def test_line_profiles_find_row_bands_and_leave_noise_alone():
     assert np.abs(cols).max() < se
     r0, c0, _ = skyref.line_profiles(noise, mask)
     assert np.abs(r0).max() < se and np.abs(c0).max() < se
+
+
+def test_survey_overprediction_is_rejected_in_the_background_modellers_input():
+    """A residual hole where the scaled survey over-predicts a bright core (M 42, 2026-12-06) is set to the sky model; the sky, the gradient,
+    the noise and emission the survey lacks (positive) are left as they are."""
+    import numpy as np
+    from sirilpipe import skyref
+    rng = np.random.default_rng(3)
+    h, w = 400, 600
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    sky = np.stack([0.014 + 2e-4 * xx / w] * 3)                          # a gradient, the sky model
+    resid = sky + rng.normal(0, 1e-4, (3, h, w)).astype(np.float32)
+    r2 = (yy - 200) ** 2 + (xx - 300) ** 2
+    resid[:, r2 < 40 ** 2] -= 0.03                                       # the over-predicted core
+    resid[:, (r2 > 80 ** 2) & (r2 < 100 ** 2)] += 5e-3                   # emission the survey lacks
+    out, info = skyref.floor_overprediction(resid, sky)
+    core = r2 < 40 ** 2
+    assert np.allclose(out[:, core], sky[:, core], atol=2e-5)          # the hole: on the sky model, not on the clip boundary
+    ring = (r2 > 80 ** 2) & (r2 < 100 ** 2)
+    assert np.array_equal(out[:, ring], resid[:, ring])                # positive emission untouched
+    far = r2 > 120 ** 2
+    changed = (out[:, far] != resid[:, far]).mean()
+    assert changed < 0.003                                             # noise: only its 3-sigma lower tail
+    assert all(abs(s - 1e-4) < 1.5e-5 for s in info["sigma"])
+    assert all(0.0205 < f < 0.0235 for f in info["rejected_fraction"])   # the core disc (2.09 %) + the noise tail (0.13 %)

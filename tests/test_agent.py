@@ -423,12 +423,35 @@ def test_save_output_finish_task_and_gallery(env, tmp_path):
     r = call("finish_task", {"summary": "too early"})
     assert r.get("isError") and "no final output" in r["content"][0]["text"]
     r = call("save_output", {"path": str(p), "name": "B 33 final", "final": True, "notes": "test"})
+    assert r.get("isError") and "not inspected" in r["content"][0]["text"]          # the delivered file must be looked at first
+    assert not call("view_image", {"path": str(p)}).get("isError")
+    r = call("save_output", {"path": str(p), "name": "B 33 final", "final": True, "notes": "test"})
+    assert r.get("isError") and "1:1" in r["content"][0]["text"]
+    assert not call("view_image", {"path": str(p), "one_to_one": True}).get("isError")
+    r = call("save_output", {"path": str(p), "name": "B 33 final", "final": True, "notes": "test"})
     assert not r.get("isError"), r
     outs = m.load(tid)["outputs"]
     assert len(outs) == 1 and outs[0]["final"]
     jpg, tif = outs[0]["jpg"], outs[0]["tif"]
     assert os.path.isfile(jpg) and os.path.isfile(tif) and Image.open(jpg).size == (80, 60)
     assert tifffile.imread(tif).dtype == np.uint16
+    from webui.agent import tools as agent_tools
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(agent_tools, "_rc_licensed", lambda: ["bxt", "nxt", "sxt"])
+    try:
+        r = call("finish_task", {"summary": "done"})                               # licensed RC-Astro never run: refused
+        assert r.get("isError") and "BXT" in r["content"][0]["text"] and "NXT" in r["content"][0]["text"]
+        unseen = tmp_path / "bxt_out.fit"
+        unseen.write_bytes(b"x")
+        m.update(tid, lambda t: t.setdefault("tool_runs", []).extend(
+            [{"tool": k, "outputs": [str(unseen)] if k == "bxt" else []} for k in ("bxt", "nxt", "sxt")]))
+        r = call("finish_task", {"summary": "done"})                               # a tool result never looked at: refused
+        assert r.get("isError") and "never looked at" in r["content"][0]["text"]
+        m.update(tid, lambda t: t.setdefault("viewed", {}).update({os.path.realpath(unseen): {"full": True, "one_to_one": False}}))
+        r = call("finish_task", {"summary": "x", "owner_excluded": ["bxt"]})        # an exclusion needs the owner's words
+        assert r.get("isError") and "owner_words" in r["content"][0]["text"]
+    finally:
+        monkey.undo()
     r = call("finish_task", {"summary": "done: the chain was ..."})
     assert not r.get("isError")
     t = m.load(tid)
@@ -548,3 +571,31 @@ def test_streamed_thinking_is_not_shown_twice():
     assert cur == "".join(words)
     js = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "webui", "static", "agent.js"), encoding="utf-8").read()
     assert "function appendDelta(cur, delta, at)" in js and "appendDelta(e[ch] || \"\", ev.delta, ev.at)" in js
+
+
+def test_rcastro_tool_input_range_and_fit_extension(tmp_path, monkeypatch):
+    """run_tool's RC-Astro path: input above 1 is refused (the CLI would rescale the whole image), and a .fit output is
+    written by the CLI as .fits then renamed (the CLI has no writer for .fit), the SXT star image following it."""
+    from sirilpipe import fitsio, tools
+    from webui.agent import ops
+    a = np.full((3, 16, 16), 0.2, np.float32)
+    src = str(tmp_path / "in.fit")
+    fitsio.write_rgb(src, a * 6, None)
+    seen = {}
+
+    def fake_run(name, s, d, **kw):
+        seen["dst"] = d
+        fitsio.write_rgb(d, a, None)
+        stars = d[:-5] + "-stars.fits"
+        fitsio.write_rgb(stars, a, None)
+        return {"stars_path": stars}
+    monkeypatch.setattr(tools.rcastro, "run", fake_run)
+    monkeypatch.setattr(ops, "rc_effective", lambda n, o: o)
+    noop = lambda *x, **k: None
+    r = ops._tool({"tool": "bxt", "input": src, "output": str(tmp_path / "o.fit")}, noop, noop)
+    assert not r["ok"] and "> 1" in r["error"] and "dst" not in seen
+    fitsio.write_rgb(src, a, None)
+    r = ops._tool({"tool": "sxt", "input": src, "output": str(tmp_path / "o.fit"), "options": {"stars": True}}, noop, noop)
+    assert r["ok"], r
+    assert seen["dst"].endswith(".fits") and os.path.isfile(tmp_path / "o.fit") and not os.path.exists(seen["dst"])
+    assert r["meta"]["stars_path"] == str(tmp_path / "o-stars.fit") and os.path.isfile(r["meta"]["stars_path"])

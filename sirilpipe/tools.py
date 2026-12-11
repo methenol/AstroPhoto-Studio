@@ -903,6 +903,9 @@ def _eval_condition(expr: str, ctx: dict) -> bool:
     return bool(eval(py, {"__builtins__": {}}, names))        # noqa: S307 - validated charset, bool names only
 
 
+SEPARATED_GROUPS = (("di", "dc"), ("dhf", "dlf"), ("dihf", "dilf", "dchf", "dclf"))   # RC-Astro strengths that only act as a set
+
+
 def build_flags(schema: dict, params: dict) -> list[str]:
     """argv flags for ``params`` from the product's parameter document.
 
@@ -928,6 +931,10 @@ def build_flags(schema: dict, params: dict) -> list[str]:
     for k in given:
         if k not in specs:
             raise ValueError(f"rc-astro {schema.get('key')}: unknown parameter {k!r}")
+    # A separated strength pair (NXT --di / --dc, --dhf / --dlf ...) is written whole: given only --dc, the CLI does not apply the
+    # default intensity strength - measured 2026-12-04, NXT di 0.9 (= its default, so omitted) + dc 0.95 left the stretched sky's
+    # noise 4.7x that of di 0.8 (0.040 against 0.0085): the luminance was not denoised at all
+    explicit = {n for grp in SEPARATED_GROUPS if any(g in given for g in grp) for n in grp if n in given}
     ctx = {n: given.get(n, s.get("default")) for n, s in specs.items()}
     ctx.update({n: v for m in active_modes for n, v in m.get("pins", {}).items()})
     for name, spec in specs.items():
@@ -952,7 +959,7 @@ def build_flags(schema: dict, params: dict) -> list[str]:
         if typ == "float":
             prec = int(spec.get("precision", 2))
             val = round(val, prec)
-            if abs(val - float(default)) < 10 ** -(prec + 1):
+            if abs(val - float(default)) < 10 ** -(prec + 1) and name not in explicit:
                 continue
             flags += [spec["flag"], f"{val:.{prec}f}"]
         else:

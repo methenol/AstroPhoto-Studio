@@ -18,6 +18,8 @@ import os
 import shutil
 import time
 
+import numpy as np
+
 from sirilpipe.util import Cancelled
 
 LOG_TAIL_LINES = 80
@@ -148,7 +150,24 @@ def _tool(params: dict, progress, checkpoint) -> dict:
                 fitsio.write_rgb(opts["stars_output"], (a - b).clip(0, None), h)
                 meta["stars_output"] = opts["stars_output"]
         elif name in ("bxt", "nxt", "sxt"):
-            meta = tools.rcastro.run(name, src, dst, device=device, progress=progress, checkpoint=checkpoint, **opts)
+            a, _ = fitsio.read_rgb(src)
+            peak = float(np.nanmax(a)) if a.size else 0.0
+            if peak > 1.0 + 1e-6:
+                raise ValueError(f"the input's maximum is {peak:.4g} (> 1): RC-Astro rescales the whole image into [0, 1], which dims "
+                                 f"everything and clips star cores. Bring it into [0, 1] in Siril first without clipping (e.g. "
+                                 f"`pm \"$T$ / {peak:.6g}\"` with T the loaded image's name, or redo the step that pushed it over 1)")
+            del a
+            # the CLI picks its writer from the extension and has none for ".fit" / ".fts": it writes .fits, renamed after
+            cli_dst = dst if dst.lower().endswith(".fits") else os.path.splitext(dst)[0] + ".rcastro.fits"
+            meta = tools.rcastro.run(name, src, cli_dst, device=device, progress=progress, checkpoint=checkpoint, **opts)
+            if cli_dst != dst:
+                os.replace(cli_dst, dst)
+                sp = meta.get("stars_path")
+                if sp and os.path.basename(sp).startswith(os.path.basename(os.path.splitext(cli_dst)[0])):
+                    want = os.path.splitext(dst)[0] + os.path.basename(sp)[len(os.path.basename(os.path.splitext(cli_dst)[0])):]
+                    want = os.path.splitext(want)[0] + os.path.splitext(dst)[1]
+                    os.replace(sp, want)
+                    meta["stars_path"] = want
             meta["effective_parameters"] = rc_effective(name, opts)
             meta["flags_note"] = ("a value equal to the tool's own default is not written on the command line (RC-Astro: at-default "
                                   "parameters can be omitted) - the tool applies that same default, so `flags` lists only the "

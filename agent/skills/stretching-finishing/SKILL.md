@@ -81,10 +81,12 @@ Measured on the same data: a hard two-pass GHS that put the object's bright part
 as blown out; a moderate stretch (object 0.3 - 0.6) followed by local contrast, saturation and a black point was
 accepted. Any of these stretches can reach that foundation; how you get there is yours to find.
 
-### Noise reduction (after the stretch; candidates)
-`denoise -mod=<0-1> [-da3d | -sos=n] [-vst]` (Siril's NL-Bayes; measured: sky noise to about 1/4 with `-mod=0.8`, a
-little more with `-da3d`, at a small cost in star sharpness - use it on the starless image), `run_tool
-graxpert_denoise`, `run_tool nxt`, `run_tool cc_denoise`, `epf` (edge-preserving filter, for a final light touch).
+### Noise reduction (after the stretch)
+**`run_tool nxt` on the stretched starless image is the noise-reduction step** (when licensed; `di` + `dc`, about
+0.6 - 0.9, chosen at 1:1). Alternatives to compare beside it, never to use without that comparison: `denoise
+-mod=<0-1> [-da3d | -sos=n] [-vst]` (Siril's NL-Bayes; measured: sky noise to about 1/4 with `-mod=0.8`, a little more
+with `-da3d`, at a small cost in star sharpness), `run_tool graxpert_denoise`, `run_tool cc_denoise`; `epf`
+(edge-preserving filter) for a final light touch.
 Compare at 1:1 in the sky and on the faintest structure: grain down, structure kept, no worms, not plastic.
 
 ### Masks (pixel math)

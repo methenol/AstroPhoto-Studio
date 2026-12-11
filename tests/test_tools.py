@@ -535,3 +535,12 @@ def test_graxpert_log_is_per_uid_when_home_is_not_ours(tmp_path, monkeypatch):
     monkeypatch.setattr(tools.os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
     other = tools.tool_env(kind="graxpert")
     assert other["XDG_CACHE_HOME"] == os.path.join(str(tmp_path), f".cache-uid{os.stat(tmp_path).st_uid + 1}")
+
+
+def test_nxt_separated_pair_is_written_whole():
+    """NXT --di / --dc act as a pair: --di at its default 0.9 must still be written beside --dc (given --dc alone the CLI left the luminance
+    undenoised, 2026-12-04); a lone --dn at its default is still omitted."""
+    s = tools.load_schema("nxt")
+    assert tools.build_flags(s, {"csep": True, "di": 0.9, "dc": 0.95}) == ["--di", "0.90", "--dc", "0.95"]
+    assert tools.build_flags(s, {"csep": True, "di": 0.8, "dc": 0.9}) == ["--di", "0.80", "--dc", "0.90"]
+    assert tools.build_flags(s, {"dn": 0.9}) == []

@@ -150,6 +150,35 @@ def _show(ctx, jpeg: bytes, label: str, lines: list[str]) -> Result:
     return Result(texts=[text], images=[(jpeg, "image/jpeg")])
 
 
+def _note_view(ctx, path: str, one_to_one: bool, region) -> None:
+    """Remember that the agent looked at ``path`` (full frame or 1:1): delivery checks that every step was inspected."""
+    full = not one_to_one and region in (None, "full")
+    key = os.path.realpath(path)
+
+    def f(t):
+        v = t.setdefault("viewed", {}).setdefault(key, {"full": False, "one_to_one": False})
+        v["full"] = v["full"] or full
+        v["one_to_one"] = v["one_to_one"] or bool(one_to_one)
+    try:
+        ctx.mgr.update(ctx.task_id, f)
+    except AttributeError:                                         # a bare context (tests) has no task manager
+        pass
+
+
+RC_PRODUCTS = {"bxt": "BlurXTerminator (deconvolution)", "nxt": "NoiseXTerminator (noise reduction)", "sxt": "StarXTerminator (star separation)"}
+
+
+def _rc_licensed() -> list[str]:
+    """The RC-Astro products installed and licensed on this studio (a local, licence-free query)."""
+    try:
+        from sirilpipe import tools as st
+        if not st.rcastro.available():
+            return []
+        return [k for k in RC_PRODUCTS if st.rcastro.licensed(k)]
+    except Exception:                                              # noqa: BLE001  (no CLI / unreadable status = nothing licensed)
+        return []
+
+
 def _load_display(path: str, stretch: str, linked: bool, region, one_to_one: bool, max_side: int):
     a, info = imaging.load(path)
     x0, y0, x1, y1 = imaging.crop_box(a.shape[1:], region, one_to_one, max_side)
@@ -621,6 +650,8 @@ def frame_selection(ctx, folder: str, action: str, folder_contains: str | None =
       required=("job_id",), long=True)
 def wait_job(ctx, job_id: str, wait_s: float = 600, full_result: bool = False):
     out = _wait(ctx, job_id, wait_s)
+    if out.get("state") == "done" and (out.get("result") or {}).get("tool"):
+        _note_tool_run(ctx, out)                                   # a run_tool job that outlived run_tool's wait
     if full_result and out["state"] not in ACTIVE:
         out = _job_brief(ctx, job_id, full=True)
     return out
@@ -887,7 +918,24 @@ def run_tool(ctx, tool: str, input: str, output: str, options: dict | None = Non
     dst = writable(ctx, output)
     j = _queue(ctx, {"kind": "agent", "params": {"op": "tool", "tool": tool, "input": src, "output": dst, "options": options or {}, "device": device},
                      "label": f"agent: {tool}"})
-    return _wait(ctx, j["id"], wait_s)
+    out = _wait(ctx, j["id"], wait_s)
+    _note_tool_run(ctx, out)
+    return out
+
+
+def _note_tool_run(ctx, out: dict) -> None:
+    """Record a finished, successful run_tool job (tool, output files) on the task: delivery checks that RC-Astro was run
+    where licensed and that every tool result was looked at."""
+    res = out.get("result") or {}
+    if out.get("state") != "done" or not res.get("ok"):
+        return
+    meta = res.get("meta") or {}
+    files = [os.path.realpath(f) for f in (res.get("output"), meta.get("stars_path"), meta.get("stars_output")) if isinstance(f, str) and f]
+    rec = {"tool": res.get("tool"), "outputs": files, "at": time.time()}
+    try:
+        ctx.mgr.update(ctx.task_id, lambda t: t.setdefault("tool_runs", []).append(rec))
+    except AttributeError:
+        pass
 
 
 @tool("plate_solve", """
@@ -1009,6 +1057,7 @@ def view_image(ctx, path: str, region=None, one_to_one: bool = False, stretch: s
         disp, info, box, how = _load_display(p, stretch, linked, region, one_to_one, max_side)
     except imaging.ImageError as e:
         raise ToolError(str(e)) from None
+    _note_view(ctx, p, one_to_one, region)
     jpeg, s = imaging.to_jpeg(disp, max_side)
     W, H = info["width"], info["height"]
     lines = [f"{label or os.path.basename(p)}: {W} x {H}, {info['channels']} channel(s); {how}",
@@ -1035,6 +1084,7 @@ def compare_images(ctx, paths: list, labels: list | None = None, region=None, on
             disp, info, box, how = _load_display(p, stretch, linked, region, one_to_one, per)
         except imaging.ImageError as e:
             raise ToolError(str(e)) from None
+        _note_view(ctx, p, one_to_one, region)
         lab = (labels[i] if labels and i < len(labels) else os.path.basename(p))
         panels.append((disp, lab))
         lines.append(f"{chr(65 + i)} = {lab}: {info['width']} x {info['height']}, region x {box[0]}-{box[2]} y {box[1]}-{box[3]}; {how}")
@@ -1369,6 +1419,13 @@ def save_output(ctx, path: str, name: str, final: bool = False, notes: str | Non
     from PIL import Image
     from sirilpipe import export as export_mod
     p = resolve(ctx, path)
+    if final:
+        seen = (ctx.task.get("viewed") or {}).get(os.path.realpath(p)) or {}
+        missing = [w for w, k in (("the full frame (view_image region=full)", "full"), ("1:1 (view_image one_to_one=true)", "one_to_one")) if not seen.get(k)]
+        if missing:
+            raise ToolError(f"not delivered: you have not inspected {p} at " + " or at ".join(missing) + ". Visual QC of the exact file "
+                            "you deliver is required: look at the whole picture, then at 1:1 on the object's brightest part, its faint edge, "
+                            "empty sky, a bright star and a corner. Fix every defect you see, then save_output(final=true) again.")
     try:
         a, info = imaging.load(p)
     except imaging.ImageError as e:
@@ -1416,10 +1473,34 @@ def save_output(ctx, path: str, name: str, final: bool = False, notes: str | Non
 @tool("finish_task", """
 Report the task done: a short summary for the user (what you did, the tools and settings, what the data limited, and
 anything you would do with more data). Call it after the final picture is saved with save_output(final=true). The
-user can still give feedback and you continue in the same chat.""", {"summary": {"type": "string", "maxLength": 12000}}, required=("summary",))
-def finish_task(ctx, summary: str):
-    finals = [o for o in ctx.task.get("outputs", []) if o.get("final")]
+user can still give feedback and you continue in the same chat. It is refused while a licensed RC-Astro tool (BXT, NXT,
+SXT) was never run in this task, or while a run_tool result was never looked at. owner_excluded (e.g. ["bxt"]) with
+owner_words (the owner's words, quoted exactly) is only for tools the owner told you not to use.""",
+      {"summary": {"type": "string", "maxLength": 12000}, "owner_excluded": {"type": "array", "items": {"type": "string", "enum": ["bxt", "nxt", "sxt"]}},
+       "owner_words": {"type": "string", "maxLength": 2000}}, required=("summary",))
+def finish_task(ctx, summary: str, owner_excluded: list | None = None, owner_words: str | None = None):
+    t = ctx.task
+    finals = [o for o in t.get("outputs", []) if o.get("final")]
     if not finals:
         raise ToolError("no final output yet: save the finished picture with save_output(final=true) first")
+    excluded = {str(x).lower() for x in (owner_excluded or [])}
+    if excluded and not (owner_words or "").strip():
+        raise ToolError("owner_excluded needs owner_words: the owner's own words that exclude those tools, quoted exactly")
+    runs = t.get("tool_runs") or []
+    ran = {r.get("tool") for r in runs}
+    skipped = [k for k in _rc_licensed() if k not in ran and k not in excluded]
+    if skipped:
+        raise ToolError("not finished: RC-Astro " + ", ".join(f"{k.upper()} ({RC_PRODUCTS[k]})" for k in skipped) + " is licensed here and "
+                        "was never run in this task. These are the studio's professional restoration tools and are required at their "
+                        "place in the chain: run them (run_tool), compare each result with its input and with any alternative you used "
+                        "(compare_images at full frame and at 1:1, star_analysis, diff_images, image_stats), keep the better result, "
+                        "rebuild the later steps from it, inspect again and deliver again. Only the owner can exclude a tool "
+                        "(owner_excluded + owner_words).")
+    viewed = t.get("viewed") or {}
+    unseen = sorted({f for r in runs for f in r.get("outputs") or [] if os.path.exists(f) and not viewed.get(f)})
+    if unseen:
+        raise ToolError("not finished: these tool results were never looked at (view_image / compare_images): " + ", ".join(unseen[:12])
+                        + ". Every step's result is visually inspected before the next step builds on it: look at each now; if one "
+                        "shows a defect, go back to that step, fix it, and rebuild from there.")
     ctx.finish(summary)
     return {"ok": True, "final_outputs": [o["jpg"] for o in finals]}
