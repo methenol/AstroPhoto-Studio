@@ -421,23 +421,26 @@ def test_local_copy_off_and_unsafe_dir(session, monkeypatch, tmp_path):
 
 
 def test_banding_stage_runs_only_when_measured(session, monkeypatch):
-    """Calibrated CFA subs are measured (workflow.row_banding_ratio); the Siril banding stages run only above the threshold and are recorded."""
+    """Calibrated CFA subs are measured (workflow.row_banding_ratio); each sub is de-banded (workflow.deband_sub: its planes' sky row offsets)
+    only above the threshold, after the calibration and before the registration, and the method is recorded."""
     from sirilpipe import workflow
     monkeypatch.setattr(workflow, "row_banding_ratio", lambda paths, pattern="RGGB": {"ratio": 1.36, "needed": 1.1, "banded": True, "n_subs": 8})
+    done = []
+    monkeypatch.setattr(workflow, "deband_sub", lambda p: done.append((os.path.basename(p), len(FakeRunner.log))) or 0.0)
     session.run_analysis(1.0)
     stages = [s for s, _ in FakeRunner.log]
-    assert stages.index("calibrate_1") < stages.index("banding_split_1") < stages.index("banding_fix_1") < stages.index("banding_merge_1") < stages.index("register")
-    assert "seqfixbanding CFA3_light 1 1" in dict(FakeRunner.log)["banding_fix_1"]
+    assert done and all(stages.index("calibrate_1") < n <= stages.index("register") for _, n in done)
     st = json.load(open(os.path.join(session.process, "state.json")))
-    assert st["banding"]["applied"] is True and st["banding"]["amount"] == 1.0 and st["banding"]["measured"][0]["ratio"] == 1.36
-    assert st["signature"]["banding"][:2] == [1.0, 1.0]
+    assert st["banding"]["applied"] is True and st["banding"]["method"] == "sky_rows" and st["banding"]["measured"][0]["ratio"] == 1.36
+    assert st["signature"]["banding"][0] == "sky_rows"
+    assert not [s for s in stages if s.startswith("banding")]                     # no Siril fixbanding stage any more
     meta = session.run_stack({})
     assert meta["banding"]["applied"] is True
-    # not banded: no Siril banding stage
-    FakeRunner.log.clear()
+    # not banded: nothing de-banded
+    done.clear()
     monkeypatch.setattr(workflow, "row_banding_ratio", lambda paths, pattern="RGGB": {"ratio": 0.98, "needed": 1.1, "banded": False, "n_subs": 8})
     session.run_stack({"pattern_correction": False})
-    assert not [s for s, _ in FakeRunner.log if s.startswith("banding")]
+    assert not done
 
 
 def test_per_frame_background_runs_before_registration_and_is_a_choice(session):
@@ -495,3 +498,25 @@ def test_a_preview_that_is_rendering_stops_when_a_newer_one_is_asked_for(session
         session.preview_jpeg({}, superseded=lambda: next(newer))
     assert len(polls) == 2
     assert issubclass(sess.PreviewSuperseded, sess.Cancelled)
+
+
+def test_row_sizes_find_the_frames_of_every_exposure_group():
+    """IC 410 2026-12-11: the 30 s group's frames were looked up in the main (60 s) group only and all took the first
+    frame's size - a binned 1080 x 1920 one - so the 30 s stack was placed 2008 px off and the HDR blend joined two
+    different star fields.  Sizes come from every exposure group; an unknown row in a mixed-size dataset is an error."""
+    from types import SimpleNamespace
+    from sirilpipe.dataset import ExposureGroup, Frame, FrameSet
+
+    def fr(name, w, h, t, b=1):
+        return Frame(path=f"/d/{name}", name=name, folder="/d", object="IC 410", filter="IRCUT", exptime=t, gain=200.0, temp=None,
+                     date_obs="", timestamp=0.0, bayer="GRBG", width=w, height=h, binning=b)
+    main = [fr("b60", 1080, 1920, 60.0, 2), fr("f60", 2160, 3840, 60.0)]
+    short = [fr("f30a", 2160, 3840, 30.0), fr("f30b", 2160, 3840, 30.0)]
+    fs = FrameSet(folders=["/d"], frames=main, exposure_groups=[ExposureGroup(30.0, 200.0, short)])
+    stub = SimpleNamespace(fs=fs)
+    rows = [{"path": f.path, "name": f.name} for f in main + short]
+    assert sess.Session._row_sizes(stub, rows, [0, 1, 2, 3]) == [(1080, 1920), (2160, 3840), (2160, 3840), (2160, 3840)]
+    with pytest.raises(RuntimeError, match="frame size unknown"):
+        sess.Session._row_sizes(stub, rows + [{"path": "/x", "name": "x"}], [4])
+    same = FrameSet(folders=["/d"], frames=short)
+    assert sess.Session._row_sizes(SimpleNamespace(fs=same), [{"path": "/x", "name": "x"}], [0]) == [(2160, 3840)]

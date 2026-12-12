@@ -84,6 +84,7 @@ SAT_FACTOR_MAX = 4.0               # the ``saturation`` setting's range: the sub
 SAT_MEAN_MAX = 0.9                 # the fit's target never exceeds this mean saturation
 STAR_STRETCH = 5.0                 # Seti Astro Star Stretch amount (0-8, default 5)
 MASK_SIGMA = 8.0                   # px, smoothing of the lightness the nebula / local contrast masks are taken from
+BANDING_MASK_GROW = 8              # px the subject and bright-pixel mask is grown by before the sky rows are measured (their wings stay out)
 MASK_K = 3.0                       # the subject = more than 3 sigma of the smoothed sky scatter above the sky (finish.object_coverage)
 ALT_METHODS = ("autoghs", "modasinh", "autostretch", "hms")
 # Hubble_Palette_from_Dual-Band_OSC.py (siril-scripts processing/, Carlo Mollicone - AstroBOH, v2.0.4 read): the dual-band palette step runs the script itself
@@ -644,33 +645,51 @@ class Finisher:
 
     # ---- 0b. banding (second line of defence) --------------------------------------------------------------------------------
     def banding(self, arr: np.ndarray, where: str, linear: bool, noise_from: np.ndarray | None = None) -> np.ndarray:
-        """Siril ``fixbanding 1 1`` on the whole image, only when the row-banding ratio (workflow.image_banding_ratio: row-profile std over the white-noise expectation) trips the
-        same gate as the sub-level pass.  Siril docs (https://siril.readthedocs.io/en/stable/Commands.html#fixbanding): "Tries to remove the horizontal or vertical banding in the loaded
-        image ... Values of 1 and 1 are often good enough" (community practice on stacks too).  Run on the linear starless image before the stretch (which multiplies the stripes by its slope
-        at the sky) and on the stretched starless after the denoise (a denoiser keeps row-correlated structure while it removes the white noise, so the stripes can emerge there)."""
+        """Row banding measured on the sky and removed there: the per-row offsets of the sky pixels (``workflow.sky_row_profile``: the subject and
+        the stars masked out, each row's median high-passed per column block, the row signal the blocks share - nebulosity the mask missed differs
+        from block to block - as its Wiener estimate) are subtracted from their rows, only when its ratio to the white noise trips the same gate as
+        the sub-level pass, and kept only when it falls.  M 42 2026-12-11: Siril's fixbanding read the frame-filling nebula as banding and cut a
+        seam across it.  The row-by-row median of masked background pixels is the
+        standard removal of readout striping (JWST NIRCam 1/f noise, Schlawin et al. 2020; HST/ACS bias striping, Grogin et al. 2011).  Siril's
+        ``fixbanding`` cannot mask the subject: on M 31 (2026-12-11) a whole-image row profile read the galaxy as banding (13.5 against 2.4-3.5 on
+        the sky alone), the tool raised it to 13.98 and the result was discarded - the stripes stayed in the export.  Run on the linear starless
+        image before the stretch (which multiplies the stripes by its slope at the sky) and on the stretched starless after the denoise (a
+        denoiser keeps row-correlated structure while it removes the white noise, so the stripes can emerge there)."""
+        from scipy.ndimage import binary_dilation
         name = f"banding ({where})"
-        before = workflow.image_banding_ratio(arr, noise_from)
+        lum = finish.luminance(arr)
+        subject, _ = nebula_mask(lum, _hist_stats(lum)["mode"])
+        bright = lum > np.percentile(finish.sample(lum), 99.5)                 # what the star removal left (residual cores, halos)
+        sky = ~binary_dilation(subject | bright, iterations=BANDING_MASK_GROW)
+        before = workflow.image_banding_ratio(arr, noise_from, sky=sky)
         ref = "its own pixel noise" if noise_from is None else "the pixel noise before the denoiser"
         if not before["banded"]:
-            rec = self.record(name, "none", None, status="skipped", note=f"row banding below the gate (measured against {ref})",
-                              params={"ratio_before": before["ratio"], "needed": before["needed"]})
+            rec = self.record(name, "none", None, status="skipped", note=f"sky row banding below the gate (measured against {ref})",
+                              params={"ratio_before": before["ratio"], "needed": before["needed"], "sky_fraction": round(float(sky.mean()), 3)})
             rec.update(ratio_before=before["ratio"], ratio_after=None, needed=before["needed"], command=None)
             return arr
         t0 = time.time()
-        line = f"fixbanding {workflow.BANDING_AMOUNT:g} {workflow.BANDING_SIGMA:g}"
-        out = self.siril("bnd", arr, [line], "Banding")
-        after = workflow.image_banding_ratio(out, noise_from)
+        offs = workflow.sky_row_offsets(arr, sky)
+        out = (arr - np.stack([o[:, None] for o in offs]).astype(arr.dtype)).astype(arr.dtype)
+        if linear:
+            out = np.clip(out, 0.0, None)
+        else:
+            out = np.clip(out, 0.0, 1.0)
+        after = workflow.image_banding_ratio(out, noise_from, sky=sky)
+        method = "sky row offsets"
         if not (after["ratio"] is not None and after["ratio"] < before["ratio"]):
-            # measured, not assumed: on the stretched IC 1805 starless the tool raised the ratio (2.35 -> 2.70: its sigma-1 highlight protection acts on a non-linear noise level)
-            rec = self.record(name, "siril fixbanding", None, status="skipped", commands=[line], seconds=time.time() - t0,
-                              note="fixbanding did not lower the measured ratio: result discarded",
+            rec = self.record(name, method, None, status="skipped", seconds=time.time() - t0,
+                              note="the sky row offsets did not lower the measured ratio: result discarded",
                               params={"ratio_before": before["ratio"], "ratio_after": after["ratio"], "needed": before["needed"]})
-            rec.update(ratio_before=before["ratio"], ratio_after=after["ratio"], needed=before["needed"], command=line)
+            rec.update(ratio_before=before["ratio"], ratio_after=after["ratio"], needed=before["needed"], command=None)
             return arr
-        rec = self.record(name, "siril fixbanding", out, commands=[line], seconds=time.time() - t0, linear=linear,
-                          params={"ratio_before": before["ratio"], "ratio_after": after["ratio"], "needed": before["needed"]},
-                          source="Siril docs, fixbanding: amount 1, sigma 1 'often good enough'; gated by the measured row ratio > 1 + 5/sqrt(2 n_rows)")
-        rec.update(ratio_before=before["ratio"], ratio_after=after["ratio"], needed=before["needed"], command=line)
+        rec = self.record(name, method, out, seconds=time.time() - t0, linear=linear,
+                          params={"ratio_before": before["ratio"], "ratio_after": after["ratio"], "needed": before["needed"],
+                                  "sky_fraction": round(float(sky.mean()), 3),
+                                  "max_offset": float(max(float(np.abs(o).max()) for o in offs))},
+                          source="row-by-row median of masked background pixels (JWST NIRCam 1/f, Schlawin et al. 2020; HST/ACS striping, "
+                                 "Grogin et al. 2011); gated by the sky row ratio > 1 + 5/sqrt(2 n_rows)")
+        rec.update(ratio_before=before["ratio"], ratio_after=after["ratio"], needed=before["needed"], command=None)
         return out
 
     # ---- 1. stretch -----------------------------------------------------------------------------------------------------

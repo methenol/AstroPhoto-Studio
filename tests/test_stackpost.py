@@ -129,13 +129,31 @@ def test_equalize_backgrounds():
     assert np.allclose(img[0], 0.1) and np.allclose(img[2], 0.1) and f[1] == 1.0
 
 
-def test_noise_model_recovers_poisson_gaussian():
+def test_sky_noise_model_weighs_groups_by_their_noise_through_structure_and_correlation():
+    """IC 410 2026-12-11: a level-binned blur-residual fit read the nebula as noise and missed the correlated noise of
+    upsampled subs - the 12-frame group got up to 13x the weight of the 47-frame one.  The sky's 2 x 2 block noise,
+    scaled by the level, gives each group its true variance."""
+    import cv2
     rng = np.random.default_rng(3)
-    lvl = np.tile(np.linspace(0.01, 0.5, 600, dtype=np.float32), (600, 1))
-    a_true, b_true = 1e-6, 2e-4
-    img = lvl + rng.normal(0, np.sqrt(a_true + b_true * lvl)).astype(np.float32)
-    a, b = sp.noise_model(img)
-    assert abs(b / b_true - 1) < 0.35 and a < 1e-5
+    H, W = 600, 600
+    neb = cv2.GaussianBlur(rng.normal(0, 1, (H, W)).astype(np.float32), (0, 0), 6)
+    neb = np.clip(neb / neb.std(), 0, None) * 0.05                       # bright structure over half the field
+    sky = 0.04
+    lvl = sky + neb
+    s_short, s_long = 6e-4, 3e-4                                           # sky noise of the two groups (the long one 4x the weight)
+    short = lvl + rng.normal(0, 1, (H, W)).astype(np.float32) * s_short * np.sqrt(lvl / sky)
+    white = rng.normal(0, 1, (H // 2, W // 2)).astype(np.float32)
+    up = cv2.resize(white, (W, H), interpolation=cv2.INTER_LINEAR)         # correlated: a 2x upsampled binned sub
+    up /= up.std()
+    long_ = lvl + up * s_long * np.sqrt(lvl / sky)
+    (k_s, b_s), (k_l, b_l) = sp.sky_noise_model(short), sp.sky_noise_model(long_)
+    assert abs(k_s / sky - 1) < 0.15 and abs(k_l / sky - 1) < 0.15         # the sky level, not the nebula's
+    flat_sky, flat_b = sp.sky_noise_model(sky + rng.normal(0, s_short, (H, W)).astype(np.float32))
+    assert abs(flat_b * flat_sky / s_short ** 2 - 1) < 0.05                 # uncorrelated: the pixel variance
+    assert abs(b_s * k_s / s_short ** 2 - 1) < 0.4                          # (beside a nebula: its faint wings' own photon noise too)
+    block = lambda a: a.reshape(H // 2, 2, W // 2, 2).mean(axis=(1, 3)).var()
+    truth = block(rng.normal(0, s_short, (H, W))) / block(up * s_long)      # the two groups' noise at the 2 x 2 scale
+    assert abs((b_s / b_l) / truth - 1) < 0.25, (b_s / b_l, truth)
 
 
 def _sky_with_stars(rng, H, W, n=400, sky=20.0, top=2.3):

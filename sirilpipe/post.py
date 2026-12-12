@@ -1008,50 +1008,325 @@ CONSERVE_MAX_R = 60      # ... and no further than this (px)
 CONSERVE_CORE = 3.0      # the common star profile fades in from this many sigmas of the 1 px-smoothed luminance's noise ...
 CONSERVE_FULL = 12.0     # ... to all of the pixel here (below, GraXpert's own pixel and the sky's colour noise stay)
 CONSERVE_CORE_FWHM = 1.5  # the sharp (pixel-scale) correction: this many FWHM beyond a saturated plateau, fading over as many again
-CONSERVE_SATURATED = 0.95  # a reference pixel this bright is the star's saturated plateau
+CONSERVE_SATURATED = 0.95  # a reference pixel this bright is the star's saturated plateau ...
+CONSERVE_FLAT = 0.97       # ... and so is a star's flat top: its pixels within 3 % of its peak ...
+CONSERVE_FLAT_SNR = 100.0  # ... where its contrast is this many sky sigmas (the noise below 1 % of it: a 3 % flatness means something) ...
+CONSERVE_FLAT_EDGE = 0.5   # ... spanning the PSF's half-maximum disc, its edge falling below this fraction of it within one FWHM (a PSF's)
+CONSERVE_PLATEAU_FILL = 0.7  # a star's saturated plateau is a disc: at least this fraction of the circle round its centroid through its farthest pixel ...
+CONSERVE_PLATEAU_SHAPE = 3.0  # ... judged beyond this many FWHM (within it the PSF, a companion merged in, the noise make the shape) ...
+CONSERVE_PLATEAU_R = 30      # ... and no larger than this radius (px, half CONSERVE_MAX_R: the star's wing has to fit in its region)
+CONSERVE_PLATEAU_ELONG = 2.0  # ... and no more elongated than this (second-moment axis ratio, SExtractor's ELONGATION: ellipticity 0.5, looser than
+                              # PSFEx's 0.3 sample cut because a companion merges into a saturated core - 1.38 on M 42; a filament 5.6)
+CONSERVE_PLANE_LEVERAGE = 2.0   # the star's sky as a plane only where its value at the star is at most this times the constant's variance
+CONSERVE_DIP_SIG = 3.0   # a dip below the star's sky is lifted beyond this many sigmas of the 1 px-smoothed noise
+CONSERVE_MESH = 32        # px: the cells of the local noise map (SExtractor's background-RMS mesh, Bertin & Arnouts 1996)
+CONSERVE_FALL_SE = 3.0    # a star's profile is still its own while it falls by this many standard errors of a ring mean over the next rings
+CONSERVE_FALL_RINGS = 8   # ... looked ahead this many 1 px rings
 
 
-def _place_star_light(base: np.ndarray, so: np.ndarray, light: np.ndarray, p_g: np.ndarray, p_r: np.ndarray,
-                      m: np.ndarray) -> tuple[np.ndarray, float]:
-    """``conserve_star_light``: every channel's ``light`` (above its sky ``so``) put onto one profile in ``base`` over the
-    star's pixels ``m``; returns (image, t).
+def local_noise_map(img: np.ndarray, mesh: int = CONSERVE_MESH) -> np.ndarray:
+    """Per-pixel noise sigma of a 2-D image, from its own pixel-scale residuals: each pixel minus the mean of its eight neighbours
+    (std sqrt(9/8) sigma for white noise, unaffected by gradients and by structure broader than a pixel), the MAD of that residual
+    per ``mesh`` x ``mesh`` cell, a 3 x 3 median over the cells and bilinear interpolation - SExtractor's background-RMS map
+    (Bertin & Arnouts 1996, section 3) on a high-passed image.  A galaxy's bulge or a nebula carries several times the sky's
+    photon noise: a single sky sigma made its noise peaks stars and its structure their halos."""
+    from scipy.ndimage import median_filter
+    a = np.ascontiguousarray(img, np.float32)
+    H, W = a.shape
+    k = np.full((3, 3), 1.0 / 8.0, np.float32)
+    k[1, 1] = 0.0
+    hp = np.abs(a - cv2.filter2D(a, -1, k, borderType=cv2.BORDER_REFLECT))
+    hb, wb = max(1, H // mesh), max(1, W // mesh)
+    cells = hp[:hb * mesh, :wb * mesh].reshape(hb, mesh, wb, mesh).transpose(0, 2, 1, 3).reshape(hb, wb, -1)
+    m = 1.4826 * np.median(cells, axis=2) / np.sqrt(9.0 / 8.0)
+    if min(hb, wb) >= 3:
+        m = median_filter(m, size=3, mode="nearest")
+    return cv2.resize(m.astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
 
-    One profile for every channel: a star is a point source with one spectrum and the optics' PSF is the same in the
-    three channels, but GraXpert sharpens each channel on its own (IC 434: blue pulled into the core 4.40 -> 5.76 inside
-    2 px and 5.26 -> 1.25 at 2-4 px, green far less - a blue core in a green halo).  The profile is GraXpert's
-    (``p_g``), blended towards the reference's own star (``p_r``) by the least ``t`` that carries every channel's light
-    below saturation (a sharpened core that would have to exceed 1.0 clips one channel before another).  Water-filling:
-    a pixel stops at the data's saturation, 1.0, the same in every channel (GraXpert clipped its cores there, RC-Astro
-    rescales an image above it; a per-channel cap spilled one channel's light outward and coloured the halo again) or,
-    taking light away, at the sky - what it cannot take spills to the next pixels of the profile."""
-    C = base.shape[0]
-    need = np.array([light[c] - float((base[c][m] - so[c]).sum()) for c in range(C)])
-    top = float(base.max())
-    peak = lambda t: float(np.max(need)) * float(((1 - t) * p_g + t * p_r).max()) + top
-    t = 0.0
-    if peak(0.0) > 1.0:
-        if peak(1.0) < 1.0:
-            lo, hi = 0.0, 1.0
-            for _ in range(20):
-                mid = (lo + hi) / 2
-                lo, hi = (mid, hi) if peak(mid) > 1.0 else (lo, mid)
-            t = hi
-        else:
-            t = 1.0
-    p = (1 - t) * p_g + t * p_r
+
+def _annulus_plane(plane: np.ndarray, ann: np.ndarray, yy: np.ndarray, xx: np.ndarray, centred: bool = False) -> np.ndarray:
+    """``plane``'s sky under a star: the least-squares plane a + b x + c y through its annulus pixels ``ann`` (three passes, rejecting
+    beyond 3 MAD - a neighbour's light in the annulus), evaluated over the window; the median when the annulus is too small to fit.
+    ``centred`` (``yy``, ``xx`` relative to the star): the plane only where its value at the star is determined - its variance
+    there, n x0' (A'A)^-1 x0 times the constant's, at most CONSERVE_PLANE_LEVERAGE (1 for a whole annulus); otherwise the robust
+    constant.  An annulus cut to a crescent by its neighbours' regions extrapolates its tilt to the centre, and each channel's
+    noise and contamination tilted it its own way: a soft cluster star at Sh2-157's field edge had 22 % of its annulus, red's
+    plane 5e-4 above the annulus median at the star against green's 2.8e-4 - 0.08 of red light over its 160 px, more than the
+    star had - and was rebuilt cyan-green (2026-12-11)."""
+    v = plane[ann].astype(np.float64)
+    if v.size < 12:
+        return np.full(plane.shape, float(np.median(v)) if v.size else 0.0, np.float32)
+    A = np.c_[np.ones(v.size), xx[ann], yy[ann]].astype(np.float64)
+    keep = np.ones(v.size, bool)
+    coef = np.array([float(np.median(v)), 0.0, 0.0])
+    for _ in range(3):
+        if keep.sum() < 12:
+            break
+        coef = np.linalg.lstsq(A[keep], v[keep], rcond=None)[0]
+        r = v - A @ coef
+        mad = 1.4826 * float(np.median(np.abs(r[keep] - np.median(r[keep])))) + 1e-12
+        keep = np.abs(r) < 3.0 * mad
+    if centred and keep.sum() >= 3:
+        Ak = A[keep]
+        try:
+            lev = float(keep.sum() * np.linalg.inv(Ak.T @ Ak)[0, 0])
+        except np.linalg.LinAlgError:
+            lev = np.inf
+        if not lev <= CONSERVE_PLANE_LEVERAGE:
+            return np.full(plane.shape, float(np.median(v[keep])), np.float32)
+    return (coef[0] + coef[1] * xx + coef[2] * yy).astype(np.float32)
+
+
+def _decompress_star(p: np.ndarray, p_e: float, light: float, wt: np.ndarray, core: np.ndarray):
+    """GraXpert's star profile ``p`` (luminance above its sky) given back its lost ``light`` the way it was lost.  GraXpert
+    subtracts its network's residual from log intensities, so a star loses light the more the brighter its pixel: the
+    core most, the faint wing hardly at all (M 42 crop 2026-12-11: 0.14 of a star's light kept).  The inverse is a power
+    law above the level ``p_e`` where the rebuild starts, ``p_e (p / p_e)^gamma`` (``p`` itself below), with ``gamma``
+    the one that holds ``light`` (bisection; ``gamma < 1`` where GraXpert gained light).  Scaling the whole profile
+    instead lifted the wing - and its noise - by the core's factor: a bright shoulder at 4-7 px, speckled, round every
+    star, a dark ring inside it.  The exponent is ``gamma`` where the deconvolution reshapes the star, ``core`` = 1 (its
+    PSF core, out from a saturated plateau), and falls to 1 - GraXpert's own halo - with ``core`` beyond: a bright star's
+    halo stands well above ``p_e`` too, and lifted by the core's law it became a disc (M 42: x3 at 8-14 px)."""
+    hi_ = p > p_e
+    if not hi_.any() or light <= 0:
+        return p
+    lr = np.log(np.where(hi_, p, p_e) / p_e)
+    total = lambda g: float((np.where(hi_, p_e * np.exp((1.0 + (g - 1.0) * core) * lr), p) * wt).sum())
+    lo, hi = (1.0, 6.0) if total(1.0) < light else (0.3, 1.0)
+    if total(hi) < light:
+        lo = hi
+    elif total(lo) > light:
+        hi = lo
+    else:
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if total(mid) < light else (lo, mid)
+    g = 0.5 * (lo + hi)
+    return np.where(hi_, p_e * np.exp((1.0 + (g - 1.0) * core) * lr), p).astype(np.float32)
+
+
+def _saturated_star(base: np.ndarray, orig: np.ndarray, p_r: np.ndarray, cell: np.ndarray, wt: np.ndarray, d: np.ndarray,
+                    r_sat: float, r_g: float, ceil: np.ndarray | None = None, own: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """A saturated star rebuilt as the reference's own profile moved inward: its light was clipped in the data, so it has no
+    photometric meaning to conserve, and widening GraXpert's sharp star until the clipped light fitted below 1.0 undid the
+    deconvolution exactly on the stars it shows most (M 42 2026-12-11: every bright star came out the stack's size).
+    Outside a saturated plateau a star's profile is the PSF's wing, and deconvolution shrinks the plateau: BlurXTerminator
+    renders M 42's saturated stars as the stack's profile moved 3.5-4 px inward (BXT(4) = ref(7.1), BXT(6) = ref(9.9),
+    BXT(8) = ref(12)).  Each channel becomes the reference's azimuthal (ring median) profile above its sky plane ``p_r``
+    (falling outward; rings at their pixels' mean radius ``d`` from the plateau's centroid, interpolated) read
+    ``r_sat - r_g`` further out: the plateau shrinks from the reference's saturated radius ``r_sat`` to GraXpert's own
+    ``r_g`` - the deconvolution's decision - and the wing keeps the star's shape and colour, nowhere above the reference's
+    and with less light, ending at the region's edge.  GraXpert's own profile (a narrow core on a shelf), decompressed, left a dark moat between the
+    two; scaled, a disc.  The star fades in with ``wt`` like every rebuild, and only adds: wherever GraXpert's own star
+    ``orig`` is brighter it stays - its diffraction spikes and halo structure (a star GraXpert hardly changed came out an
+    azimuthal average, mottled, its spikes gone).  The rings are the star's whole ``cell``: over its significant pixels
+    alone, the outer rings held little but a neighbour's light.  ``ceil`` (the 1 px-smoothed reference, 1.0 on and next to its
+    saturated plateau, where it bounds nothing): no pixel is raised
+    above it - the sky under the star is a plane through its annulus, and on a nebula's gradient the plane stands above the
+    dark side, which the rebuild filled up to it (M 42 2026-12-11: a disc 40 px across, brighter than the stack, round a
+    saturated star on the nebula's edge).  Returns (image, the wing ``t`` per channel over the whole window)."""
+    m = cell
+    if not (wt > 0).any():
+        return orig.copy(), np.zeros_like(orig)
+    out = orig.copy()
+    wing = np.zeros_like(orig)
+    ri = np.rint(d).astype(np.int64)
+    n = int(ri[m].max()) + 1
+    cnt = np.bincount(ri[m], minlength=n)
+    pop = cnt > 0                                     # rings with pixels (centred between pixels, ring 0 has none)
+    cnt = cnt[pop]
+    pos = (np.bincount(ri[m], d[m], minlength=n)[pop] / cnt).astype(np.float64)
+    shift = max(r_sat - r_g, 0.0)
+    order = np.argsort(ri[m], kind="stable")
+    bounds = np.r_[0, np.cumsum(cnt)]
+    u = np.ones_like(d) if own is None else own                      # where GraXpert's own pixels may stand
+    for c in range(base.shape[0]):
+        # ring MEDIANS: a neighbour inside the region fills a small part of a ring, and in a ring mean its light became a
+        # bump that the falling envelope spread inward as a flat shelf - a disc round the star (M 42: a companion 15 px out)
+        v = p_r[c][m][order]
+        prof = np.array([np.median(v[bounds[k]:bounds[k + 1]]) for k in range(len(cnt))])
+        prof = np.maximum.accumulate(np.maximum(prof, 0.0)[::-1])[::-1]  # falling outward
+        # less its value at the region's edge, so it ends there continuously (a halo running past CONSERVE_MAX_R ended
+        # in an arc)
+        t = np.maximum(np.interp(d + shift, pos, prof, right=0.0) - prof[-1], 0.0)
+        # on the reference's clipped plateau GraXpert's own shape is not information (clipped pixels have none): there the
+        # star is the round profile alone - kept as max with GraXpert's, a plateau GraXpert drew as a 2:1 bar stayed a bar
+        # and finished as a spiked blotch (M 81 2026-12-11).  GraXpert's pixels fade back in over a FWHM beyond it (switched
+        # at the plateau's edge, the bar's ends outside it stood with a hole between), and never above the reference: a
+        # deconvolution concentrates a star's light, it does not raise its wing over the stack's
+        new = base[c] + wt * t
+        o_c = orig[c] if ceil is None else np.minimum(orig[c], np.maximum(ceil[c], new))
+        new = new + u * np.maximum(o_c - new, 0.0)
+        if ceil is not None:
+            new = np.minimum(new, np.maximum(ceil[c], orig[c]))
+        out[c] = np.where(wt > 0, np.minimum(new, 1.0), orig[c])
+        wing[c] = t
+    return out, wing
+
+
+def _fill_star_light(base: np.ndarray, so: np.ndarray, need: np.ndarray, p: np.ndarray, m: np.ndarray) -> np.ndarray:
+    """Water-filling of each channel's ``need`` onto profile ``p`` over ``m``: a pixel stops at 1.0 or, taking light away,
+    at the sky ``so`` - what it cannot take spills to the next pixels of the profile."""
     out = base.copy()
-    for c in range(C):
-        left, live = float(need[c]), m & (p > 0)
+    for c in range(base.shape[0]):
+        pc = p[c] if p.ndim == 3 else p                               # one profile, or one per channel
+        left, live = float(need[c]), m & (pc > 0)
         for _ in range(12):
             if abs(left) <= 1e-9 or not live.any():
                 break
-            w = np.where(live, p, 0.0)
+            w = np.where(live, pc, 0.0)
             new = out[c][live] + left * w[live] / w.sum()
-            lim = np.minimum(new, 1.0) if left > 0 else np.maximum(new, so[c])
+            lim = np.minimum(new, 1.0) if left > 0 else np.maximum(new, so[c][live])
             left = float((new - lim).sum())
             out[c][live] = lim
             live &= (out[c] < 1.0) if left > 0 else (out[c] > so[c])
-    return out, t
+    return out
+
+
+def _place_star_light(base: np.ndarray, so: np.ndarray, profile, m: np.ndarray, n_sat: int = 0) -> tuple[np.ndarray, float]:
+    """``conserve_star_light``: a star's light (above its sky ``so``) put onto one profile in ``base`` over its pixels ``m``;
+    returns (image, fraction of the restored light given up at saturation).  ``profile(k)`` -> (light per channel, profile
+    summing to 1): GraXpert's own light at k = 0, the conserved light at k = 1, with GraXpert's profile decompressed to carry
+    it (``_decompress_star``: the core takes what is restored, the halo goes back as it was taken out).
+
+    One profile shape for every channel: a star is a point source with one spectrum and the optics' PSF is the same in the
+    three channels, but GraXpert run on RGB sharpened each channel on its own (IC 434: blue pulled into the core 4.40 -> 5.76
+    inside 2 px and 5.26 -> 1.25 at 2-4 px, green far less - a blue core in a green halo).  ``profile`` may give one profile
+    per channel (C, H, W): the shape times the region's colour at each pixel, so a nebula knot under the star keeps its own
+    colour.  Water-filled (_fill_star_light): what
+    a pixel cannot hold above 1.0 spills outward, a saturated core.  That core may not grow beyond the reference's own
+    (``n_sat`` saturated pixels of the star; 0: none) - a deconvolution never widens a star's clipped core - so past it the
+    restored light is given up, every channel by one factor (the largest k that keeps the core within it, bisection): the
+    star keeps its colour and its deconvolved shape.  BlurXTerminator does the same: its bright stars keep 0.43 of their
+    light, the faint and mid ones all of it, with a white core about the stack's own plateau (M 42 2026-12-11: capped to a
+    core of no pixel at all, a star saturated over 10 px came out a 1-2 px dot; the whole light scaled down by k, halo
+    included, left a dark disc round a capped star on the nebula).  Widening the profile towards the stack's star until the
+    light fitted put a broad, rimmed halo round every bright star (M 42 2026-12-11).  (A star saturated beyond the PSF
+    core: ``_saturated_star``.)"""
+    C = base.shape[0]
+    kept = np.array([float((base[c][m] - so[c][m]).sum()) for c in range(C)])
+    # the saturated core on the star's own pixels that were below 1.0 before (over the whole window a saturated
+    # neighbour's core made every profile "exceed 1.0": M 42 2026-12-11, a flat grey disc)
+    free = m & (base.max(0) < 1.0)
+    core = lambda o: int(((o.max(0) >= 1.0 - 1e-6) & free).sum())
+
+    def place(k):
+        light, p = profile(k)
+        return _fill_star_light(base, so, light - kept, p, m)
+    out = place(1.0)
+    if core(out) <= n_sat:
+        return out, 0.0
+    lo, hi = 0.0, 1.0
+    for _ in range(16):
+        k = 0.5 * (lo + hi)
+        lo, hi = (k, hi) if core(place(k)) <= n_sat else (lo, k)
+    return place(lo), 1.0 - lo
+
+
+LUM_COLOUR_SIGMA = 1.5     # px: the Gaussian the data's colour is read through where the deconvolved luminance goes back into it
+
+
+def deconvolve_luminance(rgb: np.ndarray, lum: np.ndarray, lum_dec: np.ndarray) -> np.ndarray:
+    """An RGB image whose luminance is ``lum_dec`` (the deconvolution of ``lum``, ``rgb``'s luminance) and whose colour is
+    ``rgb``'s: each channel takes the luminance's change in its share of the source's light above the background,
+    ``(G(rgb_c) - bg_c) / (G(lum) - bg)`` (G: a LUM_COLOUR_SIGMA Gaussian), regularised by three sky sigmas in the sky's
+    colour (the shares sum to one, so the luminance is ``lum_dec``); each channel's own detail finer than G scales with the
+    light that stays there (LRGB ratio colour), so a star drawn in leaves no colour on its old footprint.  Deconvolution of the
+    luminance only, the colour from the data, is LRGB practice (the colour noise not sharpened, nor any channel reshaped on
+    its own); GraXpert, run on RGB, deconvolves each channel through its own log transform and its channels came out shaped
+    apart - red cores in cyan rings round Sh2-157's cluster stars, olive rims, a cyan polygon on M 42's saturated double
+    (2026-12-11).  Pixels a sharpened core takes above 1.0 in one channel are brought in with their colour
+    (clip_preserving_colour)."""
+    from scipy import ndimage as ndi
+    from .imagemm_stage import clip_preserving_colour
+    rgb = np.asarray(rgb, np.float32)
+    C, H, W = rgb.shape
+    lum_dec = np.nan_to_num(np.asarray(lum_dec, np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+    g = (lambda a: cv2.GaussianBlur(np.ascontiguousarray(a, np.float32), (0, 0), LUM_COLOUR_SIGMA)) if LUM_COLOUR_SIGMA > 0 else (lambda a: np.asarray(a, np.float32))
+    # the shares are the colour of the source above its background - the light a deconvolution moves is the source's (with
+    # the pedestal in them a star's moved light went back in the sky's colour: its core 5 % paler) - and the sky's colour
+    # where the source is within the noise: each share regularised by three sky sigmas of the luminance in the sky's colour
+    bg = np.stack([cv2.resize(ndi.median_filter(np.ascontiguousarray(rgb[c, ::8, ::8]), size=9), (W, H), interpolation=cv2.INTER_LINEAR)
+                   for c in range(C)])
+    bgl = np.maximum(finish.luminance(bg), 1e-9)
+    sig = max(finish.lower_half_sigma(finish.sample(lum - finish.luminance(bg))), 1e-9)
+    floor = 3.0 * sig / bgl                                          # the regulariser per unit of sky
+    sig_l = np.maximum(g(lum) - bgl, 0.0) + 3.0 * sig
+    # each channel's detail finer than G (``e``: the channel less its share of the luminance - colour noise, and the stack's
+    # chromatic PSF, a red channel broader than the green) goes with the light that stays where it is: scaled by the change of
+    # the smoothed light above the sky (the same regulariser; 1 where nothing changed, so the sky's colour noise is the data's).
+    # Kept as it was, a star the deconvolution drew in to a few pixels left that detail on its old footprint - a red ring round
+    # a green or negative core (Sh2-157's soft edge-of-field cluster stars 2026-12-11, FWHM 5-6 px drawn into 3 x 3)
+    # Only ever shrunk (t <= 1): amplified, it multiplied single pixels' colour noise where the light crosses the background map -
+    # t up to 20 round a bright knot on M 42 (173 over the frame), yellow and teal single pixels at 4 px from it (2026-12-11)
+    t = np.minimum((np.maximum(g(lum_dec) - bgl, 0.0) + 3.0 * sig) / sig_l, 1.0)
+    # the change down to the background goes in the source's colour, what a deconvolution takes below it (its undershoot
+    # beside a sharpened edge) in the background's: taken in the source's, a bright red filament's flanks lost red below the
+    # sky - teal specks along M 42's Huygens edges (2026-12-11, flank R/G 0.73 against the sky's 0.86)
+    dl = lum_dec - lum
+    d1 = np.maximum(lum_dec, np.minimum(lum, bgl)) - lum
+    d2 = dl - d1
+    # the shares normalised to a luminance of one: clamped per channel, channels on both sides of their background summed past it
+    raw = np.stack([np.maximum(g(rgb[c]) - bg[c], 0.0) + floor * bg[c] for c in range(C)])
+    shares = raw / np.maximum(finish.luminance(raw), 1e-12)
+    out = []
+    for c in range(C):
+        e = rgb[c] - bg[c] - shares[c] * (lum - bgl)
+        out.append(rgb[c] + shares[c] * d1 + (bg[c] / bgl) * d2 + e * (t - 1.0))
+    out = np.stack(out).astype(np.float32)
+    out, _ = clip_preserving_colour(np.maximum(out, 0.0))
+    return np.asarray(out, np.float32)
+
+
+def clipped_mask(img: np.ndarray, fwhm: float) -> np.ndarray:
+    """The pixels clipped in ``img`` (C, H, W): at CONSERVE_SATURATED and above, and the flat tops of stars clipped below it.
+    A stack of nights normalised to one another clips each star where its nights' scaled sensor limits put it, not at 1.0
+    (M 81 four nights 2026-12-11: plateaus at 0.70-0.76 beside others at 1.0 - read as unsaturated, GraXpert's 2:1 bar of one
+    of them was kept and finished as a spiked blotch).  The signature of a clip is a top a PSF cannot have: an unsaturated
+    star has at most the four pixels round its centre within 3 % of its peak, a clipped one a flat disc as wide as the PSF's
+    half maximum and more (CONSERVE_FLAT), with a PSF's edge round it (CONSERVE_FLAT_EDGE: a galaxy's bulge is flat at its
+    top too, and falls over tens of pixels), measured only where the noise is under 1 % of the star (CONSERVE_FLAT_SNR)."""
+    from scipy import ndimage as ndi
+    lum = np.asarray(img, np.float32).max(0)
+    out = lum >= CONSERVE_SATURATED
+    sig = max(finish.lower_half_sigma(finish.sample(lum - cv2.medianBlur(np.ascontiguousarray(lum), 5))), 1e-9)
+    win = conserve_window(fwhm)
+    mx = ndi.maximum_filter(lum, size=win)
+    top = (lum >= CONSERVE_FLAT * mx) & (mx - ndi.minimum_filter(lum, size=3 * win) > CONSERVE_FLAT_SNR * sig)
+    lab, n = ndi.label(top)
+    if not n:
+        return out
+    sizes = np.bincount(lab.ravel(), minlength=n + 1)
+    H, W = lum.shape
+    for k, sl in enumerate(ndi.find_objects(lab), 1):
+        if sl is None or sizes[k] < np.pi * (0.5 * fwhm) ** 2:
+            continue
+        y0, y1 = max(0, sl[0].start - 3 * win), min(H, sl[0].stop + 3 * win)
+        x0, x1 = max(0, sl[1].start - 3 * win), min(W, sl[1].stop + 3 * win)
+        comp = lab[y0:y1, x0:x1] == k
+        d = ndi.distance_transform_edt(~comp)
+        ring = (d > fwhm) & (d <= fwhm + 1.5)
+        w = lum[y0:y1, x0:x1]
+        if ring.any() and float(np.median(w[ring])) < CONSERVE_FLAT_EDGE * float(w[comp].mean()):
+            out[y0:y1, x0:x1] |= comp
+    return out
+
+
+def keep_clipped(out: np.ndarray, ref: np.ndarray, clipped: np.ndarray, win: int) -> tuple[np.ndarray, int]:
+    """``ref`` kept on the ``clipped`` pixels and out to ``win`` px from them, fading to the deconvolution's ``out`` over ``win``
+    more: a clipped pixel carries nothing a deconvolution can invert (the saturation mask of a likelihood deconvolution,
+    Snyder, Hammoud & White 1993), and next to one the PSF's light is cut.  Returns (image, pixels kept whole)."""
+    from scipy import ndimage as ndi
+    if not clipped.any():
+        return out, 0
+    dist = ndi.distance_transform_edt(~clipped)
+    wf = np.clip((2.0 * win - dist) / win, 0.0, 1.0).astype(np.float32)
+    return (wf * ref + (1.0 - wf) * out).astype(np.float32), int((wf >= 1.0).sum())
+
+
+def conserve_window(fwhm: float) -> int:
+    """The star pass' window (px): twice the FWHM, odd, at least 3."""
+    return max(3, int(round(2 * fwhm)) | 1)
 
 
 def conserve_star_light(out: np.ndarray, ref: np.ndarray, fwhm: float) -> tuple[np.ndarray, dict]:
@@ -1076,61 +1351,200 @@ def conserve_star_light(out: np.ndarray, ref: np.ndarray, fwhm: float) -> tuple[
     o = np.asarray(out, np.float32).copy()
     r_ = np.asarray(ref, np.float32)
     lum = finish.luminance(r_)
-    bg = ndi.median_filter(lum[::8, ::8], size=9)
-    bg = cv2.resize(bg, (W, H), interpolation=cv2.INTER_LINEAR)
+    # the background: a robust plane first, then the 9-cell median of what is left - the median's reflected border on a
+    # gradient is biased by half the window's rise (a 0.12 ramp: +13 sigma along two edges, read as a row of stars)
+    # (the plane in full-resolution coordinates: resizing the 8x samples shifts them by 3.5 px, a bias on a ramp)
+    small = lum[::8, ::8]
+    sy, sx = (8.0 * np.mgrid[:small.shape[0], :small.shape[1]]).astype(np.float32)
+    tilt = _annulus_plane(small, np.ones(small.shape, bool), sy, sx)
+    a, bx = float(tilt[0, 0]), float(tilt[0, 1] - tilt[0, 0]) / 8.0 if small.shape[1] > 1 else 0.0
+    by = float(tilt[1, 0] - tilt[0, 0]) / 8.0 if small.shape[0] > 1 else 0.0
+    plane = (a + bx * np.arange(W, dtype=np.float32)[None, :] + by * np.arange(H, dtype=np.float32)[:, None]).astype(np.float32)
+    bg = cv2.resize(ndi.median_filter(small - tilt, size=9), (W, H), interpolation=cv2.INTER_LINEAR) + plane
     res = lum - bg
     sigma = max(finish.lower_half_sigma(finish.sample(res)), 1e-9)
+    # the noise where each star sits (local_noise_map): on a galaxy's bulge the photon noise is several times the sky's, and with the
+    # sky's sigma its noise peaks were taken for stars and their light "conserved" into flat polygons (M 81 unlicensed 2026-12-11)
+    smap = np.maximum(local_noise_map(lum), np.float32(sigma))
     sm = cv2.GaussianBlur(res, (0, 0), 1.0)
-    win = max(3, int(round(2 * fwhm)) | 1)
-    peaks = (sm == ndi.maximum_filter(sm, size=win)) & (sm > CONSERVE_NSIG * sigma)
+    win = conserve_window(fwhm)
+    peaks = (sm == ndi.maximum_filter(sm, size=win)) & (sm > CONSERVE_NSIG * smap)
     pys, pxs = np.nonzero(peaks)
+    # one star per saturated plateau: its flat top has several peaks on the smoothed residual (M 42: two 6 px apart, each
+    # kept as a star of its own - a double core cut by a dark line where their regions met)
+    # A saturated area that is not a disc, or too large for a star's region to hold its wing, is not a star's plateau: M 42's
+    # nebula core (6246 px, 60 px from its centroid, fill 0.55) - its peaks were taken for saturated stars and every star beside
+    # it took its pixels into its region, each rebuilt as a disc round the core (2026-12-11).  Its pixels stay GraXpert's.
+    clip = clipped_mask(r_, fwhm)                            # the reference's clipped pixels
+    plate, n_plate = ndi.label(clip)
+    foreign = np.zeros((H, W), bool)                         # saturated pixels no star owns
+    if n_plate:
+        objs = ndi.find_objects(plate)
+        stellar = np.zeros(n_plate + 1, bool)
+        for k, sl in enumerate(objs, 1):
+            yy, xx = np.nonzero(plate[sl] == k)
+            rmax = float(np.hypot(yy - yy.mean(), xx - xx.mean()).max()) + 0.5          # + half a pixel: the pixels' own extent
+            # (within a few FWHM the PSF decides the shape: M 42's companion merged into a saturated star's halo, 41 px at
+            # fill 0.45, was refused and its exclusion zone swallowed the bright star's peak)
+            ev = np.linalg.eigvalsh(np.cov(np.c_[yy, xx].T) + np.eye(2) / 12.0) if len(yy) > 2 else np.ones(2)   # + a pixel's own
+            stellar[k] = rmax <= CONSERVE_PLATEAU_R and float(np.sqrt(ev[1] / ev[0])) <= CONSERVE_PLATEAU_ELONG and \
+                (rmax <= CONSERVE_PLATEAU_SHAPE * fwhm or len(yy) >= CONSERVE_PLATEAU_FILL * np.pi * rmax ** 2)
+        foreign = ~stellar[plate] & (plate > 0)
+    # the peaks on its edge are its structure's (the smoothed residual peaks just outside a flat top): the rebuild painted
+    # patches with straight colour edges on M 42's core wall.  Within a star window of it GraXpert's output stands
+    near_foreign = ndi.binary_dilation(foreign, iterations=win) if foreign.any() else foreign
+    if n_plate and len(pys):
+        pl = plate[pys, pxs]
+        keep_p = ~near_foreign[pys, pxs]
+        for k in np.unique(pl[(pl > 0) & keep_p]):
+            on = np.nonzero(pl == k)[0]
+            if len(on) > 1:
+                keep_p[on] = False
+                keep_p[on[np.argmax(sm[pys[on], pxs[on]])]] = True
+        pys, pxs = pys[keep_p], pxs[keep_p]
     info: dict = {"constraint": "star light conserved per channel; no dip below the star's sky", "stars": int(len(pys))}
+    if foreign.any():
+        info["saturated_areas_not_stars"] = int(len(np.unique(plate[foreign])))
     if not len(pys):
         return o, info
-    # each star's radius from its mean radial profile on the reference
+    # each star's radius from its mean radial profile on the reference: it ends where the profile falls to CONSERVE_EDGE local sigmas,
+    # or where it stops falling - a star's azimuthal profile falls until its wing ends, while the structure it sits on (a bulge, a
+    # nebula: brighter on one side) averages round it to a flat or rising profile.  Measured against the image's single sky sigma on
+    # the profile alone, a star on M 81's bulge took the bulge out to 60 px for its own and the rebuild painted it over as a polygon.
     radii = np.empty(len(pys), np.float32)
-    rr = np.arange(CONSERVE_MAX_R + 1)
+    radii_c = np.empty(len(pys), np.float32)                       # ... widened to the deconvolution's change (the regions)
+    profs: list[np.ndarray] = []
+    rr = np.arange(CONSERVE_MAX_R + CONSERVE_FALL_RINGS + 1)
+    dlum = finish.luminance(o) - lum                                  # what the deconvolution changed
+    # the segmentation the change and the sky are read on: each pixel goes to its nearest peak, and none closer to a saturated
+    # area that is no star than to the star (a 39 px region beside M 42's saturated double read the double's halo as its own
+    # change and as its sky - a sky plane five times the star's, its light negative, the star left GraXpert's donut)
+    pk_id = np.zeros((H, W), np.int32)
+    pk_id[pys, pxs] = np.arange(1, len(pys) + 1)
+    _, (iy_, ix_) = ndi.distance_transform_edt(pk_id == 0, return_indices=True)
+    near_pk = pk_id[iy_, ix_] - 1
+    del iy_, ix_
+    dist_f = ndi.distance_transform_edt(~foreign).astype(np.float32) if foreign.any() else np.full((H, W), np.inf, np.float32)
+    n_ring =np.maximum(2.0 * np.pi * np.maximum(rr, 0.5), 1.0)
     for i, (y, x) in enumerate(zip(pys, pxs)):
-        y0, y1, x0, x1 = max(0, y - CONSERVE_MAX_R), min(H, y + CONSERVE_MAX_R + 1), max(0, x - CONSERVE_MAX_R), min(W, x + CONSERVE_MAX_R + 1)
+        R_ = CONSERVE_MAX_R + CONSERVE_FALL_RINGS
+        y0, y1, x0, x1 = max(0, y - R_), min(H, y + R_ + 1), max(0, x - R_), min(W, x + R_ + 1)
         w = res[y0:y1, x0:x1]
         d = np.hypot(*np.mgrid[y0 - y:y1 - y, x0 - x:x1 - x]).astype(np.int32).ravel()
-        prof = np.bincount(d, w.ravel(), minlength=len(rr) + 2)[:len(rr)] / np.maximum(np.bincount(d, minlength=len(rr) + 2)[:len(rr)], 1)
-        below = np.nonzero(prof < CONSERVE_EDGE * sigma)[0]
-        radii[i] = float(np.clip(below[0] if len(below) else CONSERVE_MAX_R, CONSERVE_MIN_R * fwhm, CONSERVE_MAX_R))
-    # nearest star per pixel (Voronoi), within that star's radius
-    seed = np.ones((H, W), bool)
-    seed[pys, pxs] = False
-    dist, (iy, ix) = ndi.distance_transform_edt(seed, return_indices=True)
+        cnt = np.bincount(d, minlength=len(rr) + 2)[:len(rr)]
+        prof = np.bincount(d, w.ravel(), minlength=len(rr) + 2)[:len(rr)] / np.maximum(cnt, 1)
+        sl = float(smap[y, x])
+        ahead = np.array([prof[k + 1:k + 1 + CONSERVE_FALL_RINGS][cnt[k + 1:k + 1 + CONSERVE_FALL_RINGS] > 0].min()
+                          if (cnt[k + 1:k + 1 + CONSERVE_FALL_RINGS] > 0).any() else prof[k] for k in range(CONSERVE_MAX_R + 1)])
+        falling = prof[:CONSERVE_MAX_R + 1] - ahead > CONSERVE_FALL_SE * sl / np.sqrt(n_ring[:CONSERVE_MAX_R + 1])
+        end = np.nonzero((prof[:CONSERVE_MAX_R + 1] < CONSERVE_EDGE * sl) | ~falling)[0]
+        end = end[end >= 1]
+        r_i = end[0] if len(end) else CONSERVE_MAX_R
+        # ... and out past every ring the deconvolution changed: the aperture of a conservation has to hold all the light that was
+        # moved.  On a bright nebula the star's profile meets the local noise early while GraXpert flattened its wing further out -
+        # inside the region the wing was rebuilt, outside it GraXpert's flattened level stood: a disc with a step at its edge round
+        # every saturated star on M 42 (2026-12-11).  The ring medians of the change (a neighbour's own change is a few pixels of a
+        # ring), against the change far out (the window's outer rings), within their standard error (1.2533 sigma / sqrt(n),
+        # sigma of a difference of two images: sqrt 2)
+        own = ((near_pk[y0:y1, x0:x1] == i) & (dist_f[y0:y1, x0:x1] > np.hypot(*np.mgrid[y0 - y:y1 - y, x0 - x:x1 - x]))).ravel()
+        dw, dv = dlum[y0:y1, x0:x1].ravel()[own], d[own]
+        srt = np.argsort(dv, kind="stable")
+        bounds = np.searchsorted(dv[srt], np.arange(len(rr) + 1))
+        cnt_o = np.diff(bounds)
+        dmed = np.array([float(np.median(dw[srt[bounds[k]:bounds[k + 1]]])) if cnt_o[k] else 0.0 for k in range(len(rr))])
+        far = dmed[CONSERVE_MAX_R - CONSERVE_FALL_RINGS:][cnt_o[CONSERVE_MAX_R - CONSERVE_FALL_RINGS:] > 0]
+        dmed -= float(np.median(far)) if len(far) else 0.0
+        # the star's own change falls outward from it like its light (the same look-ahead test as its profile): a faint star in
+        # a bright one's halo sees that halo's change as a level across its rings, and taking it for its own made dark
+        # polygons and grey discs of the faint stars round M 42's saturated double
+        ach = np.abs(dmed)
+        se = CONSERVE_FALL_SE * 1.2533 * np.sqrt(2.0) * sl / np.sqrt(np.maximum(cnt_o, 1))
+        ahead_c = np.array([ach[k + 1:k + 1 + CONSERVE_FALL_RINGS][cnt_o[k + 1:k + 1 + CONSERVE_FALL_RINGS] > 0].min()
+                            if (cnt_o[k + 1:k + 1 + CONSERVE_FALL_RINGS] > 0).any() else ach[k] for k in range(CONSERVE_MAX_R + 1)])
+        own_change = (cnt_o[:CONSERVE_MAX_R + 1] > 0) & (ach[:CONSERVE_MAX_R + 1] - ahead_c > se[:CONSERVE_MAX_R + 1])
+        quiet = np.nonzero(~own_change[1:])[0]
+        r_c = int(quiet[0]) + 1 if len(quiet) else CONSERVE_MAX_R
+        radii[i] = float(np.clip(r_i, CONSERVE_MIN_R * fwhm, CONSERVE_MAX_R))
+        radii_c[i] = float(np.clip(max(r_i, r_c), radii[i], CONSERVE_MAX_R))
+        profs.append(prof)
+    # deblending: a peak inside a brighter star's region is a star of its own only where it stands CONSERVE_NSIG local sigmas above
+    # that star's own azimuthal profile at its distance (the prominence test of source deblending; SExtractor, Bertin & Arnouts 1996
+    # section 3.4, on the multi-threshold contrast).  A bump of a saturated star's halo taken for a neighbour got a Voronoi cell
+    # cut out of the star's region, and the rebuild left a straight-edged black wedge across the halo (M 42 2026-12-11).
+    from scipy.spatial import cKDTree
+    keep = np.ones(len(pys), bool)
+    amp = sm[pys, pxs]
+    tree = cKDTree(np.c_[pys, pxs])
+    for j in np.argsort(-amp):
+        for i in tree.query_ball_point((pys[j], pxs[j]), r=float(radii.max())):
+            if i == j or not keep[i] or amp[i] <= amp[j]:
+                continue
+            dj = float(np.hypot(pys[j] - pys[i], pxs[j] - pxs[i]))
+            if dj >= radii[i]:
+                continue
+            if amp[j] - profs[i][min(int(dj), len(profs[i]) - 1)] < CONSERVE_NSIG * float(smap[pys[j], pxs[j]]):
+                keep[j] = False
+                break
+    if not keep.all():
+        pys, pxs, radii, radii_c = pys[keep], pxs[keep], radii[keep], radii_c[keep]
+        profs = [pf for pf, k in zip(profs, keep) if k]
+        info["deblended_out"] = int((~keep).sum())
+        info["stars"] = int(len(pys))
+    radii = radii_c                                                     # the regions: as far as the deconvolution changed each star
+    # each pixel belongs to the star whose light dominates it, within that star's radius: every star's model is its own
+    # azimuthal profile above its value at its edge (the pedestal of a brighter neighbour's halo it sits in), the nearest
+    # star breaking ties.  Assigned to the nearest star (Voronoi), a faint neighbour's cell took in the bright star's halo,
+    # whose light was then rebuilt over the cell - a flat-edged grey polygon beside the star (M 42 2026-12-11)
     lab = np.full((H, W), -1, np.int32)
-    idx = np.full((H, W), -1, np.int32)
-    idx[pys, pxs] = np.arange(len(pys))
-    own = idx[iy, ix]
-    inside = dist <= radii[own]
-    lab[inside] = own[inside]
+    best = np.full((H, W), -np.inf, np.float64)
+    for i, (y, x) in enumerate(zip(pys, pxs)):
+        R = int(np.ceil(radii[i]))
+        y0, y1, x0, x1 = max(0, y - R), min(H, y + R + 1), max(0, x - R), min(W, x + R + 1)
+        dd = np.hypot(*np.mgrid[y0 - y:y1 - y, x0 - x:x1 - x])
+        pf = profs[i][:R + 2]
+        model = np.maximum(np.interp(dd, np.arange(len(pf)), pf) - pf[min(R, len(pf) - 1)], 0.0) - 1e-12 * dd
+        take = (dd <= radii[i]) & (model > best[y0:y1, x0:x1]) & ~near_foreign[y0:y1, x0:x1]
+        best[y0:y1, x0:x1][take] = model[take]
+        lab[y0:y1, x0:x1][take] = i
     o_s = np.stack([cv2.GaussianBlur(o[c], (0, 0), 1.0) for c in range(C)])
     r_s = np.stack([cv2.GaussianBlur(r_[c], (0, 0), 1.0) for c in range(C)])
-    lifted = moved = lost = blended = 0
-    ratios = []
+    # the reference as the ceiling of a rebuilt wing - where it was not clipped (on a saturated plateau it is no bound on the light)
+    ceil_r = np.where(cv2.dilate(clip.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)[None],
+                      np.float32(1.0), r_s)
+    lifted = moved = lost = capped = 0
+    wings: list[tuple] = []                                          # the saturated stars' rebuilt wings (_saturated_star)
+    ratios: list[float] = []
     for i, (y, x) in enumerate(zip(pys, pxs)):
         R = int(np.ceil(radii[i])) + 10
         y0, y1, x0, x1 = max(0, y - R), min(H, y + R + 1), max(0, x - R), min(W, x + R + 1)
         m = lab[y0:y1, x0:x1] == i
         d = np.hypot(*np.mgrid[y0 - y:y1 - y, x0 - x:x1 - x])
-        ann = (d > radii[i] + 2) & (d <= radii[i] + 8) & (lab[y0:y1, x0:x1] < 0)
+        clear = dist_f[y0:y1, x0:x1] > d                               # nearer the star than any saturated area no star owns
+        ann = (d > radii[i] + 2) & (d <= radii[i] + 8) & (lab[y0:y1, x0:x1] < 0) & clear
+        if ann.sum() < 12:
+            ann = (d > radii[i] + 2) & (d <= radii[i] + 8) & clear
         if ann.sum() < 12:
             ann = (d > radii[i] + 2) & (d <= radii[i] + 8)
         oc, rc = o[:, y0:y1, x0:x1], r_[:, y0:y1, x0:x1]
-        so = np.array([np.median(oc[c][ann]) for c in range(C)], np.float32)
-        sr = np.array([np.median(rc[c][ann]) for c in range(C)], np.float32)
-        # 1. no coherent dip below the sky that the reference does not have itself
-        floor = np.minimum(so[:, None, None], r_s[:, y0:y1, x0:x1] - sr[:, None, None] + so[:, None, None])
+        # the star's sky as a plane through its annulus, per channel (a robust least-squares plane, the local-background model of
+        # aperture photometry on a sloped background): a scalar annulus median is right for a star's total light but not for its
+        # profile - on a bulge or a nebula's edge the side towards the brighter structure sat above it, and that structure was
+        # taken for the star's own light and rebuilt as a polygon of its Voronoi cell
+        yy_, xx_ = np.mgrid[y0 - y:y1 - y, x0 - x:x1 - x].astype(np.float32)
+        so = np.stack([_annulus_plane(oc[c], ann, yy_, xx_, True) for c in range(C)])
+        sr = np.stack([_annulus_plane(rc[c], ann, yy_, xx_, True) for c in range(C)])
+        # 1. no coherent dip below the sky that the reference does not have itself: lifted to within 3 sigma of the
+        # 1 px-smoothed noise (lifted to the plane itself, the lower half of the sky's noise was cut off over the whole
+        # region - a disc 2 sigma brighter than the sky round every bright star, M 42 2026-12-11)
+        tol = CONSERVE_DIP_SIG * smap[y0:y1, x0:x1] / (2.0 * np.sqrt(np.pi))
+        floor = np.minimum(so, r_s[:, y0:y1, x0:x1] - sr + so) - tol
         lift = np.maximum(floor - o_s[:, y0:y1, x0:x1], 0.0) * m
         if lift.any():
             lifted += int((lift.max(0) > 0).sum())
             oc += lift
         # 2. the light the star had, per channel, back on its own profile
-        f_r = np.array([(rc[c][m] - sr[c]).sum() for c in range(C)])
-        f_o = np.array([(oc[c][m] - so[c]).sum() for c in range(C)])
+        f_r = np.array([(rc[c][m] - sr[c][m]).sum() for c in range(C)])
+        f_o = np.array([(oc[c][m] - so[c][m]).sum() for c in range(C)])
         if f_r.sum() <= 0:
             continue
         ratios.append(float(f_o.sum() / f_r.sum()))
@@ -1138,9 +1552,9 @@ def conserve_star_light(out: np.ndarray, ref: np.ndarray, fwhm: float) -> tuple[
         # GraXpert erased is still the reference's).  Weight 0 below CONSERVE_CORE, 1 from CONSERVE_FULL: the rebuild
         # fades in, so the sky's own noise and colour noise stay wherever the star is weak (a hard support left a grey,
         # colour-noise-free patch round Alnitak that the finishing turned into a speckled disc)
-        sig_s = sigma / (2.0 * np.sqrt(np.pi))
-        prof = finish.luminance(oc) - float(finish.luminance(so[:, None, None]).ravel()[0])
-        pr = finish.luminance(rc) - float(finish.luminance(sr[:, None, None]).ravel()[0])
+        sig_s = float(smap[y, x]) / (2.0 * np.sqrt(np.pi))           # the local noise (local_noise_map)
+        prof = finish.luminance(oc) - finish.luminance(so)
+        pr = finish.luminance(rc) - finish.luminance(sr)
         q = np.maximum(cv2.GaussianBlur(prof, (0, 0), 1.0), cv2.GaussianBlur(pr, (0, 0), 1.0)) / sig_s
         wt = np.clip((q - CONSERVE_CORE) / (CONSERVE_FULL - CONSERVE_CORE), 0.0, 1.0) * m
         if not wt.any():
@@ -1150,43 +1564,124 @@ def conserve_star_light(out: np.ndarray, ref: np.ndarray, fwhm: float) -> tuple[
         # one profile for every channel: a star is a point source with one spectrum and the optics' PSF is the same in the
         # three channels, but GraXpert sharpens each channel on its own (IC 434: blue pulled into the core 4.40 -> 5.76
         # inside 2 px and 5.26 -> 1.25 at 2-4 px, green far less - a blue core in a green halo).  The shape is GraXpert's
-        # luminance profile, blended towards the reference's own star only as far as needed to carry every channel's
-        # light below saturation (a sharpened core that would have to exceed 1.0 clips one channel before another)
+        # luminance profile; light it cannot hold below saturation is given up by every channel alike (_place_star_light)
         orig = oc.copy()
-        # two targets, one per scale: the sharp one from the pixels as they are, for where the star's own fine structure
-        # stands out of the noise (its core); the smooth one from 2 px Gaussians of the profile and of every channel, for
-        # its smooth halo - GraXpert's colour change is smooth there, and each channel's own fine-scale noise stays
-        # untouched (rebuilt from the pixels, Alnitak's halo lost its colour noise: 27.5 -> 3.9 at 25-40 px)
-        targets = []
-        for sm in (False, True):
-            g = (lambda a: cv2.GaussianBlur(a, (0, 0), 2.0)) if sm else (lambda a: a)
-            pg = np.where(wt > 0, np.maximum(g(prof), 0.0), 0.0) * wt
-            pr_ = np.where(wt > 0, np.maximum(g(pr), 0.0), 0.0) * wt
-            if pg.sum() <= 0:
-                pg = pr_
-            if pg.sum() <= 0:
-                targets = None
-                break
-            pg, pr_ = pg / pg.sum(), (pr_ / pr_.sum() if pr_.sum() > 0 else pg / pg.sum())
-            base = np.stack([orig[c] - wt * g(orig[c] - so[c]) for c in range(C)])     # the star's light taken out
-            targets.append(_place_star_light(base, so, f_r, pg, pr_, m))
-        if targets is None:
-            continue
-        (sharp, t_s), (smooth, _) = targets
-        blended += t_s > 0
-        # the sharp target where the deconvolution reshapes the star - its PSF core, out from a saturated plateau - and
-        # the smooth one beyond, by distance: judged by significance, a bright halo's own photon noise (several times the
-        # sky's) passed for structure and the halo lost its colour noise
-        sat = m & (rc.max(0) >= CONSERVE_SATURATED)
+        # the reference's star is saturated (_saturated_star): its own peak on its plateau, not a neighbour's plateau in its
+        # region, and a plateau larger than the PSF's half-maximum disc (its area's equivalent radius).  Inside it the
+        # clipping is at pixel scale, in the core the deconvolution reshapes anyway: rebuilt from the stack's profile, such a
+        # star kept the stack's size (M 42: r50/r20/r5 3/4/6 px against BlurXTerminator's 2/3/4 - and 4/6/8 against 4/6/7
+        # for a 3.7 px plateau) - it takes GraXpert's sharpened profile and is capped at saturation like the rest
+        sat_px = m & clip[y0:y1, x0:x1]
+        clipped = bool(sat_px.any()) and float(d[sat_px].min()) <= fwhm
+        if clipped:
+            sl_, _ = ndi.label(sat_px)
+            own = sl_ == sl_.flat[int(np.argmin(np.where(sl_ > 0, d, np.inf)))]
+            clipped = float(np.sqrt(own.sum() / np.pi)) > 0.5 * fwhm
+        # a projection onto a constraint the star already meets changes nothing: an unsaturated star's light kept in every
+        # channel to within the star pass' photometric tolerance (GUARD_TOL, the gate star_flux_guard applies to the same
+        # deconvolution; a dip in it is lifted above all the same).  Rebuilt anyway - one colour on one profile - M 42's nebula knots, which GraXpert
+        # had left as they were (light 1.01-1.02, peak contrast 1.00 against 1.8-13.5 for the stars it sharpened), came out
+        # as patches with straight colour edges (2026-12-11).  (A saturated star's rebuild repairs its shape: GraXpert keeps
+        # a clipped plateau's light and its polygon.)  Its shape kept too, in every channel: the share of each channel's light
+        # inside its half-maximum disc within the same tolerance - GraXpert pulled one channel into the core and spread the others with
+        # every channel's total kept, and Sh2-157's cluster stars came out red cores in cyan rings (2026-12-11)
+        if not clipped and np.all(np.abs(f_o - f_r) <= GUARD_TOL * np.abs(f_r)):
+            core_ = m & (d <= 0.5 * fwhm)                       # the half-maximum disc: half a star's light, where a reshaping shows
+            c_o = np.array([(oc[c][core_] - so[c][core_]).sum() for c in range(C)]) / np.where(f_o != 0, f_o, 1.0)
+            c_r = np.array([(rc[c][core_] - sr[c][core_]).sum() for c in range(C)]) / np.where(f_r != 0, f_r, 1.0)
+            if np.all(np.abs(c_o - c_r) <= GUARD_TOL * np.abs(c_r)):
+                continue
+        # one profile and one base, sharp where the deconvolution reshapes the star - its PSF core, out from a saturated
+        # plateau - and from 2 px Gaussians of the profile and of every channel beyond, by distance: in the halo GraXpert's
+        # colour change is smooth and each channel's own fine-scale noise stays untouched (rebuilt from the pixels,
+        # Alnitak's halo lost its colour noise: 27.5 -> 3.9 at 25-40 px); judged by significance, a bright halo's own
+        # photon noise (several times the sky's) passed for structure.  The light is placed once on the blended profile:
+        # two targets each holding the star's whole light, blended by radius, counted the core's light twice - a bright
+        # shoulder at 4-7 px round every star, a dark ring inside it (M 42 2026-12-11)
+        sat = m & clip[y0:y1, x0:x1]
         r_core = (float(d[sat].max()) if sat.any() else 0.0) + CONSERVE_CORE_FWHM * fwhm
         w_hf = np.clip((r_core + CONSERVE_CORE_FWHM * fwhm - d) / (CONSERVE_CORE_FWHM * fwhm), 0.0, 1.0)
-        oc[...] = np.minimum(w_hf * sharp + (1.0 - w_hf) * smooth, 1.0)
+        # the Gaussians over the star's own pixels only (normalised convolution, Knutsson & Westin 1993): a plain blur took a
+        # neighbour's core light across the region's edge into the halo the base gives up - its colour then left as a dip (C 31
+        # 2026-12-11: a red neighbour 17 px from a blue star, a red-only ring 4.5e-4 below the sky round it, cyan once stretched)
+        mf = m.astype(np.float32)
+        nm = cv2.GaussianBlur(mf, (0, 0), 2.0)
+        g2 = lambda a: np.where(m, cv2.GaussianBlur(np.ascontiguousarray(a * mf, np.float32), (0, 0), 2.0) / np.maximum(nm, 1e-6), 0.0)
+        scale = lambda a: w_hf * a + (1.0 - w_hf) * g2(a)
+        base = np.stack([orig[c] - wt * scale(orig[c] - so[c]) for c in range(C)])     # the star's light taken out
+        # the profile carries the light the base does not keep (where wt < 1 the base keeps that part of the star): sized
+        # to the star's whole light, the profile was scaled down by that share on placement and the halo went back dimmer
+        # than it was taken out - a dark disc round a star whose region lay on a bright nebula (M 42's core 2026-12-11)
+        kept_l = float(finish.luminance(base - so)[m].sum())
+        pg0 = np.where(wt > 0, np.maximum(scale(prof), 0.0), 0.0)
+        pr_ = np.where(wt > 0, np.maximum(scale(pr), 0.0), 0.0) * wt
+        if not (pg0 * wt).sum() > 0 and not pr_.sum() > 0:
+            continue
+
+        L_o, L_r = (float(finish.luminance(v[:, None, None])[0, 0]) for v in (f_o, f_r))
+        # the region's colour per pixel, the reference's (each channel's share of its luminance above the star's sky, over the
+        # star's own pixels; the data's colour, which no deconvolution of one channel reshaped), in the star's own colour where
+        # it is within CONSERVE_CORE sigmas (the regulariser)
+        k_reg = CONSERVE_CORE * sig_s
+        fcol = f_r / L_r if L_r > 0 else np.ones(C)
+        colour = np.stack([(g2(np.maximum(rc[c] - sr[c], 0.0)) + k_reg * fcol[c]) /
+                           (g2(np.maximum(finish.luminance(rc) - finish.luminance(sr), 0.0)) + k_reg) for c in range(C)])
+
+        def profile(k, f_r=f_r, pg0=pg0, pr_=pr_, wt=wt, w_hf=w_hf, kept_l=kept_l, sig_s=sig_s, L_o=L_o, L_r=L_r, colour=colour):
+            # the luminance from GraXpert's (k = 0) to the conserved (k = 1), always in the reference's colour
+            lum_k = L_o + k * (L_r - L_o)
+            light = f_r * (lum_k / L_r if L_r > 0 else 1.0)
+            carry = lum_k - kept_l
+            pg = _decompress_star(pg0, CONSERVE_CORE * sig_s, carry, wt, w_hf) * wt
+            if not pg.sum() > 0:                              # a star GraXpert erased takes the reference's profile
+                pg = pr_
+            # each channel on the profile in the colour the reference has at each pixel, its light the conserved light: one
+            # colour over the whole region turned a pink nebula knot round two white stars grey (Sh2-157 2026-12-11, R/G 2.7 -> 1.6)
+            pc = pg[None] * colour
+            tot = pc.sum(axis=(1, 2))
+            return light, np.where(tot[:, None, None] > 0, pc / np.where(tot > 0, tot, 1.0)[:, None, None], pg[None] / pg.sum())
+        if clipped:
+            # centred on the plateau's centroid: on a flat top the smoothed peak sits anywhere on it (a pixel off
+            # widened the plateau's radius and the star by that pixel)
+            sat_l, _ = ndi.label(sat)
+            near = np.where(sat_l > 0, d, np.inf)
+            sy, sx = np.nonzero(sat_l == sat_l.flat[int(np.argmin(near))])   # this star's own plateau
+            d_s = np.hypot(np.arange(y1 - y0)[:, None] - sy.mean(), np.arange(x1 - x0)[None, :] - sx.mean())
+            # GraXpert's own plateau round the same centre (its decision on how far the star shrinks)
+            # (its size by area, the equivalent radius less the half pixel a pixel's centre stands in from its edge: by its farthest
+            # pixel a plateau GraXpert drew as a 2:1 bar kept the stack's whole radius - M 81 2026-12-11)
+            r_ref = float(d_s[sy, sx].max())
+            gsat = m & (orig.max(0) >= CONSERVE_FLAT * float(rc.max(0)[sy, sx].min())) & (d_s <= r_ref)   # at this star's own clip
+            r_g = max(float(np.sqrt(gsat.sum() / np.pi)) - 0.5, 0.0) if gsat.any() else 0.0
+            target, wing = _saturated_star(base, orig, rc - sr, m, wt, d_s, r_ref, min(r_g, r_ref), ceil_r[:, y0:y1, x0:x1],
+                                           np.clip((d_s - r_ref) / fwhm, 0.0, 1.0))
+            t_s = 0.0
+            wings.append((y0, y1, x0, x1, np.minimum(so + wing, ceil_r[:, y0:y1, x0:x1]), d_s <= radii[i]))
+        else:
+            target, t_s = _place_star_light(base, so, profile, m, int(sat_px.sum()))
+        capped += t_s > 0
+        oc[...] = np.minimum(target, 1.0)
         moved += 1
+    # a saturated star's wing over its whole disc, not only over its own region: GraXpert flattened the wing everywhere, and in a
+    # neighbour's region the neighbour's rebuild took it for sky - a straight-edged dark notch cut into the saturated star's halo
+    # where the neighbour's region began (M 42's double south of the Trapezium 2026-12-11).  Only ever added, never above the
+    # (1 px-smoothed) reference and never over a saturated area no star owns
+    for y0, y1, x0, x1, floor, disc in wings:
+        ow = o[:, y0:y1, x0:x1]
+        put = disc & ~near_foreign[y0:y1, x0:x1]
+        ow[...] = np.where(put, np.minimum(np.maximum(ow, floor), 1.0), ow)
+    # a saturated area that is not a star's plateau keeps the reference's pixels: clipped pixels carry nothing a deconvolution
+    # can invert (the saturation mask of a likelihood deconvolution, Snyder, Hammoud & White 1993), and GraXpert's log-space
+    # network turned the clip of each channel into its own shape - M 42's merged saturated double (elongation 2.01, refused
+    # as one star's plateau) came out a cyan polygon with a green dot beside it (2026-12-11).  Full weight out to the window
+    # the star pass keeps its hands off (near_foreign), fading to GraXpert's over one more window.
+    if foreign.any():
+        o, info["saturated_area_px_kept"] = keep_clipped(o, r_, foreign, win)
     info.update(radius_median=round(float(np.median(radii)), 1), radius_max=round(float(radii.max()), 1), sky_sigma=float(f"{sigma:.3g}"),
                 light_before_median=round(float(np.median(ratios)), 4) if ratios else None,
                 light_before_p10=round(float(np.percentile(ratios, 10)), 4) if ratios else None,
                 stars_corrected=moved, stars_restored_from_input=lost, dip_px_lifted=lifted,
-                stars_widened_below_saturation=int(blended))
+                stars_capped_at_saturation=int(capped))
     return o, info
 
 
@@ -1899,10 +2394,21 @@ class Restorer:
         for i, kind in enumerate(GRAXPERT_DECONV[region]):
             t0 = time.time()
             try:
-                src, dst = self._file(self.arr, f"gxdc_{kind}_in.fits"), self._out(f"gxdc_{kind}_out.fits")
+                # the luminance deconvolved, the colour the data's (deconvolve_luminance): GraXpert runs each channel through its own
+                # log transform and network, and its channels came out shaped apart - red cores in cyan rings, olive and green
+                # rims, a cyan polygon on a saturated double (Sh2-157, M 42 2026-12-11)
+                before = self.arr
+                lum0 = finish.luminance(before)
+                src, dst = self._file(lum0, f"gxdc_{kind}_in.fits"), self._out(f"gxdc_{kind}_out.fits")
                 meta = tools.graxpert.deconvolve(src, dst, kind=kind, strength=d, psfsize=fwhm, gpu=self.gpu, progress=s.sub, checkpoint=s.checkpoint)
-                before, self.arr = self.arr, _sanitize(fitsio.read_rgb(dst)[0])
+                self.arr = deconvolve_luminance(before, lum0, fitsio.read_rgb(dst)[0][0])
                 extra = {}
+                if kind == "obj":
+                    # the objects model works in log space too: on and next to clipped pixels it drew polygons round saturated plateaus
+                    # and rings into the stars beside them (M 42 2026-12-11: a green-ringed companion 14 px from a saturated star,
+                    # which the star pass then took as its reference).  There the input stands (keep_clipped)
+                    self.arr, n_kept = keep_clipped(self.arr, before, clipped_mask(before, fwhm), conserve_window(fwhm))
+                    extra["clipped_px_kept"] = n_kept
                 if kind == "stellar":                                  # its log-space residual does not conserve a star's light (conserve_star_light)
                     self.arr, extra["star_light"] = conserve_star_light(self.arr, before, fwhm)
                 s.add("deconvolution", f"graxpert deconvolution ({'objects' if kind == 'obj' else 'stars'})", seconds=time.time() - t0, region=region, strength=round(d, 3),

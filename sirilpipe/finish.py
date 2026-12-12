@@ -154,6 +154,29 @@ WING_END_ABOVE_SKY = 1e-4    # a profile whose outer rings stand more than this 
 WING_SYMMETRY = 0.5          # quadrant medians may differ by this fraction of the wing (or 3e-4, the sky texture) before the profile stops
 
 
+WING_MAX_SLOPE = -1.0        # the log-log slope a wing must fall at least as steeply as (the r^-1 the tail continuation already assumes)
+
+
+def wing_log_slope(used: list[int], model: np.ndarray) -> float | None:
+    """Log-log slope of the wing model (brightest channel) over its first decade: the rings from the first out to where it falls
+    below a tenth of its peak (beyond, the model approaches the level it was referred to and its logarithm says nothing about the
+    shape).  Least squares over those rings; a wing that falls a decade within fewer than four rings is steeper than any test needs
+    (the two-point slope).  None when the model has no positive ring."""
+    if not len(used) or model.size == 0:
+        return None
+    rc = np.asarray(used, np.float64) + WING_RING / 2
+    y = model.max(0).astype(np.float64)
+    if not (y > 0).any():
+        return None
+    top = float(y.max())
+    k0 = int(np.argmax(y))
+    below = np.nonzero(y[k0:] < 0.1 * top)[0]
+    k1 = k0 + (int(below[0]) if len(below) else len(y) - k0)
+    if k1 - k0 < 4:
+        return float(np.log(0.1) / np.log(rc[min(k1, len(rc) - 1)] / rc[k0])) if k1 < len(rc) and k1 > k0 else None
+    return float(np.polyfit(np.log(rc[k0:k1]), np.log(np.maximum(y[k0:k1], 1e-12)), 1)[0])
+
+
 def _ring_profile(win: np.ndarray, rr: np.ndarray, quad: np.ndarray, ok: np.ndarray, sky0: np.ndarray, rmax: int):
     """Azimuthal median profile of the layer ``win`` (3, h, w) around the window centre, in rings of ``WING_RING`` px, followed
     outward while it falls and stays circularly symmetric.  Returns ``(ring_start_radii, profile (3, n))``."""
@@ -184,6 +207,13 @@ def _ring_profile(win: np.ndarray, rr: np.ndarray, quad: np.ndarray, ok: np.ndar
     if float((ref - sky0).max()) > WING_END_ABOVE_SKY:       # the profile never reached the sky (it ends on a nebula): that glow is not wing, subtract nothing
         return [], np.zeros((3, 0), np.float32)
     model = np.clip(p - ref[:, None], 0, None)
+    # a PSF's scattered-light aureole falls at least as r^-1 (King 1971; Racine 1996: r^-2 .. r^-3 beyond the seeing core; iota Ori's
+    # wing in StarNet's starless, M 42: 1.6e-3 at 30 px to 2e-4 at 140 px, r^-1.35).  A profile that falls slower is the glow of
+    # the nebula the star sits in: C 31 2026-12-11, a star 50 px from AE Aur "followed" 1.2e-3 -> 0.8e-3 over 10-76 px (r^-0.23)
+    # out to 406 px, and its subtraction carved the black hole round AE Aur that the unlicensed chain exported
+    slope = wing_log_slope(used, model)
+    if slope is None or slope > WING_MAX_SLOPE:
+        return [], np.zeros((3, 0), np.float32)
     # a profile that stopped on an asymmetry still has a wing left at its last ring: continue it as the power law of its last
     # rings (log-log slope, wings fall at least as r^-1) down to nothing, so no plateau is left inside the disc
     r_end = used[-1] + WING_RING / 2

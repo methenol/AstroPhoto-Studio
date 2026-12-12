@@ -439,7 +439,10 @@ def test_conserve_star_light_restores_graxperts_lost_light_and_lifts_its_dips():
 
     for y, x, a in stars:
         k = flux(fixed, y, x) / flux(ref, y, x)
-        assert np.all(np.abs(k - 1) < 0.03), (y, x, k)                       # the light, per channel (the colour)
+        if fixed[:, y - 3:y + 4, x - 3:x + 4].max() < 0.999:
+            assert np.all(np.abs(k - 1) < 0.03), (y, x, k)                   # the light, per channel (the colour)
+        else:                                                                # more than the sharp profile holds below 1.0:
+            assert np.all(k < 1) and np.ptp(k) < 0.03, (y, x, k)             # given up by every channel alike (BXT: 0.43 kept)
         assert flux(out, y, x)[2] / flux(ref, y, x)[2] < 0.6                 # (what GraXpert delivered)
         assert fixed[1, y, x] > ref[1, y, x]                                 # GraXpert's sharper core stays sharper
         r = np.hypot(yy - y, xx - x)
@@ -486,3 +489,383 @@ def test_keep_trail_repairs_keeps_trails_and_refuses_filled_filaments():
     assert np.allclose(out[:, trail], base[:, trail], atol=1e-6)                  # the trail stays removed
     nothing, info0 = post.keep_trail_repairs(before, before)
     assert info0["regions"] == 0 and np.array_equal(nothing, before)
+
+
+def test_conserve_star_light_on_a_sloped_sky_paints_no_polygons():
+    """M 81 2026-12-11: the sky under each star was one median, on a galaxy's gradient that put a flat patch - cut by the
+    Voronoi cells of the neighbouring stars - round every star.  The sky is a plane through each star's annulus."""
+    rng = np.random.default_rng(11)
+    H = W = 300
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    noise = 3e-4
+    sky = (0.02 + 4e-4 * xx + 2e-4 * yy).astype(np.float32)               # a steep gradient (a galaxy's flank)
+    ref = np.repeat(sky[None], 3, 0)
+    out = ref.copy()
+    for y, x, a in ((80, 80, 0.1), (90, 110, 0.05), (200, 150, 0.2), (220, 230, 0.08)):
+        r2 = (yy - y) ** 2 + (xx - x) ** 2
+        ref += a * np.exp(-r2 / (2 * 1.8 ** 2))[None]
+        out += 0.5 * a * (1.8 / 1.2) ** 2 * np.exp(-r2 / (2 * 1.2 ** 2))[None]
+    n = rng.normal(0, noise, (3, H, W)).astype(np.float32)
+    ref += n
+    out += n
+    fixed, info = post.conserve_star_light(out, ref, fwhm=1.8 * 2.355)
+    assert info["stars_corrected"] == 4
+    for y, x, _ in ((80, 80, 0), (90, 110, 0), (200, 150, 0), (220, 230, 0)):
+        r = np.hypot(yy - y, xx - x)
+        ann = (r > 8) & (r < 25)
+        assert abs(float((fixed[1] - out[1])[ann].mean())) < 0.5 * noise, (y, x)    # the sky round the star unchanged
+
+
+def test_conserve_star_light_rebuilds_a_saturated_star_round_and_no_larger():
+    """M 42 2026-12-11: GraXpert keeps 0.1 of a saturated star's light; spreading the rest back made black wedges (bumps
+    of its halo taken for neighbours) and a disc wider than the stack's star.  The star is the reference's own profile
+    moved inward to GraXpert's plateau (BlurXTerminator's rendering): round, smaller than the stack's, never fainter
+    than GraXpert's, its wing nowhere above the reference's."""
+    rng = np.random.default_rng(13)
+    H = W = 240
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    noise = 3e-4
+    r = np.hypot(yy - 120, xx - 120)
+    ref_star = np.minimum(3.0 * np.exp(-r ** 2 / (2 * 3.0 ** 2)) + 0.02 / (1 + (r / 4.0) ** 2.5), 1.0)
+    bumps = sum(0.004 * np.exp(-((yy - 120 - 14 * np.sin(t)) ** 2 + (xx - 120 - 14 * np.cos(t)) ** 2) / 8.0)
+                for t in (0.3, 2.0, 4.1))                                     # halo texture, not stars
+    ref = np.stack([0.03 + ref_star * k + bumps for k in (1.0, 0.9, 0.8)]).astype(np.float32)
+    gx_star = np.minimum(0.8 * np.exp(-r ** 2 / (2 * 1.5 ** 2)), 1.0)
+    out = np.stack([0.03 + gx_star * k + 0.3 * bumps for k in (1.0, 0.9, 0.8)]).astype(np.float32)
+    n = rng.normal(0, noise, (3, H, W)).astype(np.float32)
+    ref = np.minimum(ref + n, 1.0)
+    out += n
+    fixed, info = post.conserve_star_light(out, ref, fwhm=2.355 * 2.0)
+    assert fixed.max() <= 1.0
+    half = lambda img: float(r[img[0] - 0.03 >= 0.5 * float(img[0].max() - 0.03)].max())
+    assert half(fixed) < half(ref)                                               # smaller than the stack's star
+    assert np.all(fixed[:, 120, 120] >= out[:, 120, 120] - 1e-6)                 # never fainter than GraXpert's
+    core = r <= 6
+    assert float((fixed[1] - 0.03)[core].sum()) > 1.1 * float((out[1] - 0.03)[core].sum())   # the core's lost light back
+    sm = cv2.GaussianBlur(fixed[1], (0, 0), 1.0)
+    for lo in (6, 9, 12, 16, 20):                                                 # round: no wedge, no notch below the sky
+        ring = (r >= lo) & (r < lo + 2)
+        assert sm[ring].min() > 0.03 - 4 * noise, lo
+        assert float(np.percentile(fixed[1][ring], 90) - np.percentile(fixed[1][ring], 10)) < \
+            float(np.percentile(ref[1][ring], 90) - np.percentile(ref[1][ring], 10)) + 6 * noise, lo
+        assert float(np.median(fixed[1][ring])) <= float(np.median(ref[1][ring])) + 3 * noise, lo   # wing never raised
+
+
+def test_conserve_star_light_keeps_a_companion_of_a_saturated_star_sharp():
+    """M 42 2026-12-11: a companion 15 px from a saturated star took the stack's broad star (the saturated core in its
+    window read as "the profile exceeds 1.0"), and the saturated star's ring means took in the companion and spread it
+    inward as a flat disc."""
+    rng = np.random.default_rng(17)
+    H = W = 240
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    noise = 3e-4
+    r1, r2 = np.hypot(yy - 120, xx - 120), np.hypot(yy - 105, xx - 124)
+    ref = 0.03 + np.minimum(3.0 * np.exp(-r1 ** 2 / (2 * 3.0 ** 2)), 1.0) + 0.06 * np.exp(-r2 ** 2 / (2 * 3.0 ** 2))
+    out = 0.03 + np.minimum(1.5 * np.exp(-r1 ** 2 / (2 * 1.4 ** 2)), 1.0) + 0.05 * np.exp(-r2 ** 2 / (2 * 1.0 ** 2))
+    ref = np.minimum(np.repeat(ref[None], 3, 0) + rng.normal(0, noise, (3, H, W)), 1.0).astype(np.float32)
+    out = (np.repeat(out[None], 3, 0) + rng.normal(0, noise, (3, H, W))).astype(np.float32)
+    fixed, info = post.conserve_star_light(out, ref, fwhm=2.355 * 3.0)
+    assert fixed.max() <= 1.0
+
+    def hwhm(img, d):                                                           # half width at half maximum inside 7 px
+        win = d <= 7
+        v = img[1] - float(np.median(img[1][(d > 5) & win]))
+        pk = float(v[d <= 1].max())
+        return float(d[win & (v >= 0.5 * pk)].max())
+
+    assert hwhm(fixed, r2) <= 1.3 * hwhm(out, r2) < hwhm(ref, r2)                 # the companion stays GraXpert's sharp star
+    ring = (r1 > 10) & (r1 < 14) & (r2 > 6)
+    assert float(np.median(fixed[1][ring])) <= float(np.median(ref[1][ring])) + 3 * noise   # no shelf at the companion's radius
+
+
+def test_conserve_star_light_leaves_no_coloured_ring_round_a_neighbour_in_a_bright_stars_halo():
+    """C 31 2026-12-11: a red star 17 px from a bright blue one lay in the blue star's region; the 2 px Gaussian of the
+    halo the base gives up took the red core across the region's edge, and the red channel was left 4.5e-4 below the sky in
+    a ring round the red star (cyan once stretched)."""
+    rng = np.random.default_rng(23)
+    H = W = 240
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    noise = 3e-5
+    r1, r2 = np.hypot(yy - 120, xx - 120), np.hypot(yy - 130, xx - 134)
+    blue, red = np.array([0.7, 0.9, 1.0])[:, None, None], np.array([1.0, 0.75, 0.7])[:, None, None]
+    wing = lambda r, a, s: a * np.exp(-r ** 2 / (2 * s ** 2)) + 0.03 * a / (1 + (r / 3.0) ** 2.2)
+    ref = 0.005 + blue * wing(r1, 0.5, 2.2) + red * 0.03 * np.exp(-r2 ** 2 / (2 * 1.6 ** 2))
+    out = 0.005 + blue * wing(r1, 0.5, 1.3) * 0.7 + red * 0.08 * np.exp(-r2 ** 2 / (2 * 0.8 ** 2))
+    n = rng.normal(0, noise, (3, H, W))
+    ref, out = (ref + n).astype(np.float32), (out + n).astype(np.float32)
+    fixed, info = post.conserve_star_light(out, ref, fwhm=2.355 * 1.6)
+    ring = (r2 >= 3.5) & (r2 < 6.5) & (r1 > 14)
+    for c in range(3):
+        drop = float(np.median(out[c][ring]) - np.median(fixed[c][ring]))
+        assert drop < 3 * noise, (c, drop)                                       # no channel taken below what was there
+
+
+def test_conserve_star_light_leaves_a_saturated_nebula_core_and_its_knots_alone():
+    """M 42 2026-12-11: the nebula's saturated core (an irregular area 60 px across) was taken for a saturated star and
+    every star beside it took its pixels in - rebuilt as discs round the core - and nebula knots GraXpert had left as
+    they were came out as patches with straight colour edges.  A saturated area that is not a star's disc keeps the
+    reference's clipped pixels, fading to GraXpert's round it (nothing outside the two: no disc); a peak whose light
+    GraXpert kept stays GraXpert's; a star beside them is still corrected."""
+    rng = np.random.default_rng(23)
+    H, W = 260, 300
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    noise = 3e-4
+    th = np.arctan2(yy - 130, xx - 120)
+    rad = 35 + 12 * np.sin(3 * th) + 8 * np.cos(5 * th)                       # an irregular core, not a disc
+    rr = np.hypot(yy - 130, xx - 120)
+    core = np.clip(1.6 - 1.0 * rr / rad, 0, None) + 0.4 * np.exp(-np.clip(rr - rad, 0, None) / 25.0)
+    knot = 0.05 * np.exp(-((yy - 200) ** 2 + (xx - 60) ** 2) / (2 * 6.0 ** 2))  # a nebula knot, 6 px sigma
+    rs = np.hypot(yy - 60, xx - 250)
+    neb = 0.03 + core + knot
+    ref = np.stack([np.minimum(neb * k + 0.4 * np.exp(-rs ** 2 / (2 * 2.0 ** 2)), 1.0) for k in (1.0, 0.9, 0.8)])
+    gx = np.stack([np.minimum(neb * k * 1.01 + 0.4 * np.exp(-rs ** 2 / (2 * 1.0 ** 2)), 1.0) for k in (1.0, 0.9, 0.8)])
+    n = rng.normal(0, noise, (3, H, W))
+    ref, gx = np.minimum(ref + n, 1.0).astype(np.float32), (gx + n).astype(np.float32)
+    fixed, info = post.conserve_star_light(gx, ref, fwhm=2.355 * 2.0)
+    assert info["saturated_areas_not_stars"] >= 1
+    near_core = rr < rad + 25
+    lo_, hi_ = np.minimum(ref, gx) - 1e-6, np.maximum(ref, gx) + 1e-6
+    assert np.all(((fixed >= lo_) & (fixed <= hi_))[:, near_core])               # no disc round the core: the stack's or GraXpert's
+    plateau = ref.max(0) >= post.CONSERVE_SATURATED
+    assert np.abs(fixed - ref)[:, plateau].max() < 1e-6                         # the clip is the stack's own
+    assert np.abs(fixed - gx)[:, (rr > rad + 45) & (rs > 20)].max() < 1e-6          # away from it, GraXpert's
+    near_knot = np.hypot(yy - 200, xx - 60) < 20
+    assert np.abs(fixed - gx)[:, near_knot].max() < 1e-6                        # the knot as GraXpert left it
+    ap = rs <= 8
+    assert float(fixed[1][ap].sum()) > 1.5 * float(gx[1][ap].sum() - 0.03 * 0.9 * ap.sum()) + 0.03 * 0.9 * ap.sum()   # the star is corrected
+
+
+def test_conserve_star_light_gives_a_core_saturated_star_a_white_core_no_wider_than_the_stacks():
+    """M 42 2026-12-11: a star whose clip covered 10 px - inside the PSF's half-maximum disc - was rebuilt from the
+    stack's profile and kept the stack's size; capped until no pixel reached 1.0 it became a 1-2 px dot.  It takes
+    GraXpert's sharp profile, its light filling a saturated core no larger than the stack's own."""
+    rng = np.random.default_rng(29)
+    H = W = 160
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    r = np.hypot(yy - 80, xx - 80)
+    noise = 3e-4
+    ref = np.stack([0.05 + np.minimum(1.05 * k * np.exp(-r ** 2 / (2 * 2.0 ** 2)), 1.0) for k in (0.6, 0.55, 1.0)])
+    gx = np.stack([0.05 + np.minimum(0.9 * k * np.exp(-r ** 2 / (2 * 0.8 ** 2)), 1.0) for k in (0.6, 0.55, 1.0)])
+    n = rng.normal(0, noise, (3, H, W))
+    ref, gx = np.minimum(ref + n, 1.0).astype(np.float32), (gx + n).astype(np.float32)
+    n_sat = int((ref.max(0) >= post.CONSERVE_SATURATED).sum())
+    assert 0 < np.sqrt(n_sat / np.pi) <= 2.355 * 2.0 / 2                       # clipped inside the half-maximum disc
+    fixed, info = post.conserve_star_light(gx, ref, fwhm=2.355 * 2.0)
+    assert fixed.max() <= 1.0
+    assert 1 <= int((fixed.max(0) >= 1.0 - 1e-6).sum()) <= n_sat                # a saturated core, no wider than the stack's
+    half = lambda img: float(r[img[2] - 0.05 >= 0.5 * float(img[2].max() - 0.05)].max())
+    assert half(fixed) < half(ref)                                              # sharper than the stack's star
+    assert float(fixed[1, 80, 80]) > float(gx[1, 80, 80]) + 0.1                 # its core brighter than GraXpert's
+
+
+def test_conserve_star_light_rebuilds_a_saturated_stars_wing_as_far_as_graxpert_flattened_it():
+    """M 42 2026-12-11: on the bright nebula a saturated star's profile met the local noise at 12 px while GraXpert had
+    flattened its wing out to 20 - rebuilt inside, GraXpert's flat level outside: a disc with a step at its edge.  The
+    star's region holds everything the deconvolution changed of it (the aperture of a conservation)."""
+    rng = np.random.default_rng(31)
+    H = W = 200
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    r = np.hypot(yy - 100, xx - 100)
+    noise = 4e-3                                                                  # a bright nebula's photon noise
+    wing = lambda rad: 0.02 / (1 + (rad / 6.0) ** 2.5)
+    neb = 0.15
+    star = np.minimum(3.0 * np.exp(-r ** 2 / (2 * 2.5 ** 2)) + wing(r), 1.0)
+    gx_star = np.minimum(0.9 * np.exp(-r ** 2 / (2 * 1.2 ** 2)), 1.0) + wing(r) * np.clip((r - 6.0) / 16.0, 0, 1)
+    n = rng.normal(0, noise, (3, H, W))
+    ref = np.minimum(np.stack([neb + star * k for k in (1.0, 0.95, 0.9)]) + n, 1.0).astype(np.float32)
+    gx = (np.stack([neb + gx_star * k for k in (1.0, 0.95, 0.9)]) + n).astype(np.float32)
+    fixed, info = post.conserve_star_light(gx, ref, fwhm=2.355 * 2.5)
+    sm = lambda a: cv2.GaussianBlur(a[1], (0, 0), 1.5)
+    ring = (r >= 10) & (r < 13)
+    assert float(np.median((sm(fixed) - sm(gx))[ring])) > 1e-3                  # the wing rebuilt past the profile's reach
+    prof = np.array([float(np.median(sm(fixed)[(r >= q) & (r < q + 1)])) for q in range(6, 30)])
+    assert np.all(np.diff(prof) < noise / 10), np.round(prof - neb, 5)            # and falling to the sky
+
+
+def test_clipped_mask_finds_a_star_clipped_below_one_and_nothing_a_psf_or_a_bulge_draws():
+    """M 81 four nights 2026-12-11: stars clipped at 0.70-0.76 (the nights' scaled sensor limits) beside others at 1.0 were
+    read as unsaturated.  A clip is a flat top wider than the PSF's half maximum with a PSF's edge round it; an unsaturated
+    star centred on a pixel corner (four equal pixels) and a galaxy's flat-topped bulge are not."""
+    rng = np.random.default_rng(37)
+    H = W = 200
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    s = 1.4                                                                       # FWHM 3.3 px
+    img = 0.02 + np.minimum(2.0 * np.exp(-((yy - 50) ** 2 + (xx - 50) ** 2) / (2 * s ** 2)), 0.76)   # clipped at 0.76
+    img += 0.5 * np.exp(-((yy - 50.5) ** 2 + (xx - 150.5) ** 2) / (2 * s ** 2))                  # a corner-centred star
+    img += 0.6 * np.exp(-((yy - 140) ** 2 + (xx - 100) ** 2) / (2 * 25.0 ** 2))                  # a bulge
+    img = np.repeat(img[None], 3, 0) + rng.normal(0, 2e-4, (3, H, W))
+    m = post.clipped_mask(img.astype(np.float32), fwhm=2.355 * s)
+    assert m[48:53, 48:53].sum() >= 9                                            # the clipped star's plateau
+    assert not m[45:57, 145:157].any()                                           # the unsaturated star
+    assert not m[100:180, 60:140].any()                                          # the bulge
+
+
+def test_conserve_star_light_rebuilds_a_star_clipped_below_one_round_where_graxpert_drew_a_bar():
+    """M 81 2026-12-11: a star clipped at 0.76 came out of GraXpert's stellar model a 2:1 bar, kept as it was (the star read
+    as unsaturated, and GraXpert's pixels won over the rebuild on its plateau) - a spiked blotch once finished."""
+    rng = np.random.default_rng(41)
+    H = W = 200
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    r = np.hypot(yy - 100, xx - 100)
+    s = 1.4
+    ref = 0.03 + np.minimum(3.0 * np.exp(-r ** 2 / (2 * s ** 2)), 0.76) + 0.01 / (1 + (r / 3.0) ** 2.5)
+    bar = 0.55 * np.exp(-((yy - 100) ** 2 / (2 * 0.8 ** 2) + (xx - 100) ** 2 / (2 * 2.2 ** 2)))
+    gx = 0.03 + bar + 0.004 / (1 + (r / 3.0) ** 2.5)
+    n = rng.normal(0, 2e-4, (3, H, W))
+    ref, gx = (np.repeat(ref[None], 3, 0) + n).astype(np.float32), (np.repeat(gx[None], 3, 0) + n).astype(np.float32)
+    fixed, info = post.conserve_star_light(gx, ref, fwhm=2.355 * s)
+    def elongation(img, rad=6):                                                 # flux-weighted second moments within rad px
+        w = np.clip(img[1] - 0.03, 0, None) * (r < rad)
+        cy, cx = float((w * yy).sum() / w.sum()), float((w * xx).sum() / w.sum())
+        cyy, cxx = float((w * (yy - cy) ** 2).sum() / w.sum()), float((w * (xx - cx) ** 2).sum() / w.sum())
+        cxy = float((w * (yy - cy) * (xx - cx)).sum() / w.sum())
+        ev = np.linalg.eigvalsh(np.array([[cyy, cxy], [cxy, cxx]]))
+        return float(np.sqrt(ev[1] / ev[0]))
+    assert elongation(gx) > 1.5                                                   # GraXpert's bar
+    assert elongation(fixed, 3) < 1.1                                             # round on the clipped plateau
+    assert elongation(fixed) < 0.8 * elongation(gx)                               # and less of a bar round it
+
+
+def test_conserve_star_light_rebuilds_a_star_whose_channels_graxpert_shaped_apart_with_their_light_kept():
+    """Sh2-157 2026-12-11: GraXpert pulled a white cluster star's red into its core and spread green and blue, every channel's
+    total kept - the skip for stars GraXpert left as they were let it through, a red core in a cyan ring."""
+    rng = np.random.default_rng(43)
+    H = W = 120
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    r2 = (yy - 60) ** 2 + (xx - 60) ** 2
+    g = lambda a, s: a * np.exp(-r2 / (2 * s ** 2))
+    ref = np.stack([0.07 + g(0.4, 1.5) for _ in range(3)])
+    gx = np.stack([0.07 + g(0.4 * (1.5 / 0.9) ** 2, 0.9), 0.07 + g(0.4 * (1.5 / 1.8) ** 2, 1.8), 0.07 + g(0.4 * (1.5 / 1.8) ** 2, 1.8)])
+    n = rng.normal(0, 5e-5, (3, H, W))
+    ref, gx = (ref + n).astype(np.float32), (gx + n).astype(np.float32)
+    fixed, info = post.conserve_star_light(gx, ref, fwhm=2.355 * 1.5)
+    core = r2 <= 1
+    ratio = lambda img: float((img[0][core] - 0.07).sum() / (img[1][core] - 0.07).sum())
+    assert ratio(gx) > 2.0                                                        # GraXpert's red core
+    assert abs(ratio(fixed) - 1.0) < 0.1                                          # white again
+
+
+def test_deconvolve_luminance_sharpens_the_luminance_and_keeps_the_datas_colour():
+    """GraXpert on RGB shaped each channel apart (Sh2-157 2026-12-11: red cores in cyan rings).  The luminance is
+    deconvolved and goes back into each channel in its local share: the result's luminance is the deconvolved one, a star
+    keeps its colour at every radius."""
+    from sirilpipe import finish
+    H = W = 80
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    r2 = (yy - 40) ** 2 + (xx - 40) ** 2
+    col = np.array([1.0, 0.7, 0.4], np.float32)[:, None, None]
+    rgb = (0.05 + col * 0.3 * np.exp(-r2 / (2 * 2.0 ** 2))).astype(np.float32)
+    lum = finish.luminance(rgb)
+    sky = float(finish.luminance(np.full((3, 1, 1), 0.05, np.float32))[0, 0])
+    lum_dec = (sky + (lum - sky).sum() / (2 * np.pi * 1.2 ** 2) * np.exp(-r2 / (2 * 1.2 ** 2))).astype(np.float32)
+    out = post.deconvolve_luminance(rgb, lum, lum_dec)
+    assert np.abs(finish.luminance(out) - lum_dec).max() < 2e-3                  # the deconvolved luminance
+    for rad in (0, 1, 2):                                                         # the star's colour at every radius
+        v = out[:, 40, 40 + rad] - 0.05
+        assert abs(float(v[0] / v[1]) - 1.0 / 0.7) < 0.05 and abs(float(v[2] / v[1]) - 0.4 / 0.7) < 0.05, rad
+
+
+def test_deconvolve_luminance_leaves_no_colour_on_a_drawn_in_stars_old_footprint():
+    """A soft star whose red is broader than its green (the stack's chromatic PSF at Sh2-157's field edge, FWHM 5-6 px)
+    drawn in to a compact core: the channels' detail goes with the light, so where the luminance fell to the sky the
+    pixels are the sky's colour - kept as it was it stood there as a red ring round a green core."""
+    from sirilpipe import finish
+    H = W = 80
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    r2 = (yy - 40) ** 2 + (xx - 40) ** 2
+    sky = 0.05
+    star = lambda s: np.exp(-r2 / (2 * s ** 2)) / (2 * np.pi * s ** 2)
+    rgb = np.stack([sky + 2.0 * star(3.0), sky + 2.0 * star(2.2), sky + 2.0 * star(2.2)]).astype(np.float32)
+    lum = finish.luminance(rgb)
+    lum_dec = (sky + 2.0 * star(0.9)).astype(np.float32)
+    out = post.deconvolve_luminance(rgb, lum, lum_dec)
+    ring = (r2 >= 5 ** 2) & (r2 <= 8 ** 2)                                     # the old footprint, the sky in lum_dec
+    exc = [float(np.abs(out[c][ring] - sky).max()) for c in range(3)]
+    old = [float(np.abs(rgb[c][ring] - sky - (lum[ring] - sky)).max()) for c in range(3)]   # the colour detail it had there
+    assert max(exc) < 0.25 * max(old), (exc, old)
+    assert np.abs(finish.luminance(out) - lum_dec).max() < 2e-3
+    assert out.min() >= 0.0
+
+
+def test_conserve_star_light_keeps_a_nebula_knots_colour_round_the_stars_in_it():
+    """Two white stars on a compact red knot (Sh2-157 2026-12-11): the stars' regions take in the knot, and placed in one
+    colour the knot's red went into the mix - R/G 2.7 -> 1.6, a grey knot.  Each channel is placed in the region's own
+    colour: the knot stays red, the stars white, each channel's light conserved."""
+    from sirilpipe import finish
+    H = W = 96
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    rng = np.random.default_rng(5)
+    sky = 0.05
+    knot = 4e-3 * np.exp(-((yy - 48) ** 2 + (xx - 48) ** 2) / (2 * 6.0 ** 2))
+    knot_c = np.array([1.0, 0.37, 0.37], np.float32)[:, None, None] * knot
+    def stars(s):
+        return sum(f * np.exp(-((yy - y) ** 2 + (xx - x) ** 2) / (2 * s ** 2)) / (2 * np.pi * s ** 2) for y, x, f in ((46, 46, 0.3), (51, 50, 0.2)))
+    noise = rng.normal(0, 3e-5, (3, H, W)).astype(np.float32)
+    ref = (sky + knot_c + stars(1.6)[None] + noise).astype(np.float32)
+    gx = (sky + 0.8 * knot_c + 0.6 * stars(0.9)[None] + noise).astype(np.float32)     # GraXpert: stars drawn in, light lost, knot dimmed
+    out, _ = post.conserve_star_light(gx, ref, 2.78)
+    r = np.hypot(yy - 48, xx - 48)
+    ring = (r >= 7) & (r <= 11)
+    e = [float(np.median(out[c][ring] - sky)) for c in range(3)]
+    assert e[0] / e[1] > 2.2, e                                                     # the knot red (it is 2.7)
+
+
+def test_deconvolve_luminance_takes_an_undershoot_below_the_sky_in_the_skys_colour():
+    """A sharpened red filament on a blue-white nebula, the deconvolution undershooting beside it (M 42's Huygens edges
+    2026-12-11): the flanks taken below the background lost red in the filament's colour - teal specks.  Below the
+    background the change goes in the background's colour."""
+    from sirilpipe import finish
+    H = W = 80
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    rng = np.random.default_rng(1)
+    bgc = np.array([0.3, 0.35, 0.45], np.float32)[:, None, None]
+    fc = np.array([0.25, 0.08, 0.05], np.float32)[:, None, None]
+    fil = np.exp(-(xx - 40) ** 2 / (2 * 2.0 ** 2))
+    rgb = (bgc + fc * fil + rng.normal(0, 1e-3, (3, H, W))).astype(np.float32)
+    lum = finish.luminance(rgb)
+    k = float(finish.luminance(fc)[0, 0])
+    sharp = k * (np.exp(-(xx - 40) ** 2 / (2 * 0.9 ** 2)) * 2.0 / 0.9 - 0.25 * ((np.abs(xx - 40) >= 2) & (np.abs(xx - 40) <= 5)))
+    out = post.deconvolve_luminance(rgb, lum, (lum - k * fil + sharp).astype(np.float32))
+    flank = (np.abs(xx - 40) >= 3) & (np.abs(xx - 40) <= 5)
+    assert abs(float(np.median((out[0] / out[1])[flank])) / (0.3 / 0.35) - 1) < 0.02           # the sky's colour, not teal
+    assert abs(float(np.median((out[2] / out[1])[flank])) / (0.45 / 0.35) - 1) < 0.02
+
+
+def test_deconvolve_luminance_never_amplifies_a_pixels_colour_noise():
+    """A sharpened knot on a bright nebula, in a frame whose sky is dark and quiet (M 42 2026-12-11): the regulariser (three
+    of the sky's sigmas) is tiny against the nebula's photon noise, the knot's edge is where its light crosses the background
+    map, and the colour detail's scale t reached 20 there - single pixels came out yellow and teal.  The colour noise round
+    the knot is no larger than the data's."""
+    from sirilpipe import finish
+    H, W = 240, 480
+    yy, xx = np.mgrid[:H, :W].astype(np.float32)
+    rng = np.random.default_rng(7)
+    bright = xx >= 240
+    r = np.hypot(yy - 120, xx - 360)
+    neb = cv2.GaussianBlur(np.where(bright, 0.12, 0.01).astype(np.float32), (0, 0), 6.0)
+    neb = neb - 0.02 * np.exp(-r ** 2 / (2 * 10.0 ** 2)) + 0.03 * np.exp(-r ** 2 / (2 * 3.0 ** 2))   # a knot in a dark lane: below the map round it
+    col = np.array([0.9, 1.0, 1.2], np.float32)[:, None, None]
+    noise = np.where(bright, 4e-3, 1e-4).astype(np.float32)                                # photon noise on the nebula, a quiet sky
+    rgb = (col * neb[None] + noise[None] * rng.normal(0, 1, (3, H, W))).astype(np.float32)
+    lum = finish.luminance(rgb)
+    lum_dec = (lum + 0.03 * np.exp(-((r - 6.0) ** 2) / (2 * 2.0 ** 2))).astype(np.float32)  # the ring lifted across the map
+    out = post.deconvolve_luminance(rgb, lum, lum_dec)
+    ring = (r >= 3) & (r <= 14)
+    chroma = lambda a: (a[2] - a[0] * 1.2 / 0.9)[ring]                                    # colour noise: B against R in the knot's colour
+    assert np.std(chroma(out)) <= 1.1 * np.std(chroma(rgb)), (np.std(chroma(out)), np.std(chroma(rgb)))
+
+
+def test_annulus_plane_falls_back_to_the_constant_where_a_crescent_cannot_fix_the_tilt():
+    """The star's sky from a crescent of its annulus (its neighbours' regions cut away the rest) extrapolated a tilt to the
+    star, each channel its own - a cluster star rebuilt cyan-green (Sh2-157 2026-12-11).  A whole annulus still fits its plane."""
+    yy, xx = np.mgrid[-18:19, -18:19].astype(np.float32)
+    d = np.hypot(yy, xx)
+    rng = np.random.default_rng(3)
+    ann = (d > 10) & (d <= 16)
+    crescent = ann & (xx > 9)
+    img = (0.07 + rng.normal(0, 1e-4, d.shape) + 3e-4 * np.clip(xx - 12, 0, None) ** 2 / 16).astype(np.float32)  # a neighbour's wing on one side
+    c = post._annulus_plane(img, crescent, yy, xx, True)
+    assert abs(float(c[18, 18]) - float(np.median(img[crescent]))) < 1e-6                # the constant
+    ramp = (0.07 + 2e-5 * xx + rng.normal(0, 1e-5, d.shape)).astype(np.float32)        # a whole annulus on a gradient
+    p = post._annulus_plane(ramp, ann, yy, xx, True)
+    assert abs(float(p[18, 30]) - (0.07 + 2e-5 * 12)) < 1e-5

@@ -9,7 +9,7 @@ Pipeline (one ``siril-cli`` per stage; commands verified on Siril 1.4.4, see sir
 
     link light            symlinks of the selected subs only (``failed_*`` etc. never reach Siril)
     calibrate light ...   dark/flat when matched, ``-cfa``: keep the Bayer mosaic (Bayer drizzle)
-    [banding]             measured row noise > threshold: seqsplit_cfa, seqfixbanding 1 1 per Bayer plane, seqmerge_cfa (see BANDING_*)
+    [banding]             measured row noise > threshold: each Bayer plane less its sky row offsets (deband_sub, see BANDING_*)
     [merge]               several nights / exposure groups -> one sequence, one registration
     register -2pass       transforms + best reference + per-frame fwhm/wfwhm/roundness/nbstars
     unselect ...          frames our rules (frames.json "included") exclude
@@ -45,15 +45,13 @@ DRIZZLE_KERNELS = ("square", "point", "turbo", "gaussian", "lanczos2", "lanczos3
 REJECTION_CHOICES = ("auto", "compare_warp", "winsorized", "sigma", "mad", "linear", "median", "none")   # stack param ``rejection``
 REJECTIONS = {"winsorized": "w", "sigma": "s", "mad": "a", "linear": "l", "median": "m", "none": "n"}
 WEIGHTINGS = ("wfwhm", "nbstars", "noise", "nbstack", "none")                       # stack -weight= (Siril 1.4); none = no weighting
-# Banding (CMOS row noise): Siril's own tool, run on the calibrated CFA subs BEFORE registration, where the pattern still lies along the sensor rows
-# (after the 0-2 degree field rotation of an alt-az mount and the drizzle it is smeared into the stack and cannot be removed any more).  Siril docs
-# (https://siril.readthedocs.io/en/stable/Commands.html#fixbanding): "amount defines the amount of correction, between 0 and 4. sigma defines the
-# highlight protection level of the algorithm ... between 0 and 5. Values of 1 and 1 are often good enough"; `seqfixbanding` is the sequence form
-# (output prefix unband_).  Siril 1.4.4 has no -cfa option: on the raw mosaic the row medians of R/G and G/B rows are equalised (plane medians moved
-# by 40-70 % on IC 1805), so the mosaic is split into its four Bayer planes (seqsplit_cfa), each plane is de-banded, and seqmerge_cfa rebuilds the
-# mosaic (Siril docs: "applying some processing to the individual Bayer subchannels prior to demosaicing").
-BANDING_AMOUNT = 1.0
-BANDING_SIGMA = 1.0
+# Banding (CMOS row noise): measured and removed on the calibrated CFA subs BEFORE registration, where the pattern still lies along the sensor rows
+# (after the 0-2 degree field rotation of an alt-az mount and the drizzle it is smeared into the stack and cannot be removed any more), on each
+# Bayer plane on its own, as the row offsets of the plane's sky pixels common to independent column blocks (``sky_row_profile``: the row-by-row
+# median of masked background pixels, JWST NIRCam 1/f noise, Schlawin et al. 2020; HST/ACS bias striping, Grogin et al. 2011).  Siril's
+# ``fixbanding`` was the tool here until 2026-12-11: it takes every row's median, subject included, and on M 42 (a nebula filling the frame, held
+# at nearly one place on the sensor by an alt-az mount) it moved rows by up to 196 ADU along the nebula's own rows - the same correction in every
+# sub, so it stacked into a seam across the nebula (and the whole-row measure read the nebula as banding, 1.83 against 1.02 on the sky alone).
 BANDING_SIGMAS = 5.0         # a stage is only run when the measured row-banding excess is > 5 standard errors of the estimate (see row_banding_ratio)
 BANDING_SAMPLE = 8           # subs measured
 BANDING_PATTERNS = ("RGGB", "BGGR", "GRBG", "GBRG")     # seqmerge_cfa's accepted patterns
@@ -399,23 +397,124 @@ def pixel_noise(arr) -> list:
     return out
 
 
-def image_banding_ratio(arr, noise_from=None) -> dict:
+SKY_ROW_SCALE = 50.0         # rows: sigma of the Gaussian trend taken off the sky row profile (the bands are 10-40 rows tall on M 31's stack, a 15-row
+                             # median kept them as "gradient"; with the subject masked out and the background model's gradients hundreds of rows wide, this
+                             # reaches the bands only.  A running median of band-shaped profiles is bimodal and flips between the band levels)
+SKY_ROW_MIN_PX = 16          # a row's sky offset is measured in a column block when this many of the block's pixels in that row are sky
+SKY_ROW_MIN_ROWS = 0.5       # ... and the measure / correction runs when at least this fraction of the rows is measured in two blocks or more
+SKY_ROW_BLOCKS = 4           # column blocks: readout banding is common to the whole row, a nebula or a galaxy halo differs from block to block
+
+
+def sky_row_profile(pl, sky, scale: float = SKY_ROW_SCALE, sigma: float | None = None):
+    """Row banding of one plane measured on its sky pixels only (``sky``: bool mask, the subject and the stars dilated out), as the part of the row
+    profile COMMON to independent column blocks.  Per block of columns (``SKY_ROW_BLOCKS``) and row: the median of its sky pixels, less its Gaussian
+    trend over ``scale`` rows (keeps the bands, drops the gradients).  The row-by-row median of masked background pixels is the standard removal of
+    readout striping (JWST NIRCam 1/f noise: Schlawin et al. 2020, PASP 132, 1/f correction from background rows per amplifier; HST/ACS bias
+    striping, Grogin et al. 2011).  What the "sky" mask misses of a nebula filling the frame is in the row medians too: M 42 2026-12-11 read 22.7
+    as banding there, with block-to-block correlations of 0.0-0.2 (no banding: Siril's fixbanding had cut a seam across the nebula, and
+    subtracting the whole-row offsets striped it).  The block cross-products (i != j) are blind to whatever is independent between blocks (the
+    pixel noise, local nebulosity): their mean C estimates the variance of the common, row-wide signal, and the correction is its Wiener estimate
+    from the block mean, rho * mean, rho = C / var(mean) (signal over signal-plus-independent variance: 0.6-0.7 on M 31's stripes, ~0.1 on M 42's
+    nebula).  The ratio against the white-noise expectation of the block mean (block median's noise 1.2533 sigma / sqrt(n_sky)) is
+    sqrt(1 + C / E): 1.0 = no common row signal.  Returns (ratio or None, offsets per row - 0 where unmeasured, rows measured / rows)."""
+    from scipy.ndimage import gaussian_filter1d
+    pl = np.asarray(pl, dtype=np.float64)
+    H, W = pl.shape
+    if sigma is None:
+        dd = np.diff(pl, axis=1)
+        ok2 = sky[:, 1:] & sky[:, :-1]
+        if ok2.sum() < 1000:
+            return None, np.zeros(H), 0.0
+        v = dd[ok2]
+        sigma = 1.4826 * float(np.median(np.abs(v - np.median(v)))) / math.sqrt(2)
+    if sigma <= 0:
+        return None, np.zeros(H), 0.0
+    edges = np.linspace(0, W, SKY_ROW_BLOCKS + 1).astype(int)
+    hp = np.zeros((SKY_ROW_BLOCKS, H))
+    ok = np.zeros((SKY_ROW_BLOCKS, H), dtype=bool)
+    var = np.zeros((SKY_ROW_BLOCKS, H))
+    for b in range(SKY_ROW_BLOCKS):
+        s, q = sky[:, edges[b]:edges[b + 1]], pl[:, edges[b]:edges[b + 1]]
+        n = s.sum(1)
+        rows = np.nonzero(n >= SKY_ROW_MIN_PX)[0]
+        if len(rows) < 2:
+            continue
+        prof = np.array([np.median(q[y][s[y]]) for y in rows])
+        full = np.interp(np.arange(H), rows, prof)
+        hp[b, rows] = (full - gaussian_filter1d(full, scale, mode="nearest"))[rows]
+        ok[b, rows] = True
+        var[b, rows] = (1.2533 * sigma) ** 2 / n[rows]
+    k = ok.sum(0)
+    rows = np.nonzero(k >= 2)[0]
+    if len(rows) < SKY_ROW_MIN_ROWS * H:
+        return None, np.zeros(H), len(rows) / H
+    h, kk = hp[:, rows], k[rows]
+    tot = h.sum(0)
+    cross = (tot ** 2 - (h ** 2).sum(0)) / (kk * (kk - 1))   # mean of hp_i * hp_j over the block pairs of each row
+    mean = tot / kk
+    C = float(np.mean(cross))
+    E = float(np.mean(var[:, rows].sum(0) / kk ** 2))         # white-noise variance of the block mean
+    vm = float(np.mean(mean ** 2))
+    rho = min(1.0, max(0.0, C) / vm) if vm > 0 else 0.0
+    out = np.zeros(H)
+    out[rows] = rho * mean
+    return math.sqrt(max(0.0, 1.0 + C / E)), out, len(rows) / H
+
+
+def image_banding_ratio(arr, noise_from=None, sky=None) -> dict:
     """Row banding of a finished-chain image ``(3, H, W)`` or ``(H, W)``: the same measure as ``row_banding_ratio`` per channel, mean over channels.  ``noise_from``: an image
     whose pixel noise is the reference instead of the image's own (the stretched starless is measured against its noise BEFORE the denoiser: a denoiser removes the white
-    noise but keeps row-correlated structure, which inflates a ratio taken against the denoised image's own noise)."""
+    noise but keeps row-correlated structure, which inflates a ratio taken against the denoised image's own noise).  ``sky``: measure on these pixels only
+    (``sky_row_profile``); the gate's standard error then counts the rows measured."""
     planes = [arr] if arr.ndim == 2 else list(arr)
     ref = pixel_noise(noise_from) if noise_from is not None else [None] * len(planes)
-    return banding_gate([_plane_ratio(p, sigma=r) for p, r in zip(planes, ref)], planes[0].shape[0])
+    if sky is None:
+        return banding_gate([_plane_ratio(p, sigma=r) for p, r in zip(planes, ref)], planes[0].shape[0])
+    if noise_from is not None:                      # the reference noise measured on the same sky pixels
+        npl = [noise_from] if noise_from.ndim == 2 else list(noise_from)
+        ref = []
+        for q in npl:
+            dd = np.diff(np.asarray(q, dtype=np.float64), axis=1)[sky[:, 1:] & sky[:, :-1]]
+            ref.append(1.4826 * float(np.median(np.abs(dd - np.median(dd)))) / math.sqrt(2) if dd.size >= 1000 else None)
+    res = [sky_row_profile(p, sky, sigma=r) for p, r in zip(planes, ref)]
+    frac = min(r[2] for r in res)
+    return banding_gate([r[0] for r in res], max(1, int(frac * planes[0].shape[0])))
+
+
+def sky_row_offsets(arr, sky) -> list:
+    """The per-row offsets ``sky_row_profile`` measures, per channel (subtract them from every pixel of the row: a readout stripe is additive along it)."""
+    planes = [arr] if arr.ndim == 2 else list(arr)
+    return [sky_row_profile(p, sky)[1] for p in planes]
+
+
+SUB_SKY_SIGMAS = 3.0         # a Bayer plane's sky: its 2 px-smoothed pixels within this many sigmas of the sky level (structure above it masked)
+SUB_SKY_GROW = 3             # px the masked structure is grown by (a star's wing, a nebula's edge)
+
+
+def plane_sky(pl) -> np.ndarray:
+    """The sky pixels of one raw Bayer plane: the plane smoothed by a 2 px Gaussian, within SUB_SKY_SIGMAS of its sky level (the median, its
+    spread from the lower half - what is above is stars and nebula) and SUB_SKY_GROW px from anything brighter."""
+    import cv2
+    from scipy.ndimage import binary_dilation
+    s = cv2.GaussianBlur(np.asarray(pl, np.float32), (0, 0), 2.0)
+    lv = float(np.median(s))
+    sig = 1.4826 * float(np.median(lv - s[s <= lv])) if (s <= lv).any() else 0.0
+    if sig <= 0:
+        return np.ones(s.shape, bool)
+    return ~binary_dilation(s > lv + SUB_SKY_SIGMAS * sig, iterations=SUB_SKY_GROW)
+
+
+def _bayer_planes(d):
+    return [((oy, ox), d[oy::2, ox::2]) for oy in (0, 1) for ox in (0, 1)]
 
 
 def row_banding_ratio(paths: list[str], pattern: str = "RGGB") -> dict:
-    """Row banding of calibrated CFA subs, relative to the pixel noise.  Per Bayer plane: the clipped (median) row profile over the central half of
-    the columns, high-passed with a 15-row median (keeps stripes a few px apart, drops the gradient), its std divided by the white-noise expectation
-    1.2533 * sigma / sqrt(n_columns) (sigma = MAD of horizontal neighbour differences / sqrt 2; 1.2533 = the median's efficiency loss).  1.0 = no
-    row noise; the estimate's own standard error is 1 / sqrt(2 n_rows), so ``needed`` = 1 + BANDING_SIGMAS standard errors."""
-    import numpy as np
+    """Row banding of calibrated CFA subs, relative to the pixel noise, per Bayer plane: ``sky_row_profile`` on the plane's sky (``plane_sky``) -
+    the row offsets common to independent column blocks against the white-noise expectation, 1.0 = no row noise; the estimate's own standard
+    error is 1 / sqrt(2 n_rows measured), so ``needed`` = 1 + BANDING_SIGMAS standard errors.  (The whole-row measure before 2026-12-11 read
+    M 42's nebula as banding: 1.83, the sky alone 1.02; DWARF NGC 281's real banding reads 1.71 on the sky.)"""
     from astropy.io import fits
-    ratios, n_rows = [], 0
+    ratios, n_rows, frac = [], 0, 1.0
     step = max(1, len(paths) // BANDING_SAMPLE)
     for p in paths[::step][:BANDING_SAMPLE]:
         try:
@@ -425,35 +524,45 @@ def row_banding_ratio(paths: list[str], pattern: str = "RGGB") -> dict:
             continue
         if d.ndim != 2:
             continue
-        for oy in (0, 1):
-            for ox in (0, 1):
-                pl = d[oy::2, ox::2]
-                ratios.append(_plane_ratio(pl))
-                n_rows = pl.shape[0]
+        for _, pl in _bayer_planes(d):
+            r, _off, f = sky_row_profile(pl, plane_sky(pl))
+            ratios.append(r)
+            frac = min(frac, f)
+            n_rows = pl.shape[0]
     if not [r for r in ratios if r is not None]:
         return {"ratio": None, "needed": None, "banded": False}
-    g = banding_gate(ratios, n_rows)
+    g = banding_gate(ratios, max(1, int(frac * n_rows)))
     g["n_subs"] = len(ratios) // 4
     return g
 
 
-def banding_split_script(unit: Unit, seq: str) -> str:
-    """Split the calibrated mosaic sequence into its four Bayer planes: ``CFA0_<seq>_NNNNN.fit`` .. ``CFA3_`` (Siril's default names; its
-    ``-prefix=`` option crashes 1.4.4)."""
-    return "\n".join([f"cd {quote(unit.dir)}", f"seqsplit_cfa {seq}"]) + "\n"
-
-
-def banding_fix_script(unit: Unit, seq: str, amount: float = BANDING_AMOUNT, sigma: float = BANDING_SIGMA) -> str:
-    """``seqfixbanding`` on each Bayer plane (horizontal banding, the default) -> ``unband_CFA<k>_<seq>_NNNNN.fit``."""
-    lines = [f"cd {quote(unit.dir)}"]
-    lines += [f"seqfixbanding CFA{k}_{seq} {amount:g} {sigma:g}" for k in range(4)]
-    return "\n".join(lines) + "\n"
-
-
-def banding_merge_script(unit: Unit, seq: str, pattern: str) -> str:
-    """Rebuild the mosaic: ``mCFA_unband_CFA0_<seq>_NNNNN.fit`` (the plane order CFA0..3 is the pattern's reading order, as ``seqsplit_cfa`` wrote it)."""
-    planes = " ".join(f"unband_CFA{k}_{seq}" for k in range(4))
-    return "\n".join([f"cd {quote(unit.dir)}", f"seqmerge_cfa {planes} {pattern.upper()}"]) + "\n"
+def deband_sub(path: str) -> float:
+    """One calibrated CFA sub de-banded in place: each Bayer plane less its sky row offsets (``sky_row_profile`` on ``plane_sky``), written back
+    as float32 on Siril's scale (0-1) over the file itself, never through a symlink (lights-only sets link to the raw subs).  Returns the largest
+    offset removed (in the sub's units)."""
+    from astropy.io import fits
+    with fits.open(path) as h:
+        hdr = h[0].header.copy()
+        d = np.asarray(h[0].data, dtype=np.float64)
+        bitpix = int(h[0].header.get("BITPIX", -32))
+    out = d.copy()
+    big = 0.0
+    for (oy, ox), pl in _bayer_planes(d):
+        off = sky_row_profile(pl, plane_sky(pl))[1]
+        out[oy::2, ox::2] -= off[:, None]
+        big = max(big, float(np.abs(off).max()) if off.size else 0.0)
+    for k in ("BZERO", "BSCALE"):
+        hdr.remove(k, ignore_missing=True)
+    # float32 on Siril's own scale (an integer sub as Siril reads it: 0-1 of the integer range).  Rounded back to 16 bits, the offsets went:
+    # DWARF NGC 281's real banding is 0.4 ADU rms per sub - under one step, it stacks over the frames - and rounding kept 1.66 of 1.70
+    scale = float(2 ** bitpix - 1) if bitpix in (8, 16) else 1.0
+    data = (out / scale).astype(np.float32)
+    tmp = path + ".deband.tmp"
+    fits.PrimaryHDU(data=data, header=hdr).writeto(tmp, overwrite=True)
+    if os.path.islink(path):
+        os.remove(path)
+    os.replace(tmp, path)
+    return big
 
 
 # Per-frame background (``local_norm``): each calibrated sub's own gradient is removed before registration, so that every subset of the frames

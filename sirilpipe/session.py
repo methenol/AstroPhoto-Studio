@@ -507,21 +507,15 @@ class Session:
         return pat if banding and not debayer and pat in workflow.BANDING_PATTERNS else None
 
     def _band_unit(self, u: workflow.Unit, seq: str, pattern: str, progress) -> None:
-        """Row-noise removal on the calibrated CFA subs of one unit (workflow.BANDING_*): split into Bayer planes, seqfixbanding each, merge back,
-        install over ``<seq>_NNNNN.fit``.  Intermediates are deleted stage by stage (peak: 3 x the calibrated subs)."""
-        n = len(u.frames)
-        r = SirilRunner(self.process, progress=self._cb(progress), checkpoint=self.checkpoint)
-        r.run(workflow.banding_split_script(u, seq), f"banding_split_{u.index + 1}", expect=[os.path.join(u.dir, f"CFA3_{seq}_{n:05d}.fit")],
-              count_glob=os.path.relpath(os.path.join(u.dir, f"CFA3_{seq}_[0-9]*.fit"), self.process), total=n, label="Banding (splitting the Bayer planes)")
-        r.run(workflow.banding_fix_script(u, seq), f"banding_fix_{u.index + 1}", expect=[os.path.join(u.dir, f"unband_CFA3_{seq}_{n:05d}.fit")],
-              label="Banding (Siril seqfixbanding)")
-        workflow.banding_cleanup(u.dir, seq, ("CFA",))
-        r.run(workflow.banding_merge_script(u, seq, pattern), f"banding_merge_{u.index + 1}", expect=[os.path.join(u.dir, f"mCFA_unband_CFA0_{seq}_{n:05d}.fit")],
-              label="Banding (merging the Bayer planes)")
-        workflow.banding_cleanup(u.dir, seq, ("unband_CFA",))
-        if workflow.banding_install(u.dir, seq) != n:
-            raise SirilError(f"banding: {n} subs expected in {u.dir}")
-        workflow.banding_cleanup(u.dir, seq, ("mCFA_unband_CFA",))
+        """Row-noise removal on the calibrated CFA subs of one unit: each Bayer plane less its sky row offsets (``workflow.deband_sub``), in place."""
+        from concurrent.futures import ThreadPoolExecutor
+        paths = sorted(glob.glob(os.path.join(u.dir, f"{seq}_[0-9]*.fit")))
+        if not paths:
+            raise SirilError(f"banding: no calibrated subs in {u.dir}")
+        cb = self._cb(progress)                                        # also polls cancel / pause
+        with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as ex:
+            for i, _ in enumerate(ex.map(workflow.deband_sub, paths)):
+                cb(i + 1, len(paths), f"Banding (sky row offsets, {i + 1}/{len(paths)})")
 
     def _defect_map(self, seq: str, seqd, debayer: bool, progress) -> dict:
         """Warm / cold pixels found on the calibrated subs themselves (``sirilpipe.defects``) and corrected in place by Siril's
@@ -622,7 +616,7 @@ class Session:
         h.update(("|".join(f"o{int(u.dark_opt)}" for u in units)).encode())
         return {"format": SESSION_FORMAT, "frames": h.hexdigest(), "debayer": debayer,
                 "register": workflow.REGISTER_ARGS, "n": sum(len(u.frames) for u in units),
-                "banding": [workflow.BANDING_AMOUNT, workflow.BANDING_SIGMA, banding] if banding else None,
+                "banding": ["sky_rows", workflow.SKY_ROW_BLOCKS, workflow.SUB_SKY_SIGMAS, banding] if banding else None,
                 **({"frame_bkg": workflow.FRAME_BKG_DEGREE} if frame_bkg else {}),
                 **({"defect_map": [defects.Z_LIM, defects.PERSIST, defects.MAX_SKY_REPEAT]} if defect_map else {})}
 
@@ -734,8 +728,9 @@ class Session:
                  "frame_background": {"command": f"seqsubsky <{'Bayer plane' if not debayer else 'sequence'}> {workflow.FRAME_BKG_DEGREE}",
                                       "source": "Siril OSC_Preprocessing_BackgroundExtraction script"} if fbkg else None,
                  "left_out_single_subs": list(getattr(self, "dropped_subs", []) or []),
-                 "banding": {"command": f"seqfixbanding <CFA plane> {workflow.BANDING_AMOUNT:g} {workflow.BANDING_SIGMA:g}", "amount": workflow.BANDING_AMOUNT,
-                             "sigma": workflow.BANDING_SIGMA, "pattern": band, "sequence": seq, **band_info} if band else None}
+                 "banding": {"command": "sky row offsets per Bayer plane (workflow.deband_sub)", "method": "sky_rows",
+                             "source": "row-by-row median of masked background pixels common to column blocks (JWST NIRCam 1/f, Schlawin et al. 2020; "
+                                       "HST/ACS striping, Grogin et al. 2011)", "pattern": band, "sequence": seq, **band_info} if band else None}
         if len(seqd.frames) != n:
             raise SirilError(f"registration produced {len(seqd.frames)} frames for {n} subs (see {self.process}/logs)")
         write_json(st_path, state)
@@ -1260,11 +1255,26 @@ class Session:
 
     def _row_sizes(self, rows: list[dict], idx: list[int]) -> list[tuple[int, int]]:
         """Each row's own frame size (width, height): nights of different binning give frames of different sizes, and
-        the projected frame outlines (crop, coverage map, HDR group placement) must be drawn at each frame's own."""
-        by_path = {f.path: (f.width, f.height) for f in self.fs.frames}
-        by_name = {f.name: (f.width, f.height) for f in self.fs.frames}
+        the projected frame outlines (crop, coverage map, HDR group placement) must be drawn at each frame's own.  Every
+        exposure group's frames (``all_frames``): looked up in the main group only, IC 410's 30 s frames (2026-12-11) all
+        took the first frame's size - a binned 60 s one - and the 30 s group stack was placed 2008 px off the 60 s one,
+        the blend joined two different star fields (sharp blue stars beside yellow-green blobs).  A row no frame matches
+        takes the first frame's size only when every frame has that size."""
+        frames = self.fs.all_frames
+        by_path = {f.path: (f.width, f.height) for f in frames}
+        by_name = {f.name: (f.width, f.height) for f in frames}
         f0 = self.fs.first
-        return [by_path.get(rows[i].get("path")) or by_name.get(rows[i].get("name")) or (f0.width, f0.height) for i in idx]
+        one = len({(f.width, f.height) for f in frames}) == 1
+        out = []
+        for i in idx:
+            sz = by_path.get(rows[i].get("path")) or by_name.get(rows[i].get("name"))
+            if sz is None:
+                if not one:
+                    raise RuntimeError(f"frame size unknown for {rows[i].get('name')!r}: the dataset's frames differ in size "
+                                       f"(binning), so its outline cannot be drawn - rescan the dataset")
+                sz = (f0.width, f0.height)
+            out.append(sz)
+        return out
 
     def _finish_stack(self, arr: np.ndarray, hdr, sp: dict, rs: dict, rej: dict, inc: list[int], rows: list[dict],
                       medf, progress, hdr_info: dict | None = None) -> dict:

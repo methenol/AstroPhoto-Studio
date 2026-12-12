@@ -279,3 +279,21 @@ def test_object_snr_ignores_stars():
     for cy, cx in ((40, 50), (120, 300), (240, 90), (200, 200), (60, 330)):
         y[cy - 3:cy + 4, cx - 3:cx + 4] += 0.3 * np.exp(-(np.mgrid[-3:4, -3:4] ** 2).sum(0) / 3.0)
     assert finish.object_snr(y) == pytest.approx(finish.object_snr(x), rel=0.35)
+
+
+def test_subtract_star_wings_leaves_nebula_glow_round_a_star():
+    """C 31 2026-12-11: the glow of the nebula round a star (log slope -0.75) was taken for its PSF wing out to 406 px and
+    subtracted - a black hole round AE Aur.  A PSF wing falls at least as r^-1 (King 1971, Racine 1996); flatter is not
+    the star's."""
+    rng = np.random.default_rng(7)
+    h = w = 600
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    r = np.hypot(yy - 300, xx - 300)
+    glow = (0.01 / (1.0 + r / 30.0) ** 0.75).astype(np.float32)
+    starless_in = (0.02 + glow[None] + rng.normal(0, 5e-5, (3, h, w))).astype(np.float32)
+    core = np.exp(-r ** 2 / (2 * 1.5 ** 2)).astype(np.float32)
+    lin = starless_in + core[None]
+    out, info, stars_out = finish.subtract_star_wings(lin, starless_in, np.maximum(lin - starless_in, 0))
+    ring = (r > 20) & (r < 200)
+    assert abs(float((out[1] - starless_in[1])[ring].mean())) < 2e-4        # the glow stays in the starless layer
+    assert np.allclose(lin, out + stars_out, atol=1e-5)

@@ -209,15 +209,53 @@ def test_every_community_constant_has_a_source_comment():
         assert "#" in src[max(0, i - 400):i + 200], token
 
 
-def test_banding_scripts_split_fix_merge(tmp_path):
-    u = _unit(tmp_path, {"dark": "/d.fit"})
-    assert w.banding_split_script(u, "pp_light") == f"cd {u.dir}\nseqsplit_cfa pp_light\n"
-    fix = w.banding_fix_script(u, "pp_light").splitlines()
-    # Siril docs: "Values of 1 and 1 are often good enough"; one seqfixbanding per Bayer plane (1.4.4 has no -cfa)
-    assert fix[1:] == [f"seqfixbanding CFA{k}_pp_light 1 1" for k in range(4)]
-    mrg = w.banding_merge_script(u, "pp_light", "rggb").splitlines()[1]
-    assert mrg == "seqmerge_cfa unband_CFA0_pp_light unband_CFA1_pp_light unband_CFA2_pp_light unband_CFA3_pp_light RGGB"
-    assert w.BANDING_AMOUNT == 1.0 and w.BANDING_SIGMA == 1.0
+def _cfa_sub(tmp_path, name, nebula=True, bands=0.0, seed=0):
+    """A 16-bit CFA sub: sky, stars, optionally a bright nebula over rows 300-700 with filaments across the rows, optionally readout bands."""
+    import numpy as np
+    from astropy.io import fits
+    rng = np.random.default_rng(seed)
+    H, W = 1000, 800
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    img = 2000.0 + rng.normal(0, 20, (H, W))
+    if nebula:                                   # bright, structured along rows (what a whole-row median reads as banding)
+        img += 600 * np.exp(-((yy - 500) / 120) ** 2) * (1 + 0.3 * np.sin((yy + 0.6 * xx) / 7.0)) * np.exp(-((xx - 400) / 150) ** 2)
+    for _ in range(60):
+        y, x = rng.integers(10, H - 10), rng.integers(10, W - 10)
+        img += 3000 * np.exp(-((yy - y) ** 2 + (xx - x) ** 2) / (2 * 1.5 ** 2))
+    if bands:
+        img += bands * rng.normal(0, 1, H)[:, None]
+    p = tmp_path / name
+    fits.PrimaryHDU(np.clip(np.rint(img), 0, 65535).astype(np.uint16)).writeto(p)
+    return str(p), img
+
+
+def test_sub_banding_reads_the_sky_not_the_nebula_and_removes_only_banding(tmp_path):
+    """Siril's fixbanding took every row's median: on M 42 it moved rows by up to 196 ADU along the nebula and the stack got a seam
+    (2026-12-11).  The gate and the correction work on the sky rows common to the column blocks: a nebula is not banding, real bands are."""
+    import numpy as np
+    from astropy.io import fits
+    neb = [_cfa_sub(tmp_path, f"n{i}.fit", nebula=True, seed=i)[0] for i in range(4)]
+    assert w.row_banding_ratio(neb)["banded"] is False
+    whole_rows = [w._plane_ratio(fits.getdata(q).astype(np.float64)[oy::2, ox::2]) for q in neb for oy in (0, 1) for ox in (0, 1)]
+    assert w.banding_gate(whole_rows, 500)["banded"] is True                       # what the whole-row measure made of it
+    banded = [_cfa_sub(tmp_path, f"b{i}.fit", nebula=True, bands=15.0, seed=10 + i)[0] for i in range(4)]
+    assert w.row_banding_ratio(banded)["banded"] is True
+    # the correction: the bands out, the nebula's rows kept, 16-bit kept, a symlink replaced (not its target)
+    p, img = _cfa_sub(tmp_path, "raw.fit", nebula=True, bands=15.0, seed=42)
+    link = str(tmp_path / "light_00001.fit")
+    os.symlink(p, link)
+    before = fits.getdata(link).astype(np.float64)
+    w.deband_sub(link)
+    after = fits.getdata(link).astype(np.float64) * 65535.0                       # float on Siril's 0-1 scale (sub-ADU offsets kept)
+    assert fits.getdata(link).dtype.kind == "f" and fits.getdata(link).dtype.itemsize == 4 and os.path.islink(link) is False
+    assert np.array_equal(fits.getdata(p).astype(np.float64), before)              # the raw sub untouched
+    sky_rows = lambda a: np.median(a[:, 600:], axis=1)                              # columns right of the nebula: sky
+    hp = lambda v: v - np.convolve(v, np.ones(51) / 51, "same")
+    assert np.std(hp(sky_rows(after))[30:-30]) < 0.4 * np.std(hp(sky_rows(before))[30:-30])
+    # on the nebula's rows the correction is the row's offset and nothing else (the nebula's own structure untouched)
+    corr = after - before
+    neb, sky = np.median(corr[300:700, 300:500], axis=1), np.median(corr[300:700, 600:], axis=1)
+    assert np.abs(neb - sky).max() <= 1.0
 
 
 def test_frame_background_scripts_follow_the_official_siril_script(tmp_path):
@@ -264,3 +302,52 @@ def test_platesolve_script_uses_the_local_catalogue_when_given(tmp_path):
     lines = w.platesolve_script(str(tmp_path), "stack", None, catalog_lines=['set "core.catalogue_gaia_astro=/c.dat"']).splitlines()
     assert lines[2] == 'set "core.catalogue_gaia_astro=/c.dat"' and lines[3] == "platesolve -force -catalog=localgaia"
     assert "localgaia" not in w.platesolve_script(str(tmp_path), "stack", None)
+
+
+def test_sky_row_banding_measured_and_removed_beside_a_galaxy():
+    """M 31 2026-12-11: a whole-image row profile read the galaxy crossing the rows as banding (13.5; 2.4-3.5 on the sky), Siril's fixbanding
+    raised it and the stripes stayed in the export.  Measured on the sky pixels and removed as per-row offsets, the bands go and the galaxy stays."""
+    import numpy as np
+    w = __import__("sirilpipe.workflow", fromlist=["x"])
+    rng = np.random.default_rng(4)
+    H, W = 1200, 900
+    yy, xx = np.mgrid[:H, :W].astype(np.float64)
+    galaxy = 0.05 * np.exp(-(((xx - 450) / 120) ** 2 + ((yy - 600) / 140) ** 2))     # every row keeps some sky at its ends
+    bands = 6e-5 * np.sin(yy[:, 0] / 4.0) + 9e-5 * np.sign(np.sin(yy[:, 0] / 13.0))     # stripes 25-80 rows tall, ~6x a row median's noise
+    clean = 0.02 + galaxy + rng.normal(0, 4e-4, (H, W))
+    img = clean + bands[:, None]
+    sky = galaxy < 4e-5                                                              # the subject masked to 0.1 sigma
+    assert w.image_banding_ratio(img, sky=sky)["banded"]
+    assert not w.image_banding_ratio(clean, sky=sky)["banded"]
+    offs = w.sky_row_offsets(img, sky)[0]
+    fixed = img - offs[:, None]
+    assert not w.image_banding_ratio(fixed, sky=sky)["banded"]
+    core = galaxy > 0.01
+    assert np.abs((fixed - clean)[core].mean()) < 2e-5                              # the galaxy is not flattened
+    hp = lambda a: a - np.median(a)
+    row_se = 1.2533 * 4e-4 / np.sqrt(sky.sum(1).min())
+    left = np.std(hp(np.median(fixed - clean, axis=1)))
+    assert left < 1.5 * row_se and left < 0.5 * np.std(hp(bands))                  # the bands are gone, to the estimate's own noise
+
+
+def test_sky_row_banding_leaves_a_frame_filling_nebula_unstriped():
+    """M 42 2026-12-11: faint nebula fills the frame and the sky mask keeps it; its row medians read 22.7 as banding, Siril's fixbanding cut a
+    seam across the nebula and whole-row offsets striped it.  Structure that differs from column block to column block is not banding: the
+    correction is the row signal the blocks share, which here is next to nothing."""
+    import numpy as np
+    from scipy.ndimage import gaussian_filter
+    w = __import__("sirilpipe.workflow", fromlist=["x"])
+    rng = np.random.default_rng(7)
+    H, W = 1200, 900
+    neb = gaussian_filter(rng.normal(0, 1, (H, W)), 25)
+    neb = 3e-3 * neb / neb.std()                                       # ~8x the pixel noise, structure 25 px wide
+    img = 0.02 + neb + rng.normal(0, 4e-4, (H, W))
+    sky = np.ones((H, W), bool)
+    from scipy.ndimage import gaussian_filter1d
+    prof = np.median(img, axis=1)
+    rowsig = np.std(prof - gaussian_filter1d(prof, w.SKY_ROW_SCALE, mode="nearest"))
+    offs = w.sky_row_offsets(img, sky)[0]
+    assert np.std(offs) < 0.2 * rowsig                                 # whole-row offsets would subtract all of it
+    bands = rowsig * np.sign(np.sin(np.arange(H) / 13.0))            # stripes as strong as the nebula's own row signal
+    offs_b = w.sky_row_offsets(img + bands[:, None], sky)[0]
+    assert np.corrcoef(offs_b, bands)[0, 1] > 0.6                      # are still found under it

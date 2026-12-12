@@ -414,7 +414,7 @@ class StackTask(Task):
         {"name": "drizzle_kernel", "label": "Drizzle kernel", "type": "categorical", "choices": ["square", "point", "turbo", "gaussian", "lanczos2", "lanczos3"],
          "default": "square", "tune": False, "hypertune": True, "pipeline": "drizzle_kernel", "when": {"mode": ["auto", "drizzle"]}},
         {"name": "scale", "label": "Drizzle scale", "type": "categorical", "choices": [1.0, 1.5, 2.0], "default": 1.0, "tune": False, "pipeline": "scale"},
-        {"name": "pattern_correction", "label": "Row banding correction (seqfixbanding)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "pattern_correction"},
+        {"name": "pattern_correction", "label": "Row banding correction (sky row offsets)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "pattern_correction"},
         {"name": "defect_map", "label": "Warm / cold pixels from the lights (seqcosme_cfa)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "defect_map"},
         {"name": "dark_optimisation", "label": "Dark optimisation (calibrate -opt; needs a bias)", "type": "bool", "default": False, "tune": False, "hypertune": False, "pipeline": "dark_optimisation"},
         {"name": "local_norm", "label": "Per-frame background (seqsubsky)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "local_norm"},

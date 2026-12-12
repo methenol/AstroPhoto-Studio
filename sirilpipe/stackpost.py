@@ -240,36 +240,40 @@ def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tupl
 
 
 # ======================================================================= HDR blend
-def noise_model(plane: np.ndarray, bins: int = 24) -> tuple[float, float]:
-    """Poisson-Gaussian noise level function ``var(v) = a + b * v`` of one stack plane, measured from the image
-    itself: the residual of a small Gaussian blur, robust (MAD) variance per intensity bin, weighted linear fit.
-    (HDR_Blender builds the same kind of model from Siril's bgnoise + median; the stack's own residuals avoid
-    needing the sensor gain.)  ``a`` is floored (HDR_Blender's VAR_FLOOR idea)."""
-    g = np.ascontiguousarray(plane[::2, ::2] if min(plane.shape) > 1000 else plane, dtype=np.float32)
-    sm = cv2.GaussianBlur(g, (0, 0), 1.5)
-    res = (g - sm).ravel()
-    lv = sm.ravel()
-    ok = lv > 0
-    res, lv = res[ok], lv[ok]
-    if res.size < 1000:
-        return 1e-10, 0.0
-    qs = np.quantile(lv, np.linspace(0.0, 0.97, bins + 1))
-    xs, vs, ws = [], [], []
-    for lo, hi in zip(qs[:-1], qs[1:]):
-        sel = (lv >= lo) & (lv < hi)
-        if sel.sum() < 200:
-            continue
-        r = res[sel]
-        mad = np.median(np.abs(r - np.median(r))) * 1.4826
-        xs.append(float(np.median(lv[sel])))
-        vs.append(float(mad) ** 2)
-        ws.append(float(sel.sum()))
-    if len(xs) < 3:
-        return (float(np.median(vs)) if vs else 1e-10), 0.0
-    A = np.vstack([np.ones(len(xs)), xs]).T
-    W = np.sqrt(np.array(ws))
-    sol, *_ = np.linalg.lstsq(A * W[:, None], np.array(vs) * W, rcond=None)
-    return max(float(sol[0]), 1e-12), float(max(sol[1], 0.0))
+def sky_noise_model(plane: np.ndarray, valid: np.ndarray | None = None) -> tuple[float, float]:
+    """(sky level, variance per unit level) of one stack plane, for inverse-variance weights: ``var(v) = b * max(v, sky)``,
+    the Poisson-Gaussian model of a sky-limited stack (the sky's shot noise dwarfs the read noise of 10-60 s subs) with
+    its one free number measured on the sky itself.  The sky's variance is that of 2 x 2 block means (MAD about their
+    smooth level, x 4 back to a pixel's), on the blocks at the sky level: a stack of resampled (drizzled,
+    upsampled binned) subs has noise correlated between neighbouring pixels, which a pixel-scale estimate misses
+    (IC 410 2026-12-11: block means kept 0.77 of the pixel noise, 0.5 when uncorrelated), and a level-binned fit of a
+    blur residual (the noise level function this replaced) reads a nebula's structure as noise in every bright bin:
+    there it gave the 12-frame 30 s group up to 13x the weight of the 47-frame 60 s group, against 0.2x measured."""
+    v = plane if valid is None else np.where(valid, plane, 0.0)
+    h, w = v.shape
+    h2, w2 = h // 2 * 2, w // 2 * 2
+    blk = v[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2)
+    full = (blk > 0).all(axis=(1, 3))
+    bm = blk.mean(axis=(1, 3))
+    vals = bm[full]
+    if vals.size < 1000:
+        return 1e-6, 1e-10
+    # the sky's blocks: chosen on the smoothed level (below the subject and the stars) - chosen on their own noisy values,
+    # the low tail of the noise was kept and the variance came out a third low
+    sm = cv2.GaussianBlur(np.where(full, bm, 0.0).astype(np.float32), (0, 0), 3.0)
+    smw = cv2.GaussianBlur(full.astype(np.float32), (0, 0), 3.0)
+    lev = np.where(smw > 0.5, sm / np.maximum(smw, 1e-6), np.inf)
+    sky = float(np.percentile(lev[full & np.isfinite(lev)], 20))
+    near = full & (lev <= float(np.percentile(lev[full & np.isfinite(lev)], 40)))
+    # differences of blocks two apart (4 px): they cancel the smooth structure, and the noise of a resampled stack is
+    # correlated over a block's neighbour only - differences of neighbouring blocks missed the part they share (a 2x
+    # upsampled sub's: 1.6x off); the scatter about a smoothed level kept the faint structure (2x off)
+    pair = near[:, 2:] & near[:, :-2]
+    r = (bm[:, 2:] - bm[:, :-2])[pair] / np.sqrt(2.0)
+    if r.size < 500 or sky <= 0:
+        return max(sky, 1e-6), 1e-10
+    var_pix = 4.0 * (1.4826 * float(np.median(np.abs(r - np.median(r))))) ** 2
+    return sky, max(var_pix / sky, 1e-18)
 
 
 def saturation_level(plane: np.ndarray, valid: np.ndarray | None = None, min_pixels: int = 20) -> float | None:
@@ -397,8 +401,8 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
 
     * radiance = stack / exposure; every shorter exposure is calibrated to the longest (gain from star photometry,
       offset from the sky, ``calibrate_to_reference``);
-    * weight = taper / variance, the variance from the Poisson-Gaussian noise model of each stack
-      (``noise_model``), 0 outside the stack's footprint (``valids``);
+    * weight = taper / variance, the variance from the sky-limited Poisson-Gaussian model of each stack
+      (``sky_noise_model``), 0 outside the stack's footprint (``valids``);
     * taper = cosine, 1 -> 0 between 0.85 and 0.97 of the group's MEASURED clip level (``saturation_level``, per
       group and channel: the normalised stacks clip at 0.98-1.15 of the ADC full scale, and a stack of clipped subs is
       already non-linear below its plateau).  A longer exposure also reads the shorter ones as witnesses: wherever
@@ -441,8 +445,8 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
         shorter = [k for k in order if exptimes[k] < t]
         for c in range(n_ch):
             plane = stacks[j][c]
-            a, b = noise_model(np.where(vm, plane, 0.0))
-            var = np.maximum((a + b * np.clip(plane, 0, None)) / (t * t), 1e-18)
+            sky, b = sky_noise_model(plane, vm)
+            var = np.maximum(b * np.maximum(plane, sky) / (t * t), 1e-18)
             w = np.where(vm, 1.0 / var, 0.0).astype(np.float32)
             sr = sat_rad[j][c]
             if sr is not None:
@@ -454,7 +458,7 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
                 w *= (0.5 * (1.0 + np.cos(np.pi * u))).astype(np.float32)
             acc[c] += w * rad[j][c]
             wsum[c] += w
-            report["inputs"][j]["noise"].append([a, b])
+            report["inputs"][j]["noise"].append([sky, b])
     blend = np.where(wsum > 0, acc / np.maximum(wsum, 1e-30), 0.0).astype(np.float32)
     any_valid = np.any(np.stack(valids), axis=0)
     none = (wsum <= 0) & any_valid[None]
