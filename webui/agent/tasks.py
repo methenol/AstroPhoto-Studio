@@ -230,12 +230,12 @@ class TaskManager:
                 self.close_siril(tid)
         self.clean_finished()
 
-    CLEAN_STATES = ("done", "stopped", "cancelled")
+    CLEAN_STATES = ("done", "stopped", "cancelled", "error")
 
     def clean_finished(self) -> int:
-        """The agent setting ``cleanup_intermediates`` (default on): every finished task (done / stopped / cancelled) with no
-        agent alive, no Siril session and no job of its own running loses its Siril sequences' frames and ``drizztmp``
-        (sirilpipe.cleanup.agent_task) - once per finish (``cleaned`` >= ``updated``).  Returns the bytes freed."""
+        """The agent setting ``cleanup_intermediates`` (default on): every finished task (done / stopped / cancelled / error)
+        with no agent alive, no Siril session and no job of its own running loses every image in its work folder - step
+        images, Siril sequences, ``drizztmp`` (sirilpipe.cleanup.agent_task); its outputs are in the dataset's exports - once per finish (``cleaned`` >= ``updated``).  Returns the bytes freed."""
         from sirilpipe import cleanup
         if not self.settings().get("cleanup_intermediates", True):
             return 0

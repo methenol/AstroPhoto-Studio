@@ -93,7 +93,7 @@ STACK_DEFAULTS = {
     "stack_weighting": "noise",  # stack -weight=: noise (Zackay & Ofek's F^2 / sigma^2 on normalised frames) | wfwhm | nbstars | nbstack | none
     "exposure_combine": "blend",  # several exposures of the target: blend = exposures 2x apart or more stacked apart and HDR-blended
                                   # (closer ones stacked together); joint = every exposure in one stack (session._exposure_combine)
-    "cleanup_intermediates": True,  # remove a job's intermediate files when it succeeds; after Run everything also the calibrated subs (sirilpipe.cleanup)
+    "cleanup_intermediates": True,  # remove a job's intermediate files when it ends (done, failed, cancelled): calibrated subs, registered frames, scratch (sirilpipe.cleanup)
     "normalisation": "photometric",  # frames on one scale before Siril stacks: photometric = star flux ratios (photonorm) + -norm=add;
                                      # addscale = Siril's location + dispersion (the sky's noise: brighter-sky nights scaled down too far)
     "drizzle_pixfrac": 0.0,    # drizzle drop size; 0 = the rule's (1 / scale)
@@ -653,12 +653,16 @@ def _load_jobs():
         st = _json.load(open(_jobs_file()))
     except Exception:
         return
+    interrupted = []
     for j in st.get("jobs", []):
         if j.get("state") in ACTIVE:
+            if j.get("started") is not None and j.get("kind") not in ("tools", "agent") and j.get("folder"):
+                interrupted.append(j["folder"])
             j["state"] = "interrupted"
             j["message"] = "Interrupted: the server stopped while this job was " + ("waiting" if j.get("started") is None else "running")
             j["ended"] = j.get("ended") or j.get("updated") or time.time()
         JOBS[j["id"]] = j
+    _sweep_at_start(list(dict.fromkeys(interrupted)))
 
 
 def _ensure_worker():
@@ -971,17 +975,20 @@ def _run_job(job_id: str):
             job["state"] = "done"               # last: a poller that sees "done" finds the result and the message too
         except Cancelled:
             job["message"] = "Cancelled"
+            _cleanup_after(kind, s, stack_params, job, ended=False)
             job["state"] = "cancelled"          # last: a poller used to read "cancelled" while the message still said
                                                 # "Cancelling at the next checkpoint" (tests/test_api.py, 2026-10-31)
         except Exception as e:
             if "cancelled" in str(e):
                 job["message"] = "Cancelled"
+                _cleanup_after(kind, s, stack_params, job, ended=False)
                 job["state"] = "cancelled"      # last, same reason
             else:
                 job["message"] = f"{type(e).__name__}: {e}"
                 job["traceback"] = traceback.format_exc()
                 job["device_state"] = ""
                 _log_job_error(s, job, kind, stack_params)
+                _cleanup_after(kind, s, stack_params, job, ended=False)
                 job["state"] = "error"          # last: a poller that sees "error" finds the traceback too
         finally:
             job["ended"] = time.time()
@@ -999,26 +1006,60 @@ def _run_job(job_id: str):
             _save_jobs(force=True)
 
 
-CLEANUP_FULL_KINDS = ("all", "mosaic")      # a complete run: the calibrated subs go too (sirilpipe.cleanup)
+CLEANUP_SCRATCH_KINDS = ("calibrate", "analyse")    # steps toward a stack: a successful one keeps the calibrated subs it made
 
 
-def _cleanup_after(kind: str, s, stack_params: dict | None, job: dict) -> None:
-    """Intermediate files of a successful session job (stack parameter ``cleanup_intermediates``, default on): the run's
-    scratch after every job, the calibrated subs too after a complete run (sirilpipe.cleanup).  Never fails the job."""
+def _cleanup_after(kind: str, s, stack_params: dict | None, job: dict, ended: bool = True) -> None:
+    """Intermediate files of a session job (stack parameter ``cleanup_intermediates``, default on), whatever its end:
+    the calibrated subs, registered frames and every scratch file, except after a successful Calibrate / Analyse
+    (``ended``), which keeps the calibrated subs the stack reads (sirilpipe.cleanup).  A failed or cancelled job is
+    cleaned too: they left 365 GB of frames behind (2026-12-14).  Never fails the job."""
     from sirilpipe import cleanup
     sp = {**stack_defaults(), **(stack_params or {})}
     if s is None or not _truthy(sp.get("cleanup_intermediates", True)):
         return
+    level = "scratch" if ended and kind in CLEANUP_SCRATCH_KINDS else "calibrated"
     try:
         with s.lock:
-            freed = cleanup.session_calibrated(s.dir) if kind in CLEANUP_FULL_KINDS else cleanup.session_scratch(s.dir)
+            freed = cleanup.session_scratch(s.dir) if level == "scratch" else cleanup.session_calibrated(s.dir)
         if freed:
-            job["cleanup"] = {"freed_bytes": freed, "level": "calibrated" if kind in CLEANUP_FULL_KINDS else "scratch"}
+            job["cleanup"] = {"freed_bytes": freed, "level": level}
             job.setdefault("log", []).append([round(time.time() - (job.get("started") or time.time()), 1),
                                               f"Intermediate files removed: {cleanup.human(freed)}"])
             print(f"job {job.get('id')}: intermediate files removed ({cleanup.human(freed)})", flush=True)
     except Exception as e:                                             # noqa: BLE001
         print(f"intermediate files not removed: {e}", flush=True)
+
+
+def _sweep_at_start(folders: list[str]) -> None:
+    """At start, in the background: a dead job's local copy of the subs is reaped even with ASTROPHOTO_LOCAL_COPY off
+    now (only a job that makes a copy reaped them: a 5 GB copy sat there for ten days, 2026-12-14), and the sessions of
+    jobs the last server stop interrupted lose their intermediate files, as a failed job's do (_cleanup_after) - each
+    under JOB_LOCK so no job of this server runs on a folder being cleaned."""
+    if not _truthy(stack_defaults().get("cleanup_intermediates", True)):
+        folders = []
+
+    def sweep():
+        from sirilpipe import cleanup
+        from sirilpipe import session as session_mod
+        try:
+            with JOB_LOCK:
+                session_mod._reap_local_copies(session_mod.local_copy_dir(CONFIG["workdir"]))
+        except Exception as e:                                         # noqa: BLE001
+            print(f"local copies not reaped: {e}", flush=True)
+        for folder in folders:
+            try:
+                s = get_session(folder)
+                with JOB_LOCK, s.lock:
+                    if any(j.get("folder") == folder and j.get("state") in ACTIVE for j in list(JOBS.values())):
+                        continue                                       # run again meanwhile: it cleans after itself
+                    freed = cleanup.session_calibrated(s.dir)
+                if freed:
+                    print(f"interrupted job's session {os.path.basename(s.dir)}: intermediate files removed ({cleanup.human(freed)})",
+                          flush=True)
+            except Exception as e:                                     # noqa: BLE001  (a dataset since moved or deleted)
+                print(f"intermediate files of {folder} not removed: {e}", flush=True)
+    threading.Thread(target=sweep, daemon=True, name="cleanup-at-start").start()
 
 
 def _truthy(v) -> bool:

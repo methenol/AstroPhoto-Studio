@@ -6,18 +6,23 @@ registered frames in ``work/process`` and another 284 in Siril's ``drizztmp``).
 
 Two levels for a session:
 
-* ``scratch`` - after every successful job: the restoration's and the finishing chain's step files
-  (``process/restore``, ``process/finish``: rewritten by every run, read by nothing after it), the uncropped
-  ``stack_raw.fit`` and its rejection maps (stack.fits, coverage.fits and rejection_map.fits are the kept products),
-  registered ``r_*`` frames and Siril's ``drizztmp`` (normally deleted by the stage already; a cancelled run leaves them).
-* ``calibrated`` - after a complete run (Run everything, mosaic): also the calibrated subs and their registered
-  sequence (``process/<seq>_NNNNN.fit``, unit folders, links, the star lists).  The next stack calibrates and
-  registers again (minutes); the frame selection and its overrides (frames.json, overrides.json) are kept, and an
-  ImageMM restore re-registers by itself (Session._imagemm_stage).
+* ``scratch`` - after a successful Calibrate or Analyse job (the steps that lead to a stack keep what the stack reads):
+  the restoration's and the finishing chain's step files and step pictures (``process/restore``, ``process/finish``:
+  rewritten by every run, read by nothing after it), the uncropped ``stack_raw.fit`` and its rejection maps (stack.fits, coverage.fits and
+  rejection_map.fits are the kept products), registered ``r_*`` frames and Siril's ``drizztmp``.
+* ``calibrated`` - after every other job, and after any job that fails, is cancelled or is interrupted by a server
+  stop (2026-12-14: only successful complete runs were cleaned, and failed / cancelled runs left 365 GB of calibrated,
+  background-subtracted and registered frames): also the calibrated subs and their registered sequence
+  (``process/<seq>_NNNNN.fit``, unit folders, links, the star lists).  The next stack calibrates and registers again;
+  the frame selection and its overrides (frames.json, overrides.json) are kept, and an ImageMM restore re-registers by
+  itself (Session._ensure_calibrated_for_imagemm).
 
 Kept always: stack.fits, linear / starless / stars.fits, the exports, every *.json, logs and scripts, thumbnails,
-previews.  An agent task keeps everything but its Siril sequences' frames and ``drizztmp`` (single images, scripts,
-logs, captures and exports stay); it can rebuild a sequence from the raw subs if it is continued."""
+previews.  An agent task keeps its task record, conversation, captures and outputs; every image in its ``work`` folder
+(the agent's step images and Siril sequences) is removed once it is finished - its saved outputs are already in the
+dataset's exports (or the task's ``outputs`` folder), and a continued task rebuilds what it needs from the raw subs and
+the dataset's stack.
+"""
 from __future__ import annotations
 
 import glob
@@ -55,12 +60,14 @@ def _rm(path: str) -> int:
 
 
 def _fits_in(folder: str) -> int:
-    """Remove the FITS files under ``folder`` (any depth), keeping logs/ and scripts/ and every other file."""
+    """Remove the images under ``folder`` (any depth: FITS, arrays, and the finishing chain's step pictures
+    ``finish/steps/NN_<step>.png``, which only the export's sidecar names - 45 GB of them over 200 sessions,
+    2026-12-14), keeping logs/ and scripts/ and every other file."""
     freed = 0
     for root, dirs, files in os.walk(folder):
         dirs[:] = [d for d in dirs if d not in ("logs", "scripts")]
         for f in files:
-            if f.lower().endswith((".fit", ".fits", ".fz", ".npy")):
+            if f.lower().endswith((".fit", ".fits", ".fz", ".npy", ".png", ".tif", ".tiff")):
                 freed += _rm(os.path.join(root, f))
     return freed
 
@@ -95,9 +102,13 @@ def session_calibrated(session_dir: str) -> int:
     return freed + max(0, before - _size(process))
 
 
+_IMAGE_EXT = (".fit", ".fits", ".fz", ".npy", ".npz", ".tif", ".tiff", ".xisf")
+
+
 def agent_task(task_dir: str) -> int:
-    """An agent task's Siril sequences (every ``<name>_.seq`` with its ``<name>_NNNNN`` frames and star lists) and
-    ``drizztmp`` folders under ``work/``.  Returns the bytes freed."""
+    """Every image under an agent task's ``work/`` folder (step images, Siril sequences and their frames, ``drizztmp``)
+    plus the sequences' ``.seq`` files and star lists.  Scripts, logs and every other file stay; the task record,
+    conversation, captures and ``outputs`` live outside ``work/``.  Returns the bytes freed."""
     work = os.path.join(task_dir, "work")
     if not os.path.isdir(work):
         return 0
@@ -106,20 +117,28 @@ def agent_task(task_dir: str) -> int:
         if "drizztmp" in dirs:
             freed += _rm(os.path.join(root, "drizztmp"))
             dirs.remove("drizztmp")
-        seqs = {f[:-len("_.seq")] for f in files if f.endswith("_.seq")}
-        if not seqs:
-            continue
         for f in files:
-            m = _FRAME.match(f)
-            if f.endswith("_.seq") or (m and (m.group("seq") in seqs or m.group("seq").rstrip("_") in seqs)):
+            low = f.lower()
+            if low.endswith(_IMAGE_EXT) or low.endswith("_.seq") or (os.path.basename(root) == "cache" and low.endswith(".lst")):
                 freed += _rm(os.path.join(root, f))
-        cache = os.path.join(root, "cache")
-        if os.path.isdir(cache):
-            for f in os.listdir(cache):
-                m = _FRAME.match(f.replace(".lst", ".fit"))
-                if f.endswith(".lst") and m and m.group("seq").rstrip("_") in seqs:
-                    freed += _rm(os.path.join(cache, f))
     return freed
+
+
+def session_dirs(output_root: str) -> list[str]:
+    """The session folders directly under the output folder (those with a ``process`` folder): not the agent's, the
+    uploads, or hidden / dev folders."""
+    out = []
+    try:
+        names = os.listdir(output_root)
+    except OSError:
+        return out
+    for name in sorted(names):
+        if name.startswith((".", "dev_")) or name in ("agent", "uploads"):
+            continue
+        p = os.path.join(output_root, name)
+        if os.path.isdir(os.path.join(p, "process")) and not os.path.islink(p):
+            out.append(p)
+    return out
 
 
 def human(n: int) -> str:
