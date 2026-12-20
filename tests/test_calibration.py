@@ -37,6 +37,28 @@ def test_dwarf_dark_temperature_delta_above_5c_is_flagged(tmp_path, fake_headers
     assert any("> 5 C" in n for n in rep["notes"])
 
 
+def test_dwarf_dark_brighter_than_lights_is_skipped(tmp_path, fake_headers):
+    """A light is dark + sky: a master whose median is above the lights' (a leak, another pedestal) is passed over for the next
+    nearest temperature, else every calibrated sub comes out negative and Siril's seqsubsky refuses them all."""
+    import numpy as np
+    from astropy.io import fits
+    fs = _dwarf_set(tmp_path, fake_headers, temp=42)
+    cali = tmp_path / "Astronomy" / "CALI_FRAME" / "dark" / "cam_0"
+    for f in fs.frames:
+        fits.writeto(f.path, np.full((8, 8), 200, np.uint16), overwrite=True)
+    fits.writeto(str(cali / "dark_exp_15.000000_gain_60_bin_1_38C_stack_20.fits"), np.full((8, 8), 290.0), overwrite=True)
+    fits.writeto(str(cali / "dark_exp_15.000000_gain_60_bin_1_27C_stack_3.fits"), np.full((8, 8), 150.0), overwrite=True)
+    rep, _ = calibration.find_and_choose(fs)
+    assert rep["dark"]["file"] == "dark_exp_15.000000_gain_60_bin_1_27C_stack_3.fits"
+    assert any("38C_stack_20.fits (median 290 ADU)" in n and "brighter than the lights" in n for n in rep["notes"])
+    # none usable: no dark at all; chosen by hand: kept, but flagged
+    fits.writeto(str(cali / "dark_exp_15.000000_gain_60_bin_1_27C_stack_3.fits"), np.full((8, 8), 250.0), overwrite=True)
+    rep, _ = calibration.find_and_choose(fs)
+    assert rep["dark"] is None and any("no usable dark" in n for n in rep["notes"])
+    rep, _ = calibration.find_and_choose(fs, {"dark": str(cali / "dark_exp_15.000000_gain_60_bin_1_38C_stack_20.fits")})
+    assert rep["dark"]["how"] == "chosen by hand" and any("chosen by hand" in n and "negative" in n for n in rep["notes"])
+
+
 def test_dwarf_flat_only_by_unambiguous_ir_rule(tmp_path, fake_headers):
     fs = _dwarf_set(tmp_path, fake_headers, "Duo-Band")
     rep, _ = calibration.find_and_choose(fs)

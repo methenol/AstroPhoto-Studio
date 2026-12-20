@@ -15,7 +15,11 @@ Where masters come from, in this order
 How one is chosen
     dark   same size, gain (+-0.5) and exposure (+-max(0.05 s, 2 %)); nearest sensor temperature
            (the delta is logged; > 5 C is flagged); then the larger stack.  A dark of another
-           exposure is never scaled: Siril only gets a dark that really matches.
+           exposure is never scaled: Siril only gets a dark that really matches.  A dark brighter
+           than the lights (its median not below theirs) is skipped for the next nearest: a light
+           is dark + sky, so such a master carries light (a leak) or another pedestal, and the
+           calibrated subs come out negative (Siril's seqsubsky then refuses every one; DWARF
+           dark_exp_60_gain_40_21C_stack_4: median 287 ADU over 24 C lights of median 210).
     flat   same size and, when both sides name a filter, the same filter.  DWARF flats carry only
            the vendor's ``ir_N`` code: DWARFLAB documents 0 = VIS, 1 = Astro, 2 = Duo-Band, and a
            flat is used only when the lights' FILTER header is exactly one of those three names
@@ -240,6 +244,38 @@ def _near(a, b, tol) -> bool:
     return a is None or b is None or abs(a - b) <= tol
 
 
+_LEVELS: dict[tuple, float | None] = {}
+
+
+def _level(path: str) -> float | None:
+    """Median of an image in 16-bit ADU (a float file on Siril's 0-1 scale is scaled up); None when it cannot be read."""
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if key not in _LEVELS:
+        try:
+            import numpy as np
+            raw = fits.getdata(path)
+            d = np.asarray(raw, dtype=np.float64)
+            v = float(np.nanmedian(d)) if d.ndim == 2 and d.size else None
+            if v is not None and raw.dtype.kind == "f" and float(np.nanmax(d)) <= 1.0:
+                v *= 65535.0
+        except Exception:
+            v = None
+        _LEVELS[key] = v
+    return _LEVELS[key]
+
+
+def _lights_level(fs: FrameSet) -> float | None:
+    """Median of the medians of up to three lights (first, middle, last)."""
+    fr = fs.frames
+    picks = {fr[0].path, fr[len(fr) // 2].path, fr[-1].path} if fr else set()
+    vals = sorted(v for v in (_level(p) for p in picks) if v is not None)
+    return vals[len(vals) // 2] if vals else None
+
+
 def _as_choice(m: Master | list[Master], how: str, temp_delta: float | None = None) -> dict:
     """One selection: a ready master, or the raw frames Siril must stack."""
     members = m if isinstance(m, list) else [m]
@@ -331,7 +367,21 @@ def choose(fs: FrameSet, masters: list[Master], prefs: dict | None = None) -> di
                 t = g[0].temp
                 dt = abs(t - temp) if (t is not None and temp is not None) else 99.0
                 return (dt, -sum(x.stack for x in g))
-            best = min(_pick_by_group(pool, None), key=tkey)
+            light = _lights_level(fs)
+            best, skipped = None, []
+            for g in sorted(_pick_by_group(pool, None), key=tkey):
+                lv = _level(g[0].path) if light is not None else None
+                if lv is not None and lv >= light:
+                    skipped.append(f"{g[0].name} (median {lv:.0f} ADU)")
+                    continue
+                best = g
+                break
+            if skipped:
+                notes.append(f"dark{'s' if len(skipped) > 1 else ''} skipped, brighter than the lights (median {light:.0f} ADU): "
+                             f"{', '.join(skipped)}; calibrated subs would be negative (a light leak or another pedestal in the master).")
+            if best is None:
+                notes.append("no usable dark: every dark at this exposure and gain is brighter than the lights; no dark used.")
+        if pool and best is not None:
             dt = (abs(best[0].temp - temp) if (best[0].temp is not None and temp is not None) else None)
             how = f"exposure {best[0].exptime:g} s and gain {best[0].gain:g} match; nearest temperature"
             if dt is not None:
@@ -341,11 +391,15 @@ def choose(fs: FrameSet, masters: list[Master], prefs: dict | None = None) -> di
                                  "hot-pixel correction (-cc=dark) copes, thermal signal is not scaled.")
             report["dark"] = _as_choice(best, how, dt)
             dark = best
-        elif any(m.kind == "dark" for m in comp):
+        elif not pool and any(m.kind == "dark" for m in comp):
             notes.append(f"darks exist but none at exposure {f0.exptime:g} s / gain {f0.gain:g}; "
                          "no dark used (darks are never scaled).")
     elif dark is not False:
         report["dark"] = _as_choice(dark, "chosen by hand")
+        lv, light = _level(dark.path), _lights_level(fs)
+        if lv is not None and light is not None and lv >= light:
+            notes.append(f"the dark chosen by hand ({dark.name}, median {lv:.0f} ADU) is brighter than the lights (median {light:.0f} ADU): "
+                         "calibrated subs come out negative and Siril's per-frame background (seqsubsky) refuses them.")
 
     # ---- flat
     flat = by_hand("flat")
