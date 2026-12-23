@@ -6,6 +6,8 @@ cancelled there.
 
     siril       a Siril script (siril-cli -s) in a working folder, logged like the pipeline's own stages
     tool        one external tool on a FITS file: GraXpert, StarNet2, RC-Astro (BXT / NXT / SXT), Cosmic Clarity
+    normalise   the photometric scale of a registered sequence's frames (craft.normalise)
+    blend       stacks of different exposures into one (craft.blend)
     platesolve  Siril platesolve of an image (the local Gaia catalogue when installed, else the online ones)
 
 Each returns a dict; ``ok: False`` makes the job end in error with the dict kept as its result (the log tail the
@@ -70,6 +72,15 @@ def run(params: dict, progress, cancelled) -> dict:
         return _tool(params, progress, checkpoint)
     if op == "platesolve":
         return _platesolve(params, progress, checkpoint)
+    if op in ("normalise", "blend"):
+        from . import craft
+        t0 = time.time()
+        try:
+            r = (craft.normalise(params["seq"], params.get("scale") or "one", progress, checkpoint) if op == "normalise"
+                 else craft.blend(params["stacks"], params["output"], progress, checkpoint))
+        except (ValueError, RuntimeError, OSError) as e:
+            return {"ok": False, "error": f"{op}: {e}", "seconds": round(time.time() - t0, 1)}
+        return {"ok": True, **r, "seconds": round(time.time() - t0, 1)}
     raise ValueError(f"unknown agent operation {op!r}")
 
 
@@ -109,6 +120,10 @@ TOOLS = {
     "cc_superres": "Cosmic Clarity Super-Resolution 2x / 3x / 4x (stretched image)",
     "cc_darkstar": "Cosmic Clarity DarkStar star removal",
     "cc_satellite": "Cosmic Clarity satellite-trail removal",
+    "survey_bge": "Gradient against the sky survey (linear, plate-solved)",
+    "hms": "VeraLux HyperMetric Stretch (linear starless image)",
+    "palette": "Dual-band palette (stretched starless image)",
+    "own_colour": "Saturation up to the data's own colour (stretched starless image)",
 }
 
 
@@ -126,6 +141,7 @@ def rc_effective(product: str, opts: dict) -> dict:
 
 def _tool(params: dict, progress, checkpoint) -> dict:
     from sirilpipe import fitsio, tools
+    from sirilpipe.siril import SirilError
     name, src, dst = params["tool"], params["input"], params["output"]
     opts = dict(params.get("options") or {})
     device = params.get("device") or "auto"
@@ -172,6 +188,9 @@ def _tool(params: dict, progress, checkpoint) -> dict:
             meta["flags_note"] = ("a value equal to the tool's own default is not written on the command line (RC-Astro: at-default "
                                   "parameters can be omitted) - the tool applies that same default, so `flags` lists only the "
                                   "non-default values; effective_parameters are the values the tool used")
+        elif name in ("survey_bge", "hms", "palette", "own_colour"):
+            from . import craft
+            meta = craft.run(name, src, dst, opts, progress, checkpoint)
         elif name.startswith("cc_"):
             mode = name[3:]
             arr, hdr = fitsio.read_rgb(src)
@@ -194,7 +213,7 @@ def _tool(params: dict, progress, checkpoint) -> dict:
             shutil.rmtree(work, ignore_errors=True)
         else:
             raise ValueError(f"unknown tool {name!r} ({', '.join(TOOLS)})")
-    except (tools.ToolUnavailable, tools.ToolError, ValueError) as e:      # ValueError: an option the tool does not take
+    except (tools.ToolUnavailable, tools.ToolError, SirilError, ValueError) as e:      # ValueError: an option the tool does not take
         return {"ok": False, "error": f"{name}: {e}", "seconds": round(time.time() - t0, 1)}
     progress(100, 100, f"{TOOLS.get(name, name)}: done")
     return {"ok": True, "tool": name, "output": dst, "meta": meta, "seconds": round(time.time() - t0, 1)}

@@ -34,9 +34,11 @@ standard above). You need both; the second is where most of the picture is made,
   the job queue (long batch stages). All pixel processing is done with Siril commands and the tools below.
 - **Studio tools** (prefix `mcp__studio_`, named here without it):
   data - `status`, `list_datasets`, `inspect_dataset`, `inspect_folder`, `fits_header`, `stage_lights` (makes Siril
-  sequences of the subs in your work folder), `sequence_report` (per-sub registration measurements);
+  sequences of the subs in your work folder), `sequence_report` (per-sub registration measurements), `normalise_subs`
+  (subs on one brightness scale before the stack), `blend_exposures` (short and long exposures into one linear image);
   external tools on FITS files - `run_tool` (RC-Astro BlurXTerminator / NoiseXTerminator / StarXTerminator - the
-  primary restoration tools; GraXpert, StarNet2, Cosmic Clarity), `plate_solve`, `siril_scripts` (community scripts);
+  primary restoration tools; GraXpert, StarNet2, Cosmic Clarity; and four of the studio's own measured steps:
+  `survey_bge` gradient, `hms` stretch, `palette`, `own_colour`), `plate_solve`, `siril_scripts` (community scripts);
   eyes - `view_image`, `compare_images`; numbers - `image_stats`, `histogram`, `background_map`, `star_analysis`,
   `diff_images`, `quality_report`; research - `object_info`, `objects_in_field`, `reference_image`;
   geometry - `rotate_image` (quarter turns, exact, plate solution kept, 0 = back as shot);

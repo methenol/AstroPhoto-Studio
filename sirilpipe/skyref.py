@@ -42,6 +42,7 @@ CREDIT = "NSNS DR0.2 (Northern Sky Narrowband Survey, simg.de; CC BY-NC-SA 4.0, 
 # gradient is what stays smooth across the whole frame - the frame's long side (``fit``'s default).  A smaller scale (MultiscaleGradientCorrection's
 # 1024 px default) lets the model follow structure the survey does not hold (its [OIII] and continuum are background-filtered above ~3 degrees,
 # reflection nebulosity is not in its line maps): the model then carries the field's own light and subtracting it lays bands across the frame.
+STRUCTURE_DIVISOR = 16.0  # the survey's scale factors are fitted on the structure below (long side / this): a vignette or gradient has no power there
 GRADIENT_CLIP = 3.0      # robust sigma: blocks whose residual stands further from the smooth model are not sky (sigma clipping, as background samples)
 HIPS2FITS = "https://alasky.cds.unistra.fr/hips-image-services/hips2fits"
 FACTOR = 8               # reference pixels: FACTOR x FACTOR stack pixels (~20" for a DWARF / Seestar)
@@ -159,7 +160,8 @@ def _local_linear(a: np.ndarray, sigma: float) -> np.ndarray:
 
 
 def fit(img: np.ndarray, refs: np.ndarray, px_per_ref: float, origin=(0, 0), smooth: float = 1.5, min_coverage: float = 0.6,
-        star_mask=None, source: str = "", gradient_scale: float | None = None) -> tuple[np.ndarray, dict]:
+        min_sky: float = 0.2, star_mask=None, source: str = "", gradient_scale: float | None = None,
+        structure_scale: float | None = None) -> tuple[np.ndarray, dict]:
     """Gradient model of ``img`` (h, w, 3) against the survey maps ``refs`` (on a grid of ``px_per_ref`` image pixels per reference pixel,
     ``origin``: the image's (y, x) offset on the grid the references were made for, e.g. a crop), as MultiscaleGradientCorrection does it:
     the survey's maps are scaled to the image on the structure below the gradient scale (where a gradient has no power), and the gradient is the large-scale
@@ -199,10 +201,16 @@ def fit(img: np.ndarray, refs: np.ndarray, px_per_ref: float, origin=(0, 0), smo
     R = np.stack([_nan_blur(R[..., k], smooth) for k in range(R.shape[-1])], -1)
     D = np.stack([_nan_blur(D[..., c], smooth) for c in range(3)], -1)
     usable = (okb.mean(-1) > 0.3) & np.isfinite(R).all(-1) & np.isfinite(D).all(-1)
-    cover = float(usable.mean())
+    # two different things, once one number: how much of the field the survey maps, and how much of it is left between the stars.  Judged
+    # together, a deep stack failed "coverage" on its own faint stars - M 31, NGC 281, C 49, M 1 and four more were refused with 53 - 59 %
+    # while the survey maps all of each (2026-12-23), and adding frames made it worse (Sh2-173: 59 -> 57 %)
+    cover = float(np.isfinite(R).all(-1).mean())
     if cover < min_coverage:
         raise ValueError(f"only {cover * 100:.0f} % of the field has survey data ({NAME} covers declination "
                          "-16 to +76 degrees)")
+    free = float(usable.mean())
+    if free < min_sky:
+        raise ValueError(f"only {free * 100:.0f} % of the field is free of stars: too little sky to fit the survey to")
     # columns: the survey maps (scaled to unit spread for conditioning) and the polynomial
     sd = np.array([np.std(R[..., k][usable]) or 1.0 for k in range(R.shape[-1])])
     from scipy.optimize import nnls
@@ -212,8 +220,12 @@ def fit(img: np.ndarray, refs: np.ndarray, px_per_ref: float, origin=(0, 0), smo
     # the survey's scale factors from the structure below the gradient scale: a gradient has no power there, so image and survey high-passed
     # at that scale relate by the survey's scale factors alone (fitting the maps beside a smooth model lets the maps take part of a gradient's
     # shape whenever that model cannot follow it).  Huber IRLS (1.5 robust sigma) per channel, non-negative least squares.
+    sig_s = 0.5 * (float(max(h, w)) / STRUCTURE_DIVISOR if structure_scale is None else float(structure_scale)) / b
+    # high-passed at the whole frame's scale, an uncorrected vignette is still in the image, and a centred glow correlates with a centred nebula:
+    # Sh2-203's fit put the H-alpha line at 5.2 / 7.0 / 4.5 in R / G / B (a red line) and its "emission" stayed in the picture as a teal blob;
+    # IC 1848 0.53 / 0.37 / 0.22 -> 0.39 / 0.12 / 0.05 at a sixteenth of the frame, where flat stacks (M 42, C 49, NGC 281) change by a few %
     U = np.where(usable[..., None], 1.0, np.nan).astype(np.float32)
-    Rh = np.stack([R[..., k] - _local_linear(R[..., k] * U[..., 0], sig_b) for k in range(nk)], -1)
+    Rh = np.stack([R[..., k] - _local_linear(R[..., k] * U[..., 0], sig_s) for k in range(nk)], -1)
     # the fit uses star-free blocks only, beyond the smoothing kernel's reach (3 sigma) of any masked star pixel: the survey's maps carry
     # residue at bright stars and a star's halo is in the image's block medians, and the two correlate without being emission
     reach = 2 * int(math.ceil(3 * smooth)) + 1
@@ -223,7 +235,7 @@ def fit(img: np.ndarray, refs: np.ndarray, px_per_ref: float, origin=(0, 0), smo
     nv = (np.asarray(noise_r) / sd) ** 2                               # the regressors' noise variance, in the scaled units of A
     coefs, scatter = [], []
     for c in range(3):
-        y = (D[..., c] - _local_linear(D[..., c] * U[..., 0], sig_b))[fit_on]
+        y = (D[..., c] - _local_linear(D[..., c] * U[..., 0], sig_s))[fit_on]
         ok = np.isfinite(y) & np.isfinite(A).all(-1)
         Ac, yc = A[ok], y[ok]
         wgt = np.ones(len(yc))
@@ -262,7 +274,7 @@ def fit(img: np.ndarray, refs: np.ndarray, px_per_ref: float, origin=(0, 0), smo
     E = np.stack([np.nan_to_num(R) @ coefs[c] for c in range(3)], -1) @ np.array([0.2126, 0.7152, 0.0722])
     E = np.where(usable, E, np.nan).astype(np.float32)
     noise = mad_sigma((luminance(img) - cv2.GaussianBlur(luminance(img), (0, 0), 1.5))[::3, ::3])
-    info = {"method": f"reference ({NAME})", "gradient_scale_px": float(gradient_scale), "coverage": round(cover, 3),
+    info = {"method": f"reference ({NAME})", "gradient_scale_px": float(gradient_scale), "coverage": round(cover, 3), "star_free": round(free, 3),
             "fit_blocks": int(fit_on.sum()), "star_free_blocks": int(clean.sum()),
             "survey_coefficients": {name: [float(coefs[c][k]) for c in range(3)] for k, (name, _) in enumerate(SURVEYS)},
             "gradient_range": float(np.ptp(low @ np.array([0.2126, 0.7152, 0.0722])) / max(noise, 1e-12)),

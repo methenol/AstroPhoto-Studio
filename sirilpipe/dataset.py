@@ -42,8 +42,8 @@ _DWARF_SUB_RE = re.compile(
     r"(?P<date>\d{8})-(?P<time>\d{6,9})_(?P<temp>[-+]?[0-9.]+)C\.(?:fits?|fts)$", re.IGNORECASE)
 
 # Dual-band (Ha + OIII) filters: after upper-casing and dropping non-alphanumerics.  "LP" is the
-# Seestar's own dual-band-ish filter (DESIGN section 4).
-DUALBAND_FILTERS = {"LP", "DUO", "DUAL", "DUOBAND", "DUALBAND", "LENHANCE", "LEXTREME", "LULTIMATE", "HOO",
+# Seestar's own dual-band-ish filter (DESIGN section 4); "HO" (Ha + OIII) is what the DWARF mini writes.
+DUALBAND_FILTERS = {"LP", "DUO", "DUAL", "DUOBAND", "DUALBAND", "LENHANCE", "LEXTREME", "LULTIMATE", "HOO", "HO",
                     "ALPT", "NBZ", "NBZLITE", "LENHANCEMONO", "DNB", "DUONARROWBAND", "OPTOLONGLEXTREME",
                     "OPTOLONGLENHANCE", "ASKARCOLOURMAGIC", "STC", "STCDUO", "STCASTROMULTISPECTRA"}
 

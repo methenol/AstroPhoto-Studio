@@ -338,3 +338,59 @@ def test_coverage_of_frames_of_different_binning_draws_each_at_its_own_size():
     box, info = stackpost.auto_crop(stack, hm, sizes, 1.0, 1.0)
     assert box[2] > 180 and box[3] > 380, box
     assert stackpost.frame_sizes((10, 20), 2) == [(10, 20), (10, 20)]
+
+
+def test_hdr_blend_weights_a_faint_group_by_its_raised_noise():
+    """C 20 2026-12-23: a group 5 x too faint for its exposure was raised 5 x and weighted as if its noise had not been."""
+    rng = np.random.default_rng(8)
+    h = w = 400
+    yy, xx = np.mgrid[:h, :w]
+    sky, stars = np.full((h, w), 2e-3), np.zeros((h, w))
+    for _ in range(60):
+        x, y = rng.uniform(25, w - 25, 2)
+        stars += rng.uniform(0.01, 0.05) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * 1.8 ** 2))
+    long_ = sky + stars + rng.normal(0, 2e-5, (h, w))
+    short = (0.25 * (sky + stars) + rng.normal(0, 2e-5, (h, w))) * 0.2              # 15 s against 60 s, and 5 x too faint
+    v = np.ones((h, w), bool)
+    out, rep = sp.hdr_blend([short[None].astype(np.float32), long_[None].astype(np.float32)], [15.0, 60.0], [v, v])
+    assert abs(rep["inputs"][0]["gain_offset"][0][0] - 0.2) < 0.02
+    quiet = stars < 1e-6
+    rel = lambda a: float(np.std(a[quiet]) / (a[stars > 5e-3].mean() - np.median(a[quiet])))      # noqa: E731
+    assert rel(out[0]) < 1.1 * rel(long_)                                           # the blend is never noisier than its best input
+
+
+def test_the_star_size_match_is_the_typical_stars_not_a_hot_pixels():
+    """Peaks of the reference that the other stack does not show (hot pixels) carry next to no flux there: summed over the stars their noise decided
+    the width (C 20 2026-12-23: 4.4 px in one channel, 0.6 and 1.0 in the others)."""
+    rng = np.random.default_rng(12)
+    H, W = 320, 420
+    pos = [(int(y), int(x)) for y, x in zip(rng.integers(25, H - 25, 60), rng.integers(25, W - 25, 60))]
+    fl = 10 ** rng.uniform(2.6, 3.3, 60)
+    ref, img = _stars_img((H, W), pos, fl, 1.8), _stars_img((H, W), pos, fl, 1.5)
+    yy, xx = np.mgrid[-14:15, -14:15]
+    faint = 60.0 * np.exp(-(xx ** 2 + yy ** 2) / (2 * 7.0 ** 2)) / (2 * np.pi * 7.0 ** 2)
+    for y, x in ((40, 200), (160, 40), (280, 300)):
+        ref[y - 14:y + 15, x - 14:x + 15] = 5.0
+        ref[y - 1:y + 2, x - 1:x + 2] += 12.0
+        img[y - 14:y + 15, x - 14:x + 15] = 5.0 + faint + 3.0 * np.sin(1.1 * xx + 0.3) * np.sin(1.1 * yy)      # structure, no star: next to no net light
+    got = sp.psf_match_sigma(ref, img, np.ones((H, W), bool))
+    assert abs(got - np.sqrt(1.8 ** 2 - 1.5 ** 2)) < 0.3, got
+
+
+def test_a_wrong_placement_is_found_from_the_stars():
+    """IC 410 2026-12-23: the predicted placement of the 30 s stack was 35 x 89 px off, the +-3 px search kept it, every star was blended twice."""
+    rng = np.random.default_rng(21)
+    H, W = 420, 520
+    pos = [(int(y), int(x)) for y, x in zip(rng.integers(110, H - 110, 60), rng.integers(80, W - 80, 60))]
+    fl = 10 ** rng.uniform(2.6, 3.4, 60)
+
+    def stack(sig, shift=(0, 0)):
+        a = _stars_img((H, W), pos, fl, sig, shift=shift) + rng.normal(0, 0.3, (H, W))
+        return np.stack([a] * 3).astype(np.float32)
+    ref = stack(2.0)
+    far = sp.paste(stack(1.6, shift=(-35, 89)), (H, W), 0, 0)
+    dx, dy, info = sp.place(ref, far)
+    assert (dx, dy) == (35, -89) and "corrected" in info
+    assert sp.place(ref, stack(1.6, shift=(-1, 2)))[:2] == (1, -2)
+    dx, dy, info = sp.place(ref, np.full_like(ref, 5.0) + rng.normal(0, 0.3, ref.shape).astype(np.float32))      # no stars to go by: the prediction stands
+    assert max(abs(dx), abs(dy)) <= 3 and "corrected" not in info

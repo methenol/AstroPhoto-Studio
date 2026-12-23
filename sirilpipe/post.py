@@ -65,11 +65,11 @@ DEFAULTS: dict = {
     "denoise": 0.95, "deconvolution": 0.7, "restored_resolution": 1.0,
     # non-linear stage (the professional chain of pro.py; the published values, source at each use there)
     "palette": "auto", "oiii_boost": 1.0, "synthetic_luminance": 0.0,
-    "stretch_method": "statstretch", "stretch": 0.10, "auto_stretch": True, "hdr": 0.5, "contrast": 4.0,
+    "stretch_method": "hms", "stretch": 0.10, "auto_stretch": True, "hdr": 0.5, "contrast": 4.0,
     "color_preservation": 0.2,
     "star_separation": True, "star_removal": "auto", "star_reduction": 0.4, "star_intensity": 1.0,
-    "star_saturation": 1.2, "halo_suppress": 0.6, "star_color_preservation": 0.0,
-    "saturation": 1.45, "chroma_denoise": 0.95, "luminance_denoise": 0.8, "oiii_unmix": False,
+    "star_saturation": 1.2, "halo_suppress": 0.6, "star_color_preservation": 0.5,
+    "saturation": 1.0, "chroma_denoise": 0.95, "luminance_denoise": 0.8, "oiii_unmix": False,
     "local_contrast": 0.8, "scnr": 0.0, "black_point": 0.0, "brightness": 0.0, "sharpen": 0.0,
     # colour grade (finish.color_grade): neutral by default
     "grade_amount": 1.0, "grade_temperature": 0.0, "grade_tint": 0.0, "grade_warm_hue": 0.0, "grade_warm_sat": 1.0,
@@ -149,22 +149,22 @@ PARAM_SPEC: list[dict] = [
     _B("Linear", "linear_denoise_auto", "Linear denoise strength from the signal-to-noise x the Light denoise slider (off: the strength below)"),
     _R("Linear", "linear_denoise_strength", "Linear denoise: the tool's own strength (NXT --dn, GraXpert -strength, Siril -mod; when not from the signal-to-noise)", 0, 1, 0.01),
     _R("Linear", "nxt_iterations", "NoiseXTerminator iterations (--it, when not from the signal-to-noise; NXT's default 2)", 1, 5, 1),
-    _S("Stretch", "stretch_method", "Stretch tool (statstretch: Seti Astro Statistical Stretch, the default; ghs2: Siril ght, the GHS two-pass recipe; autoghs, modasinh, autostretch: Siril commands; hms: VeraLux HyperMetric Stretch)",
-       ["statstretch", "ghs2", "autoghs", "modasinh", "autostretch", "hms"]),
+    _S("Stretch", "stretch_method", "Stretch tool (hms: VeraLux HyperMetric Stretch, the default: keeps the channel ratios, so bright cores keep their colour; statstretch: Seti Astro Statistical Stretch; ghs2: Siril ght, the GHS two-pass recipe; autoghs, modasinh, autostretch: Siril commands)",
+       ["hms", "statstretch", "ghs2", "autoghs", "modasinh", "autostretch"]),
     _R("Stretch", "stretch", "Background level after the stretch (Brecher 0.09-0.11) / Statistical Stretch median target for a small target", 0.04, 0.35, 0.01),
     _R("Stretch", "stretch_boost", "Statistical Stretch curves boost (the script's 0-1): lifts the midtones above the median (more boost compresses the bright parts)", 0, 1, 0.05),
-    _R("Stretch", "hdr", "Highlights (bright cores): 0 = off, 1 = the published values (GHS HP < 1, Statistical Stretch -hdr 0.15, Wavescale HDR 1.5)", 0, 1.5, 0.05),
+    _R("Stretch", "hdr", "Highlights (bright cores): 0 = off, 1 = the published values (HyperMetric Protect highlights b: 0.5 = its default 6; GHS HP < 1, Statistical Stretch -hdr 0.15, Wavescale HDR 1.5)", 0, 1.5, 0.05),
     _R("Stretch", "contrast", "GHS second pass: local intensity b (3-5, ghsastro)", 0.25, 13, 0.25),
     _B("Stretch", "auto_stretch", "Adapt the background to the object's size (frame-filling object: top of Brecher's band)"),
     _R("Stretch", "color_preservation", "Colour model of the GHS stretch (Siril ght: <0.33 independent channels, <0.66 even luminance, else human-weighted luminance = colour preserving)", 0, 1, 0.05),
-    _S("Colour", "palette", "Palette (dual-band; hoo, hoo_improved and the Hubble-like sho / hso / osh / ohs / hos with a synthetic SII are made by the Hubble_Palette_from_Dual-Band_OSC.py "
-              "script; foraxx; hoo_warm; nbn: narrowband normalisation)", ["auto", "natural", "hoo", "hoo_improved", "sho", "hso", "osh", "ohs", "hos", "foraxx", "hoo_warm", "nbn"]),
-    _S("Colour", "hubble_formula", "Hubble palette formulas (the script's presets; auto: Classic, Improved with the Ha-leak removal): classic OIII = (G+B)/2, SII = (Ha+OIII)/2; "
+    _S("Colour", "palette", "Palette (dual-band; hoo, hoo_improved: the lines as recorded, by the Hubble_Palette_from_Dual-Band_OSC.py script; Hubble-like, OIII raised to the level of Ha first: "
+              "foraxx gold / red fronts and teal cavities, sho gold and blue, hso / osh / ohs / hos the other mappings, with a synthetic SII, nbn: narrowband normalisation; hoo_warm)", ["auto", "natural", "hoo", "hoo_improved", "sho", "hso", "osh", "ohs", "hos", "foraxx", "hoo_warm", "nbn"]),
+    _S("Colour", "hubble_formula", "Hubble palette formulas (auto: the lines normalised to Ha, SII = Ha^1.4; the others are the script's own presets, without normalisation): classic OIII = (G+B)/2, SII = (Ha+OIII)/2; "
               "improved OIII = (G+B-0.3R)/2, SII = 0.3R; advanced; nonlinear_s2 SII = 0.3 R^1.4", ["auto", "classic", "improved", "advanced", "nonlinear_s2"]),
-    _R("Colour", "oiii_boost", "OIII boost of the narrowband normalisation (palette NBN)", 0.5, 3, 0.05),
+    _R("Colour", "oiii_boost", "OIII boost of the narrowband normalisation (foraxx, nbn and the Hubble-like palettes): higher = more teal / blue", 0.5, 3, 0.05),
     _R("Colour", "synthetic_luminance", "Ha as luminance (dual-band): share of the lightness taken from the Ha plane (Siril rgbcomp -lum)", 0, 1, 0.05),
     _B("Colour", "oiii_unmix", "Remove the Ha leak from OIII (palette auto: Improved OIII = (G + B - 0.3 R) / 2 instead of Classic)"),
-    _R("Colour", "saturation", "Colour strength: the subject's mean saturation x this (Siril ght -sat, the GHS saturation stretch, under the subject mask)", 1, 4, 0.05),
+    _R("Colour", "saturation", "Colour strength (Siril ght -sat under the subject mask). HyperMetric Stretch: relative to the data, 1 = as colourful as the subject's own linear light; the other stretches: the picture's mean saturation x this, 1 = untouched", 1, 4, 0.05),
     _R("Colour", "chroma_denoise", "Colour noise reduction (NoiseXTerminator --dc, 0.9-1.0; Cosmic Clarity's colour strength)", 0, 1, 0.05),
     _R("Colour", "scnr", "SCNR (Siril rmgreen; broadband, and the dual-band palettes with Ha in green: sho, ohs)", 0, 1, 0.05),
     _B("Stars", "star_separation", "Process stars separately"),
@@ -208,12 +208,12 @@ PARAM_SPEC: list[dict] = [
 # Same presets as before ("Balanced" = DEFAULTS); only keys that are still honoured matter.
 PRESETS: dict = {
     "Balanced": {},
-    "Vivid nebula": {"saturation": 1.5, "local_contrast": 0.8, "stretch": 0.10, "contrast": 4.0, "oiii_boost": 1.0,
+    "Vivid nebula": {"saturation": 1.4, "local_contrast": 0.8, "stretch": 0.10, "contrast": 4.0, "oiii_boost": 1.0,
                      "star_reduction": 0.6, "star_intensity": 0.8},
     "Starless-ish": {"star_reduction": 0.8, "star_intensity": 0.45, "local_contrast": 1.0},
-    "Galaxy / broadband": {"palette": "natural", "stretch": 0.10, "contrast": 4.0, "saturation": 1.4,
+    "Galaxy / broadband": {"palette": "natural", "stretch": 0.10, "contrast": 4.0, "saturation": 1.1,
                            "local_contrast": 0.8, "star_reduction": 0.4, "bg_degree": 2},
-    "Natural colour": {"palette": "natural", "saturation": 1.3, "scnr": 0.6},
+    "Natural colour": {"palette": "natural", "saturation": 1.0, "scnr": 0.6},
     "Deep & dark": {"stretch": 0.06, "black_point": 0.0, "contrast": 5.0, "local_contrast": 0.8},
 }
 
@@ -382,8 +382,12 @@ def _has_wcs(header) -> bool:
 
 
 def _dual_band(meta: dict, header=None) -> bool:
-    if "is_dualband" in meta and meta["is_dualband"] is not None:
-        return bool(meta["is_dualband"])
+    # a stored False only says that the filter's name was not known when the stack was made (the DWARF mini's "HO" until 2026-12-23: its stacks were
+    # colour-calibrated as broadband and every palette was silently ignored), so a name known today decides
+    if meta.get("is_dualband"):
+        return True
+    if meta.get("is_dualband") is not None and meta.get("filter"):
+        return finish.is_narrowband(meta["filter"])
     return finish.is_narrowband(meta.get("filter") or (header.get("FILTER") if header is not None else None))
 
 
@@ -1892,7 +1896,7 @@ class Restorer:
                 clipped = float((flat < 0).mean())
                 self.arr = _sanitize(flat)
                 s.add("gradient", "sky survey reference (skyref)" + (" + graxpert" if model_by.startswith("graxpert") else ""), seconds=time.time() - t0,
-                      method=info["method"], model=model_by, gradient_scale_px=info["gradient_scale_px"], coverage=info["coverage"],
+                      method=info["method"], model=model_by, gradient_scale_px=info["gradient_scale_px"], coverage=info["coverage"], star_free=info.get("star_free"),
                       gradient_range=round(info["gradient_range"], 2), survey_coefficients=info["survey_coefficients"], credit=info["credit"],
                       star_halos=info.get("star_halos", []), line_profiles=lines,
                       sky_level=None if level is None else round(level, 6), clipped_fraction=round(clipped, 6),
@@ -2961,7 +2965,7 @@ def _render(layers: _Layers, p: dict, dual: bool, external: bool, work: str, sp:
     without ``steps``, ``memo`` / ``measure_steps``: see ``pro.Finisher``)."""
     base, stars = layers.base, layers.stars
     if str(p.get("stretch_method")) in ("mtf", "asinh", "log"):      # the old numpy statistical stretches are gone: the default recipe runs
-        p = {**p, "stretch_method": "statstretch"}
+        p = {**p, "stretch_method": DEFAULTS["stretch_method"]}
     fin = pro.Finisher(work, layers.header, p, dual, external=external, progress=(steps.sub if steps else None), checkpoint=(steps.checkpoint if steps else checkpoint), tick=tick,
                        device=_device_gpu(sp), steps=steps, keep_pictures=pictures, coverage=layers.coverage, memo=memo, measure_steps=measure_steps)
     img, info = fin.run(base, stars)

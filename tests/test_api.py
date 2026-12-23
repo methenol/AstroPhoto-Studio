@@ -472,7 +472,7 @@ def test_preset_and_param_merge_order(env):
     j = submit(env, preset="Vivid nebula", params={"saturation": 1.2}, stack_params={"autofinish": False, "star_remover": False})
     wait_state(env.client, j["id"])
     exported = FakeSession.instances[0].calls[-1][1]
-    assert exported["saturation"] == 1.2 and exported["local_contrast"] == 1.4 and exported["stretch"] == 0.09
+    assert exported["saturation"] == 1.2 and exported["local_contrast"] == 1.0 and exported["stretch"] == 0.09
 
 
 def test_job_list_filters_and_get(env):
@@ -571,6 +571,8 @@ def test_queue_move(env):
 def test_jobs_persist_and_interrupt(env, monkeypatch):
     j = submit(env, kind="calibrate")
     wait_state(env.client, j["id"])
+    with server.JOB_LOCK:                                        # the worker saves the jobs once more after the state is final
+        pass
     server._save_jobs(force=True)
     saved = json.load(open(os.path.join(env.work, "jobs.json")))
     assert [x["id"] for x in saved["jobs"]] == [j["id"]] and saved["jobs"][0]["params"] == {} and "queue" in saved
@@ -1109,7 +1111,7 @@ def test_a_stack_below_the_requested_scale_is_a_job_warning(env):
 
 def test_defaults_without_cosmic_clarity_are_2x_drizzle_and_no_autofinish(env):
     """The default and n2n-network profiles: no auto-finish, 2x super-resolution - Cosmic Clarity when its model is
-    installed (with its Sharpen, both), else drizzle (the test environment has no Cosmic Clarity)."""
+    installed, else drizzle (the test environment has no Cosmic Clarity)."""
     import webui.server as srv
     d = srv.stack_defaults()
     assert d["autofinish"] is False and d["scale"] == 2.0 and d["superres_method"] == "drizzle"
@@ -1202,3 +1204,69 @@ def test_datasets_cache_without_gain_is_read_again(env, monkeypatch):
     assert all("gain" in d for d in c.get("/api/datasets", params={"refresh": True}).json()["datasets"]) and len(calls) == 2
     c.get("/api/datasets", params={"refresh": True})
     assert len(calls) == 2
+
+
+# ----------------------------------------------------------------------------- settings profiles & the user's defaults
+
+def _job_of(env, body):
+    r = env.client.post("/api/jobs", json={"kind": "export", "folder": os.path.join(env.images, "M 42", "night1"), **body})
+    assert r.status_code == 200, r.text
+    return server.JOBS[r.json()["id"]]
+
+
+def test_user_defaults_apply_everywhere_and_restore_to_stock(env):
+    c = env.client
+    stock = c.get("/api/system").json()
+    body = {"params": {**stock["defaults"], "palette": "foraxx", "saturation": 1.3, "rotation": 90},
+            "stack_params": {**stock["stack_defaults"], "sigma_low": 5, "autofinish": True, "roi_target": "M 42"},
+            "export": {"quality": 90, "upscale": 1.0, "tiff": False}}
+    r = c.put("/api/settings/defaults", json=body).json()
+    assert {(x["group"], x["key"]) for x in r["changed"]} == {("params", "palette"), ("params", "saturation"), ("stack_params", "sigma_low"),
+                                                              ("stack_params", "autofinish"), ("export", "quality"), ("export", "tiff")}
+    now = c.get("/api/system").json()
+    assert now["defaults"]["palette"] == "foraxx" and now["defaults"].get("rotation") == stock["defaults"].get("rotation")
+    assert now["stack_defaults"]["sigma_low"] == 5 and now["export_defaults"]["quality"] == 90
+    # a job that names nothing gets them; what a job names wins; a queued job keeps what it was queued with
+    j = _job_of(env, {})
+    assert j["params"]["palette"] == "foraxx" and j["stack_params"]["sigma_low"] == 5 and j["export_opts"]["quality"] == 90
+    assert _job_of(env, {"params": {"palette": "sho"}})["params"]["palette"] == "sho"
+    v1 = c.post("/api/v1/jobs", json={"path": "M 42/night1", "kind": "export"}).json()
+    assert server.JOBS[v1["id"]]["stack_params"]["autofinish"] is True           # the user's own default over the "default" profile's
+    r = c.delete("/api/settings/defaults").json()
+    assert r["changed"] == [] and r["defaults"] == stock["defaults"] and r["stack_defaults"] == stock["stack_defaults"]
+    assert j["params"]["palette"] == "foraxx" and "palette" not in _job_of(env, {})["params"]
+
+
+def test_a_default_deconvolution_keeps_the_stars_tool(env):
+    c = env.client
+    stock = c.get("/api/system").json()["stack_defaults"]
+    c.put("/api/settings/defaults", json={"stack_params": {**stock, "deconv_method": "rl"}})
+    assert _job_of(env, {})["stack_params"]["deconv_stars_method"] == stock["deconv_stars_method"]
+    assert _job_of(env, {"stack_params": {"deconv_method": "graxpert"}})["stack_params"]["deconv_stars_method"] == ""      # the API's rule
+
+
+def test_settings_profiles_save_load_replace_delete(env):
+    c = env.client
+    p = {"name": "  My   nebula ", "params": {"palette": "sho", "not_a_setting": 1, "rotation": 90}, "stack_params": {"sigma_low": 6.0}, "export": {"quality": 88}}
+    r = c.post("/api/settings/profiles", json=p).json()
+    assert {k: v for k, v in r["profiles"]["My nebula"].items() if k != "updated"} == {"params": {"palette": "sho"}, "stack_params": {"sigma_low": 6.0}, "export": {"quality": 88}}
+    assert c.post("/api/settings/profiles", json=p).status_code == 409
+    assert c.post("/api/settings/profiles", json={**p, "params": {"palette": "hoo"}, "overwrite": True}).json()["profiles"]["My nebula"]["params"] == {"palette": "hoo"}
+    assert r["changed"] == []                                                     # a profile does not touch the defaults
+    listed = c.get("/api/v1/profiles").json()["profiles"]["My nebula"]
+    assert listed["user"] is True and listed["params"] == {"palette": "hoo"}
+    v1 = c.post("/api/v1/jobs", json={"path": "M 42/night1", "kind": "export", "profile": "My nebula"}).json()
+    j = server.JOBS[v1["id"]]
+    assert j["params"]["palette"] == "hoo" and j["stack_params"]["sigma_low"] == 6.0 and j["export_opts"]["quality"] == 88
+    for bad in ({"name": ""}, {"name": "imagemm"}, {"name": "x", "params": {"palette": "nope"}}, {"name": "x", "params": {"saturation": "much"}}, {"name": "x", "params": {"saturation": 99}}):
+        assert c.post("/api/settings/profiles", json=bad).status_code == 400, bad
+    assert c.delete("/api/settings/profiles", params={"name": "My nebula"}).json()["profiles"] == {}
+    assert c.delete("/api/settings/profiles", params={"name": "My nebula"}).status_code == 404
+
+
+def test_an_unreadable_settings_file_is_kept_aside(env):
+    os.makedirs(env.work, exist_ok=True)
+    with open(os.path.join(env.work, "settings.json"), "w") as f:
+        f.write("{broken")
+    assert env.client.get("/api/settings").json()["profiles"] == {}
+    assert open(os.path.join(env.work, "settings.json.bad")).read() == "{broken"

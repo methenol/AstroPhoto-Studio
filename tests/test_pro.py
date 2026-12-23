@@ -144,7 +144,12 @@ def test_autofinish_black_point_is_the_stf_shadows_clip_of_the_sky():
     img = np.clip(0.1 + 0.01 * rng.standard_normal((3, 300, 300)), 0, 1).astype(np.float32)
     bp, med, sig = af.black_point(img)
     assert med == pytest.approx(0.1, abs=0.002) and sig == pytest.approx(finish.mad_sigma(finish.luminance(img).ravel()), rel=0.05)
-    assert bp == pytest.approx(med - af.STF_SHADOWS * sig, abs=1e-6)
+    assert bp == pytest.approx(0.0, abs=0.003)                          # the sky is at its level: a cut would have to be lifted back
+    bp, med, sig = af.black_point(img + 0.3)                            # a bright sky: down to SKY_TARGET, never past the shadows clip
+    assert bp == pytest.approx((med - pro.SKY_TARGET) / (1 - pro.SKY_TARGET), abs=1e-6) and bp <= med - af.STF_SHADOWS * sig
+    wide = np.clip(0.4 + 0.12 * rng.standard_normal((3, 300, 300)), 0, 1).astype(np.float32)
+    bp, med, sig = af.black_point(wide)
+    assert bp <= med - af.STF_SHADOWS * sig + 1e-6
 
 
 def test_autofinish_gamut_fraction_counts_pinned_channels():
@@ -190,13 +195,32 @@ def test_the_chosen_palette_decides_and_the_oiii_boost_only_tunes_nbn(tmp_path, 
     monkeypatch.setattr(pro.Finisher, "_palette_nbn", lambda self, arr, boost: calls.append(("nbn", boost)) or arr)
     monkeypatch.setattr(pro.Finisher, "_palette_hubble", lambda self, arr, pal: calls.append(("hubble", pal)) or arr)
     monkeypatch.setattr(pro.Finisher, "_palette_pm", lambda self, arr, pal: calls.append(("pm", pal)) or arr)
+    monkeypatch.setattr(pro.Finisher, "_palette_normalised", lambda self, arr, pal: calls.append(("normalised", pal)) or arr)
     monkeypatch.setattr(pro.Finisher, "ha_luminance", lambda self, out, ha: out)
     arr = RNG.uniform(0.05, 0.3, (3, 32, 32)).astype(np.float32)
-    for pal, boost, want in (("hoo", 2.0, ("hubble", "hoo")), ("sho", 1.5, ("hubble", "sho")), ("foraxx", 2.0, ("pm", "foraxx")), ("nbn", 2.0, ("nbn", 2.0)), ("nbn", 1.0, ("nbn", 1.0))):
+    for pal, boost, want in (("hoo", 2.0, ("hubble", "hoo")), ("sho", 1.5, ("normalised", "sho")), ("foraxx", 2.0, ("pm", "foraxx")), ("nbn", 2.0, ("nbn", 2.0)), ("nbn", 1.0, ("nbn", 1.0))):
         calls.clear()
         fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "palette": pal, "oiii_boost": boost}, True, external=False)
         fin.colour(arr)
         assert calls == [want], (pal, boost, calls)
+
+
+@pytest.mark.parametrize("method", ["statstretch", "autoghs", "autostretch", "ghs2"])
+@pytest.mark.parametrize("pal,relative", [("sho", True), ("foraxx", True), ("hoo", False)])
+def test_a_remapped_palette_gets_the_datas_colour_back_after_every_stretch(tmp_path, monkeypatch, method, pal, relative):
+    """IC 1848 (2026-12-23): SHO was gold and blue after HyperMetric Stretch and grey after every other tool, whose pictures never had the subject's own
+    colour measured."""
+    h, w = 200, 300
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    neb = np.exp(-(((xx - 150) / 45) ** 2 + ((yy - 100) / 30) ** 2))
+    base = np.stack([0.01 + 6e-3 * neb, 0.01 + 2e-3 * neb, 0.01 + 2e-3 * neb]).astype(np.float32) + RNG.normal(0, 2e-5, (3, h, w)).astype(np.float32)
+    fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "palette": pal, "stretch_method": method}, True, external=False)
+    for f in ("_stretch_stat", "_stretch_ghs2"):
+        monkeypatch.setattr(pro.Finisher, f, lambda self, b: b)
+    monkeypatch.setattr(pro.Finisher, "_stretch_alt", lambda self, b, m: b)
+    fin.stretch_prepared(base)
+    got = fin.info.get("own_saturation")
+    assert (got is not None and 0.3 < got < 0.7) if relative else got is None
 
 
 def test_chroma_denoise_takes_the_colour_when_the_denoiser_cannot(tmp_path):
@@ -519,8 +543,8 @@ def test_the_final_midtones_are_solved_back_when_the_brightness_takes_the_sky_ov
     delivered failing its own gate, nothing in the record saying which number had been missed.  The step now solves
     the same midtones the ``sky_levelling`` switch solves - to the edge of the window - and records what it moved."""
     rec, p, sky_after = _finalise(tmp_path, monkeypatch, brightness=0.5)
-    assert p["sky_median_clamped"] == {"from": 0.2288, "to": 0.12, "brightness": 0.5}, p["sky_median_clamped"]
-    assert abs(sky_after - float(gates.LIMITS["sky_median"][1])) < 1e-3, sky_after
+    assert p["sky_median_clamped"] == {"from": 0.2288, "to": 0.118, "brightness": 0.5}, p["sky_median_clamped"]
+    assert abs(sky_after - (float(gates.LIMITS["sky_median"][1]) - pro.SKY_GUARD_MARGIN)) < 1e-3, sky_after
     assert rec["commands"][0] == f"mtf 0 {p['midtones']:.4f} 1"          # the command is the solved value, not the slider's
     assert p["midtones"] > finish.brightness_to_mid(0.5)                  # and it brightened nothing: the sky came down
 
@@ -563,7 +587,7 @@ def test_the_statistical_stretch_runs_once_with_its_own_black_clip(tmp_path, mon
         return a if "Statistical_Stretch.py" not in lines[0] else np.clip(a * 4.0, 0.0, 1.0).astype(np.float32)
 
     monkeypatch.setattr(pro.Finisher, "siril", siril)
-    fin = pro.Finisher(str(tmp_path), {}, post.DEFAULTS, False, external=False)
+    fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "stretch_method": "statstretch"}, False, external=False)
     fin.stretch(_linear_sky_picture())
     stat = [c for c in calls if "Statistical_Stretch.py" in c]
     assert len(stat) == 1 and "-noblackclip" not in stat[0], calls
@@ -717,3 +741,134 @@ def test_a_memoised_preview_chain_renders_what_the_full_chain_renders(tmp_path, 
         ran.clear()
         assert np.array_equal(got, render(p, None))
     assert np.array_equal(a, render(p0, None))
+
+
+# --- the ratio-preserving default finish (2026-12-23) -------------------------------------------------------------------------------
+
+def _colour_field(ratio=(1.0, 0.5, 0.4), peak=0.02, noise=2e-5, seed=3):
+    """A linear nebula of one colour on a grey sky."""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:300, 0:300]
+    g = np.exp(-(((x - 150) ** 2 + (y - 150) ** 2) / (2 * 35.0 ** 2)))
+    return np.stack([0.01 + peak * r * g + rng.normal(0, noise, g.shape) for r in ratio]).astype(np.float32)
+
+
+def test_own_colour_reads_the_subject_s_colour_over_the_sky():
+    own = gates.own_colour(_colour_field())
+    assert own["significant"] and abs(own["hsv"] - 0.6) < 0.02 and abs(own["sat"] - 0.6 / 1.4) < 0.02
+
+
+def test_own_colour_does_not_take_noise_for_colour():
+    """A grey subject at a low signal-to-noise reads saturated pixel by pixel; it holds no colour to restore or to lose."""
+    img = _colour_field(ratio=(1.0, 1.0, 1.0), peak=2e-4, noise=6e-4)
+    own = gates.own_colour(img)
+    assert not own["significant"]
+    assert gates.colour_kept(np.clip(img * 5, 0, 1), img) is None
+
+
+def test_colour_kept_tells_a_bleached_core_from_a_kept_one():
+    lin = _colour_field()
+    light = np.clip(lin - 0.01, 0, None) / 0.02
+    kept = 0.8 * light
+    bleached = 1.0 - (1.0 - light) ** 12                       # one steep curve on every channel
+    assert gates.colour_kept(kept, lin) > 0.9
+    assert gates.colour_kept(bleached, lin) < gates.LIMITS["subject_colour"]
+
+
+def test_hms_white_point_goes_below_and_above_the_data_s_one():
+    from sirilpipe import stretch
+    faint = np.linspace(0.0005, 0.006, 5000)
+    w, shown = stretch.hms_white_point(0.0008, faint, faint * 1.2, 0.007, 6.0, 0.10)
+    assert w < 0.2 and shown["bright_end"] <= stretch.HMS_SUBJECT_AIM + 1e-3 and shown["largest_channel"] <= stretch.HMS_CHANNEL_ROOM + 1e-3
+    bright = np.geomspace(0.001, 0.9, 5000)                    # M 42: the sky 0.0005 over black, the core near 1
+    w, shown = stretch.hms_white_point(0.0005, bright, bright * 1.3, 0.95, 6.0, 0.10)
+    assert w > 1.0 and shown["bright_end"] <= stretch.HMS_SUBJECT_AIM + 1e-3 and shown["largest_channel"] <= stretch.HMS_CHANNEL_ROOM + 1e-3
+
+
+def test_saturation_after_hms_is_relative_to_the_data(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **k: seen.append(lines) or arr)
+    img = np.clip(_colour_field(ratio=(1.0, 0.8, 0.8), peak=0.5) + 0.09, 0, 1)
+    shown = pro.Finisher._subject_saturation(img, finish.luminance(img))
+    fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "saturation": 1.0}, False, external=False, keep_pictures=False)
+    fin.info["own_saturation"] = None                          # no colour the data vouch for: nothing raised
+    fin.saturation(img)
+    assert not seen
+    fin.info["own_saturation"] = 2.0 * shown
+    fin.saturation(img)
+    assert len(seen) == 1 and abs(fin.records[-1]["params"]["factor"] - 2.0) < 0.05
+
+
+def test_the_colour_preserving_star_stretch_clips_no_channel(tmp_path, monkeypatch):
+    monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **k: np.zeros_like(arr))
+    fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "star_color_preservation": 1.0}, False, external=False, keep_pictures=False)
+    star = np.array([0.9, 0.5, 0.3], np.float32)[:, None, None] * np.ones((3, 8, 8), np.float32)
+    out = fin.stars(star)
+    assert out.max() <= pro.STAR_PEAK + 1e-6 and np.allclose(out[1] / out[0], 0.5 / 0.9, atol=1e-3)
+
+
+def test_a_bright_star_has_no_flat_coloured_disc(tmp_path, monkeypatch):
+    """The colour fades into the core: along a saturated star's radius every channel falls monotonically (no white dot on a flat disc)."""
+    monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **k:
+                        pro.mtf_curve(np.clip(arr, 0, 1), pro.star_stretch_m(pro.STAR_STRETCH)).astype(np.float32))
+    fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "star_color_preservation": 0.5}, False, external=False, keep_pictures=False)
+    r = np.linspace(0, 12, 64)
+    star = np.stack([a * np.exp(-r ** 2 / 8.0) for a in (0.5, 0.7, 1.0)]).astype(np.float32)[:, None, :] * np.ones((3, 4, 64), np.float32)
+    out = fin.stars(star)[:, 0]
+    assert (np.diff(out, axis=1) <= 1e-6).all()
+    assert out[:, 0].min() > 0.97                              # the core is white
+    assert out[2, 40] > 1.2 * out[0, 40]                       # the wings keep the star's blue
+
+
+def test_the_finished_starless_is_denoised_after_the_contrast_steps(tmp_path):
+    fin = pro.Finisher(str(tmp_path), {}, dict(post.DEFAULTS), False, external=True, keep_pictures=False)
+    a = np.full((3, 16, 16), 0.2, np.float32)
+    assert fin.final_denoise(a) is a                           # no denoiser ran: nothing to repeat
+    fin.denoiser = ("tool", lambda amount, x: (x * amount, "cmd"), 1.0, 0.8)
+    assert np.allclose(fin.final_denoise(a), 0.16)
+    assert fin.records[-1]["step"] == "noise reduction (finished starless)" and fin.records[-1]["params"] == {"amount": 0.8}
+
+
+def _dual_band_nebula():
+    """Ha fronts and an OIII cavity 8 x fainter, with the Ha leak of a light-pollution filter in green and blue, stretched."""
+    y, x = np.mgrid[0:240, 0:240]
+    r = np.hypot(x - 120, y - 120)
+    ha = 0.40 * np.exp(-((r - 60) / 10.0) ** 2) + 0.08 * (r < 60)
+    o3 = 0.05 * np.exp(-(r / 25.0) ** 2)
+    n = np.random.default_rng(4).normal(0, 1e-3, (3, 240, 240))
+    return np.clip(np.stack([0.10 + ha, 0.10 + o3 + 0.2 * ha, 0.10 + o3 + 0.1 * ha]) + n, 0, 1).astype(np.float32), r
+
+
+@pytest.mark.parametrize("pal", ["sho", "hso"])
+def test_a_hubble_palette_shows_two_colours(tmp_path, pal):
+    """Unnormalised, SHO was green everywhere (IC 1848 2026-12-23): the fronts must be gold (R > G > B), the cavity blue, the sky neutral."""
+    arr, r = _dual_band_nebula()
+    fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "palette": pal}, True, external=False, keep_pictures=False)
+    out = fin.colour(arr)
+    front, cavity, sky = (np.median(out[:, m], axis=1) for m in (np.abs(r - 60) < 4, r < 12, r > 105))
+    assert front[0] > front[2] + 0.1 and front[1] > front[2], front
+    assert cavity[2] > cavity[0] + 0.05, cavity
+    assert np.ptp(sky) < 0.01, sky
+
+
+def test_the_line_denoiser_removes_blotches_and_keeps_the_nebula():
+    import cv2
+    rng = np.random.default_rng(3)
+    y, x = np.mgrid[0:900, 0:900]
+    neb = 0.2 * np.exp(-((x - 450) ** 2 + (y - 450) ** 2) / (2 * 40.0 ** 2))
+    blot = cv2.GaussianBlur(rng.normal(0, 1, (900, 900)).astype(np.float32), (0, 0), 12)
+    blot *= 0.004 / blot.std()
+    img = (0.1 + neb + blot).astype(np.float32)
+    sky = np.hypot(x - 450, y - 450) > 150
+    out = pro.nbn.denoise_line(img, sky)
+    assert out[sky].std() < 0.6 * img[sky].std()
+    assert abs(float(out[440:460, 440:460].mean() - img[440:460, 440:460].mean())) < 0.01
+
+
+def test_a_colour_step_does_not_drive_a_channel_to_its_ceiling():
+    before = np.array([0.9, 0.5, 0.2], np.float32)[:, None, None] * np.ones((3, 4, 4), np.float32)
+    out = np.array([1.0, 0.45, 0.05], np.float32)[:, None, None] * np.ones((3, 4, 4), np.float32)
+    held = pro.hold_gamut(out, before)
+    assert held.max() <= 0.98 + 1e-6 and held[0, 0, 0] > held[1, 0, 0] > held[2, 0, 0]
+    assert np.allclose(pro.finish.luminance(held), pro.finish.luminance(out), atol=1e-5)
+    assert np.array_equal(pro.hold_gamut(before, before), before)

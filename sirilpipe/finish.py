@@ -485,9 +485,8 @@ def _sky_mask(plane: np.ndarray, fraction: float = BAND_SKY_FRACTION, edge: int 
 
 def is_narrowband(filter_name: str | None) -> bool:
     """A dual-band (Ha + OIII) filter: Seestar LP, DWARF Duo-Band, L-eNhance / L-eXtreme, ..."""
-    import re
-    n = re.sub(r"[^A-Z0-9]", "", (filter_name or "").upper())
-    return n in {"LP", "DUO", "DUAL", "DUOBAND", "DUALBAND", "LENHANCE", "LEXTREME", "LULTIMATE", "HOO"}
+    from .dataset import is_dualband                   # one list: this one had fallen behind the dataset's
+    return is_dualband(filter_name or "")
 
 
 

@@ -42,7 +42,10 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
 
 1. **Scan** FITS subs (DWARF `DWARF_RAW_*`, Seestar `*_sub`, generic `lights/`), skipping failed and
    stacked frames; group by object / filter / exposure / gain; several nights stack together; several
-   exposure lengths of one object become an HDR pair.
+   exposure lengths of one object become an HDR pair. The blend applies the gain it measures on stars whatever it is (0.1 - 10), counts the noise
+   that gain brings (variance / gain²), and matches the star sizes on the median star per colour, so single false detections do not set the blur.
+   Each exposure's stack is placed where Siril's registered sequence says its frames lie (projected frame outlines missed by tens of pixels when binned
+   and full-resolution subs were registered together: every star twice), and the place is checked against the stars (`stackpost.place`).
 2. **Calibrate** — DWARF darks from `CALI_FRAME` (exact exposure and gain, nearest temperature), flats
    when the filter code is unambiguous, bias only for flats; generic `darks/flats/bias` folders or
    master files; raw calibration frames are stacked by Siril. `-cfa -equalize_cfa -cc=dark`.
@@ -57,7 +60,9 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    them.  `dark_optimisation` (off) adds Siril's `calibrate -bias -dark -opt`; it is refused, with the reason in
    `state.json`, when the bias master's level is above the dark's (DWARF 3's only bias is its flats').
 4. **Integrate** — `seqapplyreg` with Bayer drizzle (1×, pixfrac 1; 2× only for well-sampled, large
-   sets), `-framing=max`, photometric normalisation, then Siril's `stack` with **noise weights** and, by default,
+   sets), `-framing=max`, photometric normalisation (`sirilpipe/photonorm.py`; drizzle's single empty pixels are closed before the border is eroded, and a
+   group whose reference has too few stars falls back to another group's; the stars are those at least half of up to 6 frames show at one place on
+   the sky, so a hot pixel is none; each exposure group is scaled to its typical sub, not to its reference, which can be a hazy one), then Siril's `stack` with **noise weights** and, by default,
    **compare-warp artifact rejection** instead of a per-pixel clipping; 32-bit output; auto-crop to the covered area;
    plate solve.
    *Rejection* (`rejection`, `sirilpipe/compare_warp.py`): the HSC survey's compare-warp algorithm (Aihara et al. 2019,
@@ -177,18 +182,26 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    cast is generated downstream of the data — the gate reads 0.88 on the registered stack, 1.55 on the restoration, 1.98 on the linear and 3.41 on the starless — and
    running Siril's refused step on that frame made it **worse** (a 1.89 → 3.44) because its model came back 10x the sky's tilt, anti-correlated with it (corr -0.23 in R)
    and full of the nebula's red;
-   **Statistical Stretch** (Seti Astro, `pyscript Statistical_Stretch.py`, median 0.10 for a small subject / 0.25 frame-filling) as the default; or the **GHS two-pass stretch** by `ght` (pass 1 SP at the histogram's left half-maximum, b 10, D raised until the background reaches 0.10; `linstretch -BP` at the histogram toe;
+   **VeraLux HyperMetric Stretch** (`hms`, siril-scripts, its `process_veralux_v6` called headless) as the default: it stretches the lightness and keeps
+   the channel ratios, where a curve applied to each channel drives the bright ones to 1 together (M 42 kept 7 % of its linear colour, M 31 5-10 %).
+   Its black point lies where the sky's own colour unevenness is at most `HMS_SKY_COLOUR` of the sky's height (never nearer than the histogram toe); its
+   white point (`hms_white_point`) is solved so that the subject's bright end is shown at `HMS_SUBJECT_AIM` and its largest channel under
+   `HMS_CHANNEL_ROOM` - below the data's 1 for a faint nebula, above it for a subject that fills the range (M 42) - and `hdr` is its *Protect highlights b*
+   (0.5 = the script's 6). After it `saturation` is relative to the data: 1 = the colour of the subject's linear light over the sky (`gates.own_colour`, noise
+   removed; nothing is raised when the data hold no significant colour). Or **Statistical Stretch** (Seti Astro, `pyscript Statistical_Stretch.py`, median 0.10 for a small subject / 0.25 frame-filling); or the **GHS two-pass stretch** by `ght` (pass 1 SP at the histogram's left half-maximum, b 10, D raised until the background reaches 0.10; `linstretch -BP` at the histogram toe;
    pass 2 SP on the nebula mask's median, b 4, D 1, LP = background, HP < 1 when `hdr` is on) — alternatives `statstretch` (`pyscript Statistical_Stretch.py -median 0.10|0.25 -sigma 5 -linked`),
-   `autoghs`, `modasinh`, `autostretch`, `hms` (each after `linstretch -BP` at the histogram toe, its one parameter raised until the background is 0.10); highlights (GHS HP / Statistical Stretch `-hdr` / Wavescale HDR); NoiseXTerminator on the stretched starless
-   (`--di --dn`, `--dc 0.95`; GraXpert fallback; Cosmic Clarity Denoise instead with `cc_denoise`) — the amount is a floor, not a ceiling: the sky
+   `autoghs`, `modasinh`, `autostretch` (each after `linstretch -BP` at the histogram toe, its one parameter raised until the background is 0.10); highlights (GHS HP / Statistical Stretch `-hdr` / Wavescale HDR); NoiseXTerminator on the stretched starless
+   (`--di --dn`, `--dc 0.95`; once more on the finished starless, `final_denoise`; GraXpert fallback; Cosmic Clarity Denoise instead with `cc_denoise`) — the amount is a floor, not a ceiling: the sky
    the tool leaves is measured with the export's own statistic (`gates.pixel_noise`) and, while it sits above the `sky_pixel_noise` limit, the same
    tool is re-run harder up to its own maximum (at most `pro.DENOISE_ESCALATION` extra passes, the ladder ending on the ceiling), a harder pass
    that newly fails any other gate being refused and every attempt recorded in the chain; Cosmic Clarity Sharpen on the recombined image with `cc_sharpen`; dual-band palette by
    **Hubble_Palette_from_Dual-Band_OSC.py** itself (siril-scripts, Carlo Mollicone – AstroBOH; GUI-only, run headless inside Siril by
    `sirilpipe/hubble_palette_worker.py`, which selects the palette and formula preset and presses its *Apply*): HOO (default, Classic or
    Improved) and the Hubble-like SHO / HSO / OSH / OHS / HOS with its synthetic SII, presets Classic / Improved / Advanced / NonLinear S2
-   (`hubble_formula`); SCNR after the Ha-in-green palettes (SHO, OHS); foraxx / hoo_warm by `pm`; NBN port as the palette `nbn` (its OIII boost `oiii_boost`); broadband `rmgreen 3`; local contrast by `clahe`
-   under a mask (150 and 40 px) whose sky floor is the frame's own for one tile in from each edge, where that band is sky rather than the subject (`edge_sky_floor`); the GHS saturation stretch (`ght -sat`, D fitted so the subject's mean saturation reaches its target, under the range mask); stars by the Seti Star Stretch (`mtf 0 0.004098 1`), magenta fix, DSA star reduction and a screen recombination
+   (`hubble_formula`); with `hubble_formula` auto the Hubble-like palettes, and foraxx always, first get OIII = (G + B - 0.3 Ha) / 2 **normalised to the level of Ha**
+   (NarrowbandNormalization, `nbn.normalise_oiii`, `oiii_boost`), SII = Ha^1.4 normalised as well, average-neutral SCNR on SHO / OHS, and an equal sky level per channel
+   (`_neutral_sky`); before the raise the OIII plane's 8-128 px noise is shrunk by a 3-sigma starlet garrote (`nbn.denoise_line`): unnormalised, OIII is several times fainter than Ha and every mapping came out in one colour (IC 1848 2026-12-23: SHO green, foraxx orange); foraxx / hoo_warm by `pm`; NBN port as the palette `nbn` (its OIII boost `oiii_boost`); broadband `rmgreen 3`; local contrast by `clahe`
+   under a mask (150 and 40 px) whose sky floor is the frame's own for one tile in from each edge, where that band is sky rather than the subject (`edge_sky_floor`); the GHS saturation stretch (`ght -sat`, D fitted so the subject's mean saturation reaches its target, under the range mask; `hold_gamut` keeps any channel from being driven to its ceiling); stars by the Seti Star Stretch (`mtf 0 0.004098 1`), magenta fix, DSA star reduction and a screen recombination
    (`pm "~(~$starless$*~$stars$)"`); black point at the toe and `icc_convert_to sRGB relative`; sRGB JPEG + 16-bit TIFF + the JSON sidecar.  The exporter computes and prints the
    **gates** of research/FINISH-SPEC.md (`gates.py`) and stores them in the sidecar; the dataset card (`status.export_gates`) and the exports list
    (`GET /api/exports`, `gates.verdict`) show that verdict, so a render that failed its own gates is never handed out
@@ -269,7 +282,7 @@ The `docker`-marked test runs the pipeline inside the image on a NAS dataset.
 | Calibration panel | masters found beside the session, DWARF CALI_FRAME matching, overrides |
 | Frames tab | per-frame FWHM, roundness, background, star count from Siril's registration; overrides |
 | Colour calibration from the stars' physics | Siril SPCC with the Siril SPCC database (narrowband mode for dual-band), online Gaia DR3; the chunk of the Gaia catalogue covering the field (1 of 48) is fetched once and cached under `.home/.local/share/siril/siril_cat1_healpix8_xpsamp` so later fields in that region calibrate offline (`-catalog=localgaia`); a failed SPCC is retried once, then the stars white balance + neutralisation |
-| Gradient removal against a sky survey | NSNS DR0.2 through CDS hips2fits (`sirilpipe/skyref.py`), `bg_method` auto / reference |
+| Gradient removal against a sky survey | NSNS DR0.2 through CDS hips2fits (`sirilpipe/skyref.py`), `bg_method` auto / reference; refused below 60 % *survey* coverage, separately from the share of star-free sky (at least 20 %); the survey's scale is fitted on structure smaller than 1/16 of the long side, so a gradient cannot bias it |
 | Auto-finish | published rules on the image's own measurements (no reference images) |
 | Reference looks | the 58 reference photographs' statistics (`sirilpipe/looks.py`, data kept): no objective uses them - Auto-finish measures the image itself, the finishing task scores structural fidelity |
 | AI star remover | StarXTerminator, else StarNet2 (`star_removal`); Cosmic Clarity DarkStar on request |

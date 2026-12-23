@@ -42,13 +42,23 @@ MIN_VALID = 0.2              # an aperture needs this fraction of its pixels wit
                              # of the valid pixels x the aperture's area.  A 1x Bayer drizzle's identity frame (the registration's
                              # reference) holds red / blue in 25 % of its pixels - at 0.6 it had no factor and the whole M 81 stack fell
                              # back to addscale (2026-11-23)
+CONFIRM_FRAMES = 6           # frames the stars are looked for in: one is a star when at least half of those that cover it show it
+CONFIRM_TOL = 2.5            # px on the canvas
 MIN_STARS_RETRY = 3          # a frame short of MIN_STARS common stars: its factor from this many, else no photometric normalisation
 
 
 def _placements(seq_file: str) -> tuple[dict[int, tuple[int, int, int, int]], tuple[int, int]]:
     """{file number: (ox, oy, w, h)} of a registered sequence on its -framing=max canvas, and the canvas (W, H)."""
     from .imagemm_stage import read_seq, sequence_placements
-    sizes = {tuple(int(v) for v in ln.split()[3].split(",")) for ln in read_seq(seq_file)["lines"] if ln.startswith("I ")}
+    seq = read_seq(seq_file)
+    if all(len(ln.split()) < 4 for ln in seq["lines"] if ln.startswith("I ")):
+        # one framing for every frame (-framing=current / min / cog): Siril writes no size per frame, and each covers the whole canvas
+        from astropy.io import fits
+        base = os.path.join(os.path.dirname(seq_file), f"{os.path.basename(seq_file)[:-4]}{seq['nums'][0]:05d}")
+        hdr = fits.getheader(next(p for e in (".fit", ".fits", ".fts") if os.path.exists(p := base + e)))
+        W, H = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+        return {k: (0, 0, W, H) for k in seq["nums"]}, (W, H)
+    sizes = {tuple(int(v) for v in ln.split()[3].split(",")) for ln in seq["lines"] if ln.startswith("I ")}
     if len(sizes) == 1:
         try:                                          # (one size, e.g. -framing=current: the canvas is the frame)
             W, H = next(iter(sizes))
@@ -96,7 +106,11 @@ def detect_stars(img: np.ndarray, radius: float) -> list[tuple[float, float]]:
     order = np.argsort(-sm[ys, xs])
     ys, xs = ys[order], xs[order]
     edge = int(np.ceil(radius + 12))
-    good = cv2.erode(have.astype(np.uint8), np.ones((2 * edge + 1, 2 * edge + 1), np.uint8)).astype(bool)
+    # the frame's border and its large gaps, not single pixels: a dark-subtracted short sub holds scattered pixels at exactly 0 (= "no data"), and one
+    # of them anywhere in the box refused the star - C 20's 15 s reference gave 0 stars, so no frame could be normalised (331 of 331, 2026-12-18) and
+    # the outlier rejection worked on unscaled frames.  aperture_fluxes leaves such pixels out of each measurement itself (MIN_VALID)
+    solid = cv2.morphologyEx(have.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    good = cv2.erode(solid, np.ones((2 * edge + 1, 2 * edge + 1), np.uint8)).astype(bool)
     peak_all = cv2.dilate(img.max(axis=0), np.ones((5, 5), np.uint8))
     iso = ISOLATION * radius
     out: list[tuple[float, float]] = []
@@ -140,6 +154,42 @@ def aperture_fluxes(img: np.ndarray, stars: list[tuple[float, float]], radius: f
     return out
 
 
+def confirmed_stars(frames: dict[int, str], places: dict, ref: int, radius: float, refs: dict[int, int] | None = None) -> list[tuple[float, float]]:
+    """(x, y) on the canvas of the stars the photometry uses: detected in the group references and a spread of other frames, and kept when at least
+    half of the frames that cover the position show them.  The sky stays where it is in the registered frames; a hot pixel moves with the dither.
+    The list used to be one frame's detections: on C 20 the 15 s reference's were hot pixels, its frames were scaled by 0.15 to 14.6, and the
+    exposure blend put a green disc on every bright star (2026-12-23).  With too few frames to compare (one), that frame's own."""
+    first = [ref] + sorted(set((refs or {}).values()) - {ref})
+    rest = [k for k in sorted(frames) if k not in first]
+    more = max(0, CONFIRM_FRAMES - len(first))
+    picks = [k for k in first if k in frames] + ([rest[int(i)] for i in np.unique(np.linspace(0, len(rest) - 1, more).round())] if rest and more else [])
+    found = {}
+    for k in picks:
+        ox, oy = places[k][:2]
+        found[k] = np.array([(x + ox, y + oy) for x, y in detect_stars(_read(frames[k]), radius)], np.float64).reshape(-1, 2)
+    if len(picks) < 2:
+        return [tuple(p) for p in found[ref]]
+    margin = radius + 13.0
+    out: list[tuple[float, float]] = []
+    for k in sorted(picks, key=lambda k: -len(found[k])):           # the deepest frame's list first, the others add what it lacks
+        for x, y in found[k]:
+            if out and np.min(np.hypot(*(np.array(out) - (x, y)).T)) < ISOLATION * radius:
+                continue
+            seen = cover = 0
+            for j in picks:
+                px, py, pw, ph = places[j]
+                if not (px + margin <= x < px + pw - margin and py + margin <= y < py + ph - margin):
+                    continue
+                cover += 1
+                f = found[j]
+                seen += bool(len(f) and np.min(np.hypot(f[:, 0] - x, f[:, 1] - y)) <= CONFIRM_TOL)
+            if seen >= 2 and seen >= 0.5 * cover:
+                out.append((float(x), float(y)))
+        if len(out) >= MAX_STARS:
+            break
+    return out[:MAX_STARS]
+
+
 def measure(seq_file: str, frames: dict[int, str], ref: int, radius: float,
             groups: dict[int, int] | None = None, refs: dict[int, int] | None = None, progress=None) -> dict:
     """Photometric factors of the registered frames: {"factors": {file number: [k per channel] or None}, "stars",
@@ -147,10 +197,7 @@ def measure(seq_file: str, frames: dict[int, str], ref: int, radius: float,
     registered frame path; ``ref``: the reference frame (its pixels must hold data - not a Bayer-lattice frame);
     ``groups`` / ``refs``: frame -> group and group -> its own reference (each group scaled to its reference)."""
     places, canvas = _placements(seq_file)
-    rimg = _read(frames[ref])
-    stars_f = detect_stars(rimg, radius)
-    ox, oy = places[ref][:2]
-    stars_c = [(x + ox, y + oy) for x, y in stars_f]               # canvas coordinates
+    stars_c = confirmed_stars(frames, places, ref, radius, refs)    # canvas coordinates
     fl: dict[int, np.ndarray] = {}
     n = len(frames)
     for i, (num, path) in enumerate(sorted(frames.items())):
@@ -187,6 +234,20 @@ def measure(seq_file: str, frames: dict[int, str], ref: int, radius: float,
         scatter[num] = sc if ks else None
     return {"factors": factors, "scatter": scatter, "few_stars": few, "stars": len(stars_c), "reference": ref, "radius_px": round(radius, 2),
             "canvas": list(canvas), "groups_references": {str(g): r for g, r in refs.items()}}
+
+
+def typical_scale(factors: dict[int, list[float]], groups: dict[int, int], exptimes: dict[int, float | None], refs: dict[int, int]) -> dict[int, list[float]]:
+    """Each group's factors divided, per channel, by their median over its frames of the reference's exposure: the group lands at the brightness of its
+    typical sub instead of its reference's.  The reference is the sharpest sub, and a hazy one with few stars left can be that (C 20 2026-12-23: 50 stars
+    against 125; its group came out 5 - 8 x too faint for its exposure, which is what the HDR blend reads its radiance from)."""
+    out = {}
+    for g, r in refs.items():
+        own = [k for k in factors if groups.get(k, 0) == g]
+        like = [factors[k] for k in own if exptimes.get(k) == exptimes.get(r)] or [factors[k] for k in own]
+        if like:
+            m = np.median(np.array(like, np.float64), axis=0)
+            out.update({k: [float(x) for x in np.array(factors[k]) / m] for k in own})
+    return {k: out.get(k, v) for k, v in factors.items()}
 
 
 def apply(frames: dict[int, str], factors: dict[int, list[float] | None], progress=None) -> int:
@@ -259,6 +320,7 @@ def normalise_sequence(process: str, seq: str, rows: list[dict], inc: list[int],
                 "why": (f"{len(missing)} frame(s) with fewer than {MIN_STARS_RETRY} measurable common stars: "
                         + ", ".join(str(rows[row_of[k]].get("name")) for k in missing[:5])) if missing
                 else f"only {rep['stars']} stars on the reference frame"}
+    rep["factors"] = typical_scale(rep["factors"], groups, {k: rows[row_of[k]].get("exptime") for k in frames}, refs)
     apply(frames, rep["factors"], progress)
     ks = np.array([v for v in rep["factors"].values()])
     sc = np.array([v for v in rep["scatter"].values() if v])

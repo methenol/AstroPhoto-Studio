@@ -39,7 +39,12 @@ STAT_SIGMA = 5.0                    # Statistical_Stretch.py's default black poi
 STAT_HDR_KNEE = 0.75                # Statistical_Stretch.py's default HDR knee
 HMS_SCRIPT = "VeraLux/VeraLux_HyperMetric_Stretch.py"      # siril-scripts, Riccardo Paterniti, GPL-3.0-or-later (v1.5.2 read)
 HMS_ENTRY = "process_veralux_v6"                          # the function the script's PROCESS button calls (GUI-free numpy)
-HMS_B = 6.0                                               # "Protect highlights b": the GUI's default
+HMS_B = 6.0                                               # "Protect highlights b": the GUI's default (= the ``hdr`` setting's default 0.5, see hms_protect)
+HMS_SKY_COLOUR = 0.06                                     # the sky's residual colour unevenness as a share of (sky - black point), at most (pro.Finisher._hms_black_point)
+HMS_SUBJECT_AIM = 0.72                                    # display level of the subject's bright end (hms_white_point): below HMS's colour convergence to white (L^3.5: 32 % at 0.72, given back by the saturation step)
+HMS_WHITE_MAX = 30.0                                      # the highest white point (in units of the data's 1)
+HMS_CHANNEL_ROOM = 0.90                                   # the largest channel of 99.9 % of the subject: the room the local contrast and the saturation need below 1
+HMS_WHITE_PERCENTILE = 99.98                              # the white point stays above all but 0.02 % of the pixels (the clipping gate: 0.05 %)
 HMS_CONVERGENCE = 3.5                                     # "Color convergence": the GUI's default (only matters for colour images)
 HMS_PROFILE = "Rec.709 (Recommended)"
 MODASINH_SP_SIGMAS = -1.2           # modasinh: SP this many noise sigmas from the sky mode: the left half-maximum of the sky peak (as autoghs / the GHS recipe); above the sky the
@@ -53,6 +58,58 @@ def autoghs_shadowsclip(lum: np.ndarray, sky: float, noise: float) -> float:
     med, sd = float(np.median(x)), float(np.std(x))
     sp = max(float(sky) + AUTOGHS_K * float(noise), 0.0)
     return float((sp - med) / sd) if sd > 0 else 0.0
+
+
+def hms_curve(x, d: float, b: float):
+    """VeraLux ``hyperbolic_stretch`` (SP 0): what HMS does to the lightness."""
+    lo = np.arcsinh(b)
+    return (np.arcsinh(d * np.asarray(x, np.float64) + b) - lo) / (np.arcsinh(d + b) - lo)
+
+
+def hms_white_point(sky: float, lum: np.ndarray, peak: np.ndarray, floor: float, b: float, sky_aim: float,
+                    aim: float = HMS_SUBJECT_AIM, room: float = HMS_CHANNEL_ROOM) -> tuple[float, dict]:
+    """(white point, what it shows) for HMS on black-pointed data: the linear level that becomes 1 before the stretch.
+
+    HMS spreads its curve up to 1.0, and a nebula whose brightest part sits at 0.006 over the black point (NGC 281) then uses a third of the
+    display.  The white point goes down from 1 as far as the subject (``lum`` its lightness, ``peak`` its largest channel, same pixels) allows:
+    its bright end (99.5 %) is shown at ``aim`` at most, and the largest channel of 99.9 % of it at ``room`` at most - a deep red reaches the end
+    of its channel at a third of the lightness, so a lightness aim alone clipped 3 % of the Rosette.  Never below ``floor`` (the brightest
+    structure).  The curve is concave through (0, 0) and (sky, sky_aim), so a level k x the sky's height above black is never shown above
+    k x sky_aim: a faint subject or noise is not lifted into a bright one, whatever the aim."""
+    lum, peak = np.maximum(np.asarray(lum, np.float64), 1e-12), np.asarray(peak, np.float64)
+    ratio = peak / lum
+
+    def shown(w: float) -> tuple[float, float]:
+        x0, lo, hi = min(sky / w, 1.0), 0.0, 7.0
+        for _ in range(50):                                        # HMS's own solve: Log D that takes the sky to its aim
+            m = 0.5 * (lo + hi)
+            lo, hi = (m, hi) if hms_curve(x0, 10.0 ** m, b) < sky_aim else (lo, m)
+        l = hms_curve(np.minimum(lum / w, 1.0), 10.0 ** lo, b)
+        k = l ** HMS_CONVERGENCE                                    # its colour convergence: the ratios go to 1 as the lightness does
+        return float(np.percentile(l, 99.5)), float(np.percentile(l * (ratio * (1.0 - k) + k), 99.9))
+
+    fits = lambda v: v[0] <= aim and v[1] <= room                   # noqa: E731
+    lo_w = float(np.clip(max(floor, sky / max(sky_aim, 1e-6)), 1e-6, 1.0))   # below sky / sky_aim even a straight line shows the sky above its aim
+    w = 1.0
+    if not fits(shown(1.0)):
+        # a subject whose range fills the curve (M 42: the sky 0.0005 over black, the core 0.8, its red past 1): the white point goes above the data's 1,
+        # so the same single curve ends below white.  Monotonic, unlike a second stretch blended over the core, which left a dark ring round it.
+        a, c = 0.0, np.log(HMS_WHITE_MAX)
+        for _ in range(30):
+            m = 0.5 * (a + c)
+            a, c = (a, m) if fits(shown(float(np.exp(m)))) else (m, c)
+        w = float(np.exp(c))
+    else:
+        if fits(shown(lo_w)):
+            w = lo_w
+        else:
+            a, c = np.log(lo_w), 0.0
+            for _ in range(30):
+                m = 0.5 * (a + c)
+                a, c = (a, m) if fits(shown(float(np.exp(m)))) else (m, c)
+            w = float(np.exp(c))
+    l, p = shown(w)
+    return w, {"bright_end": round(l, 3), "largest_channel": round(p, 3)}
 
 
 def community_python() -> str | None:
@@ -164,7 +221,12 @@ class SirilStretcher:
         if not py or not script:
             raise SirilError("the pyscript virtualenv or the siril-scripts clone is missing: HyperMetric Stretch cannot run")
         fin = os.path.join(self.work, f"{tag}_in.npy")
-        np.save(fin, np.ascontiguousarray(plane, dtype=np.float32))
+        # HMS takes its own black anchor from the image (the darkest 0.5 % of the pixels, less 0.00025).  The black point is already at 0 here, and on data
+        # scaled to a white point that percentile is a real sky level: a second black point, another one on the mono trial than on the RGB image (NGC 281:
+        # sky asked at 0.10, delivered at 0.21).  A black margin of 1 % of the rows, cut off again below, keeps its anchor at 0.
+        margin = max(1, int(np.ceil(0.01 * plane.shape[-2])))
+        pad = [(0, 0)] * (plane.ndim - 2) + [(margin, 0), (0, 0)]
+        np.save(fin, np.ascontiguousarray(np.pad(plane, pad), dtype=np.float32))
         worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "community_worker.py")
         prefix = os.path.join(self.work, f"{tag}_out")
         cmd = [py, worker, "--script", script, "--entry", HMS_ENTRY, "--input", fin, "--output-prefix", prefix, "--kwargs", json.dumps(kwargs_list)]
@@ -176,7 +238,8 @@ class SirilStretcher:
             if r.returncode != 0:
                 raise SirilError(f"HyperMetric Stretch worker failed (exit {r.returncode}): " + (r.stderr or r.stdout).strip().splitlines()[-1][:300])
             for i in range(len(kwargs_list)):
-                outs.append(np.load(f"{prefix}_{i}.npy"))
+                o = np.load(f"{prefix}_{i}.npy")
+                outs.append(o[margin:] if o.ndim == 2 or o.shape[-1] == 3 and o.shape[0] != 3 else o[:, margin:])
         finally:
             for f in [fin] + [f"{prefix}_{i}.npy" for i in range(len(kwargs_list))]:
                 try:
@@ -186,10 +249,19 @@ class SirilStretcher:
         self.calls.append({"tag": tag, "worker": cmd, "seconds": round(time.time() - t0, 1)})
         return outs
 
+    protect_b = HMS_B
+
     @staticmethod
-    def hms_kwargs(log_d: float) -> dict:
-        return {"log_D": float(log_d), "protect_b": HMS_B, "convergence_power": HMS_CONVERGENCE, "working_space": HMS_PROFILE, "processing_mode": "scientific",
-                "color_grip": 1.0, "shadow_convergence": 0.0, "linear_expansion": 0.0, "use_adaptive_anchor": True}
+    def hms_protect(hdr: float) -> float:
+        """The ``hdr`` setting as HMS's own highlight control "Protect highlights b": 0.5 (the default) = the script's default 6, 0 -> 3, 1 -> 9, 1.5 -> 12."""
+        return HMS_B * (0.5 + float(np.clip(hdr, 0.0, 1.5)))
+
+    def hms_kwargs(self, log_d: float) -> dict:
+        # The adaptive anchor (the histogram's 6 % rise) is off: it moves the black point back to 1 - 3 sigma below the sky, and the colour ratios
+        # this stretch keeps are (channel - anchor) / (lightness - anchor) - the closer the anchor, the larger the sky's colour noise.  The black
+        # point is set before the call (pro.Finisher._hms_black_point).
+        return {"log_D": float(log_d), "protect_b": float(self.protect_b), "convergence_power": HMS_CONVERGENCE, "working_space": HMS_PROFILE,
+                "processing_mode": "scientific", "color_grip": 1.0, "shadow_convergence": 0.0, "linear_expansion": 0.0, "use_adaptive_anchor": False}
 
     # ------------------------------------------------------------------ levels of a stretched copy
     @staticmethod
@@ -207,8 +279,8 @@ class SirilStretcher:
     def command(self, method: str, value: float | None, ctx: dict) -> list[str]:
         """The Siril script lines of ``method`` at the trial / fitted ``value`` of its free parameter."""
         if method == "hms":
-            return [f"# VeraLux HyperMetric Stretch ({HMS_SCRIPT}, v1.5.2), GUI settings: processing mode Scientific, sensor profile {HMS_PROFILE}, Log D {value:.3f}, Protect highlights b {HMS_B:g}, "
-                    f"Color convergence {HMS_CONVERGENCE:g}, Color grip 1, Shadow convergence 0, Linear expansion 0, Adaptive anchor on; called headless as "
+            return [f"# VeraLux HyperMetric Stretch ({HMS_SCRIPT}, v1.5.2), GUI settings: processing mode Scientific, sensor profile {HMS_PROFILE}, Log D {value:.3f}, Protect highlights b {self.protect_b:g}, "
+                    f"Color convergence {HMS_CONVERGENCE:g}, Color grip 1, Shadow convergence 0, Linear expansion 0, Adaptive anchor off; called headless as "
                     f"community_worker.py --entry {HMS_ENTRY} --kwargs '{json.dumps(self.hms_kwargs(value))}'"]
         if method == "autoghs":
             # autoghs's stretchamount is a linear D of at most 10: one pass lifts a black-pointed deep-sky stack by ~11x at best (IC 1805 2026-10-16: sky 0.005 at D 10),

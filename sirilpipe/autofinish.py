@@ -112,22 +112,25 @@ def largest_passing(lo: float, hi: float, passes, steps: int = SEARCH_STEPS) -> 
 
 
 def black_point(img: np.ndarray) -> tuple[float, float, float]:
-    """(black point, sky median, sky MADN) of a stretched image's lightness over the gates' sky mask: the median - STF_SHADOWS x MADN, at least 0."""
+    """(black point, sky median, sky MADN) of a stretched image's lightness over the gates' sky mask: the median - STF_SHADOWS x MADN, at least 0,
+    and never so high that the sky falls under SKY_TARGET.  The stretch has set the sky; a black point cut into it had to be lifted back by midtones, a
+    curve on each channel that whitens the subject (M 42 2026-12-23: sky 0.05 cut and raised to 0.10, the nebula pink, three gates failed)."""
     lum = finish.luminance(img)
     sm = gates.sky_mask(lum)
     v = lum[sm] if sm.sum() > 100 else finish.sample(lum)
     med, sig = float(np.median(v)), finish.mad_sigma(v)
-    return max(0.0, med - STF_SHADOWS * sig), med, sig
+    t = pro.SKY_TARGET
+    return max(0.0, min(med - STF_SHADOWS * sig, (med - t) / (1.0 - t))), med, sig
 
 
 def levels_for(img: np.ndarray, bp: float) -> tuple[float, float]:
     """(black point, midtones) that ``pro.Finisher.finalise`` applies with ``sky_levelling``: the black point, then the midtones taking the sky
-    (the gates' sky mask) to SKY_TARGET."""
+    (the gates' sky mask) down to SKY_TARGET - never up (see ``black_point``)."""
     x = np.clip((np.asarray(img, np.float32) - bp) / max(1.0 - bp, 1e-9), 0.0, 1.0)
     lum = finish.luminance(x)
     sm = gates.sky_mask(lum)
     sky = float(np.median(lum[sm])) if sm.sum() > 100 else float(np.median(lum))
-    y = pro.SKY_TARGET
+    y = min(pro.SKY_TARGET, sky)
     if not 1e-5 < sky < 0.999:
         return bp, 0.5
     return bp, float(np.clip(sky * (y - 1.0) / (2.0 * sky * y - sky - y), 0.02, 0.98))
@@ -336,6 +339,10 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
                "feasible": not hdr_rule(st["clipped"], st["white"]), "levels": lv}
         if colour:
             out["chroma"] = round(float(np.median(hsv_saturation(ds)[upper_small])), 4) if upper_small.any() else 0.0
+            # a stretch that bleaches the subject is no candidate, whatever structure it shows (M 31: GHS won on the zone score and delivered 39 % of
+            # the core's colour, under the subject_colour gate)
+            out["colour_kept"] = gates.colour_kept(d, base)
+            out["feasible"] = out["feasible"] and (out["colour_kept"] is None or out["colour_kept"] >= gates.LIMITS["subject_colour"])
         return out
 
     def image_of(c: dict) -> np.ndarray:
@@ -454,9 +461,11 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
     bp, sky_med, sky_sig = black_point(s0)
     lv = levels_for(s0, bp)
     decide("black_point", round(bp, 5), "sky_L", {"median": round(sky_med, 5), "madn": float(f"{sky_sig:.3g}")}, None,
-           f"sky median {sky_med:.4f} - {STF_SHADOWS} x MADN {sky_sig:.4g} (PixInsight STF / Siril autostretch shadows clipping), measured on the stretched starless")
-    decide("sky_levelling", True, "sky_L", round(sky_med, 4), pro.SKY_TARGET, f"after the black point the last step's midtones take the sky to {pro.SKY_TARGET}")
-    decide("sky_level", pro.SKY_TARGET, "sky_L", round(sky_med, 4), pro.SKY_TARGET, "Brecher's background level (the sky_median gate 0.08 - 0.12)")
+           f"sky median {sky_med:.4f} - {STF_SHADOWS} x MADN {sky_sig:.4g} (PixInsight STF / Siril autostretch shadows clipping), measured on the stretched starless, "
+           f"but no deeper than leaves the sky at {pro.SKY_TARGET}")
+    sky_to = round(float(np.clip((sky_med - bp) / max(1.0 - bp, 1e-9), 0.02, pro.SKY_TARGET)), 4)
+    decide("sky_levelling", True, "sky_L", round(sky_med, 4), pro.SKY_TARGET, f"after the black point the last step's midtones hold the sky at {sky_to}")
+    decide("sky_level", sky_to, "sky_L", round(sky_med, 4), pro.SKY_TARGET, "Brecher's background level at most; a sky the stretch left darker stays (raising it whitens the subject)")
     decide("brightness", 0.0, "sky_L", None, None, "the midtones come from sky_levelling, not from the slider")
     decide("sky_median_guard", True, "sky_L", None, None, "keeps the sky inside its gate")
 
@@ -518,7 +527,7 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
             decide("palette", wp["palette"], "colourfulness", [{k: c.get(k) for k in ("value", "score", "sky", "feasible", "error")} for c in pc], None,
                    f"dual-band, palette auto: of the palettes that map the two recorded lines (Ha, OIII; no synthetic SII), the most colourful subject "
                    f"(Hasler & Suesstrunk 2003, M = {wp['score']:.1f}) with the sky inside the sky_chroma gates")
-            decide("oiii_boost", float(wp["boost"]), "colourfulness", wp["score"], None, "NBN's OIII boost (with NBN only)" if wp["palette"] == "nbn" else "used by NBN only")
+            decide("oiii_boost", float(wp["boost"]), "colourfulness", wp["score"], None, "NBN's OIII boost (with NBN only)" if wp["palette"] == "nbn" else "used by the normalised palettes only")
             decide("hubble_formula", "auto", None, None, None, "the palette script's preset for the chosen palette")
             decide("oiii_unmix", False, None, None, None, "the Ha-leak removal is the hoo_improved palette, chosen above when it won")
         else:
@@ -677,13 +686,27 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
         sat_runs[round(k, 4)] = {"gamut": round(g, 6), "clipped": st["clipped"], "white": st["white"], "sky": sky, "chroma_noise": round(cn, 3), "score": z}
         return g <= CLIP_LIMIT and not hdr_rule(st["clipped"], st["white"]) and neutral and cn <= max(JND_DE, cn0) and z >= score_sat0 * (1.0 - SAT_LOSS)
 
-    k_sat, _ok = largest_passing(1.0, pro.SAT_FACTOR_MAX, sat_ok)
-    k_sat = round(k_sat, 3)
-    decide("saturation", k_sat, "subject gamut / colour noise", {"gamut_before": round(g0, 6), "chroma_noise_before": round(cn0, 3), **dict(sorted(sat_runs.items()))},
-           JND_DE, f"the largest factor in 1 .. {pro.SAT_FACTOR_MAX:g} for the GHS saturation stretch (Siril ght -sat) that pushes no more than {CLIP_LIMIT * 100:.2f} % of the "
-           f"subject to the gamut boundary, keeps the sky neutral (sky_chroma gates) and keeps the subject's colour noise on the denoised 1:1 crop below the "
-           f"CIELAB just-noticeable difference {JND_DE} (Sharma 2003) and costs no more than {SAT_LOSS * 100:g} % of the structure shown (zone score); bisection, {len(sat_runs)} trials")
-    col = F({"saturation": k_sat}).saturation(col)
+    # the finisher reads the setting relative to the data after HyperMetric Stretch, and for the remapped palettes after any stretch
+    own_relative = method == "hms" or (dual and F({}).palette_name() in pro.REMAPPED_PALETTES)
+    own = gates.own_colour(prepared) if own_relative else None
+    if own_relative:
+        # HyperMetric Stretch keeps the channel ratios and the finisher reads the setting relative to the data: 1 is the subject's own linear colour, a
+        # measured target, so nothing is searched ("the largest that passes" is the loudest picture, not the truest)
+        k_sat = 1.0
+        decide("saturation", k_sat, "own colour", None if own is None else {"own_saturation": round(own["sat"], 4), "significance": own["snr"]}, None,
+               "the subject as colourful as its own linear light over the sky (the setting is relative to the data after HyperMetric Stretch and with the remapped palettes)")
+        fs = F({"saturation": k_sat})
+        fs.info["own_colour_scale"] = own["scale"] if own else None
+        fs.info["own_saturation"] = own["sat"] if own and own["significant"] else None
+        col = fs.saturation(col)
+    else:
+        k_sat, _ok = largest_passing(1.0, pro.SAT_FACTOR_MAX, sat_ok)
+        k_sat = round(k_sat, 3)
+        decide("saturation", k_sat, "subject gamut / colour noise", {"gamut_before": round(g0, 6), "chroma_noise_before": round(cn0, 3), **dict(sorted(sat_runs.items()))},
+               JND_DE, f"the largest factor in 1 .. {pro.SAT_FACTOR_MAX:g} for the GHS saturation stretch (Siril ght -sat) that pushes no more than {CLIP_LIMIT * 100:.2f} % of the "
+               f"subject to the gamut boundary, keeps the sky neutral (sky_chroma gates) and keeps the subject's colour noise on the denoised 1:1 crop below the "
+               f"CIELAB just-noticeable difference {JND_DE} (Sharma 2003) and costs no more than {SAT_LOSS * 100:g} % of the structure shown (zone score); bisection, {len(sat_runs)} trials")
+        col = F({"saturation": k_sat}).saturation(col)
 
     # ---- 9. stars --------------------------------------------------------------------------------------------------------------------
     tick("stars")

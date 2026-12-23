@@ -41,3 +41,27 @@ def test_a_neutral_star_reads_less_coloured_than_a_red_one_at_either_sky_level()
         red = gates.measure_stars(_star_field(pedestal=ped), 5e-4)["saturation"]
         grey = gates.measure_stars(_star_field(colour=(1.0, 1.0, 1.0), pedestal=ped), 5e-4)["saturation"]
         assert grey < red - 0.2, (ped, grey, red)
+
+
+def test_the_star_gates_judge_the_field_not_one_star():
+    """One trailed grey star, the brightest, among round red ones: the medians are the field's."""
+    rng = np.random.default_rng(2)
+    lay = np.zeros((3, 400, 400), np.float32)
+    yy, xx = np.mgrid[:400, :400]
+    pos = [(y, x) for y in range(30, 380, 40) for x in range(30, 380, 40)]
+    for k, (y, x) in enumerate(pos):
+        first = k == 0
+        g = np.exp(-(((xx - x) / (4.0 if first else 1.6)) ** 2 + ((yy - y) / 1.6) ** 2) / 2).astype(np.float32)
+        for c, a in enumerate((0.9, 0.9, 0.9) if first else (0.7, 0.35, 0.3)):
+            lay[c] += a * g
+    lay += rng.normal(0, 1e-4, lay.shape).astype(np.float32)
+    m = gates.measure_stars(np.clip(lay, 0, 1), 1e-4)
+    assert m["ellipticity"] < 0.1 and m["saturation"] > 0.4
+
+
+def test_ellipticity_reads_the_star_and_not_its_neighbours():
+    y, x = np.mgrid[-10:11, -10:11].astype(np.float32)
+    psf = lambda dx, dy, sx, sy, a: a * np.exp(-((x - dx) ** 2 / (2 * sx ** 2) + (y - dy) ** 2 / (2 * sy ** 2)))      # noqa: E731
+    crowded = 0.1 + psf(0, 0, 1.2, 1.2, 0.6) + psf(8, 7, 1.2, 1.2, 0.05) + psf(-9, 8, 1.2, 1.2, 0.05)
+    assert gates._ellipticity(crowded) < 0.05
+    assert gates._ellipticity(0.1 + psf(0, 0, 2.4, 1.2, 0.6)) > gates.LIMITS["stars_round"]             # a trailed star still fails

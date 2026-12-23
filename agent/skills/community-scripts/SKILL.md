@@ -60,9 +60,11 @@ its maths to Python: use the Siril commands in the skills instead.
   -hdramount -hdrknee`), `AutoBGE.py`, `AutoGradientRemoval.py`, `GraXpert-AI.py`, `JR_DarkStructureEnhance.py`,
   the Cosmic Clarity and RC-Astro wrappers (prefer `run_tool`), `GaiaGlowSubtraction.py`,
   `utility/Autocrop.py`. Check the arguments with `action=show` before the first use.
-- **Window only** (not usable here): `Hubble_Palette_from_Dual-Band_OSC.py`, `NarrowbandNormalization.py`,
-  `HOComposer.py`, `NB_2_RGB.py`, `PalettePicker.py`, `DSA-Star_Reduction.py`, `ER-Bill_Star_Reduction.py`,
-  `ContinuumSubtraction.py`, `AstroColorMixer.py`, the `VeraLux/` suite. Palettes: skill `narrowband-color`; star
+- **Windowed, but the studio runs them for you** through `run_tool`: `VeraLux_HyperMetric_Stretch.py` = `hms`;
+  `Hubble_Palette_from_Dual-Band_OSC.py` = `palette` with a named `formula`; `NarrowbandNormalization.py` = `palette` with
+  `palette=nbn`, and its normalisation inside every other remapped palette.
+- **Window only** (not usable here): `HOComposer.py`, `NB_2_RGB.py`, `PalettePicker.py`, `DSA-Star_Reduction.py`, `ER-Bill_Star_Reduction.py`,
+  `ContinuumSubtraction.py`, `AstroColorMixer.py`, the rest of the `VeraLux/` suite. Palettes: skill `narrowband-color`; star
   size: the star tools in `stretching-finishing`.
 - **Preprocessing `.ssf`** (`OSC_Preprocessing*.ssf`, `Mono_Preprocessing*.ssf`, `Seestar_Preprocessing.ssf`): they
   assume `lights/ darks/ flats/ biases/` under the cwd; the procedure in `siril-commands` is the same chain adapted

@@ -77,6 +77,13 @@ Exact syntax of every command: `reference/siril-commands-1.4.md`. Behaviours bel
 | `modasinh -D= -SP= -LP= -HP=` | arcsinh with GHS's control points | |
 | `autostretch [-linked] [shadows] [target]` | Siril's auto-stretch (the screen stretch made permanent) | `-linked -2.8 0.10` puts the sky at 0.10; flat, safe base. Unlinked alters the colour balance. |
 | `pyscript Statistical_Stretch.py -median <t> -sigma 5 -linked [-boost b] [-hdr -hdramount a -hdrknee k]` | sets its own black point, pins the **median** at t, optional contrast boost and highlight roll-off | Because it pins the median, on a small or faint object the sky lands at t and the object stays modest (measured: p99.9 about 0.3) - which is a sound foundation, not a fault. `-boost` adds contrast (0.2 - 0.5; more blows out). A frame-filling object needs a higher target (the script's default is 0.25). |
+| `run_tool hms` (VeraLux HyperMetric Stretch; `sky` target level, `protect` highlight protection) | stretches the lightness and keeps each pixel's channel ratios, converging to white only near the top; the strength, black and white point are found from the data | Give it the linear starless image. It levels the channels' sky itself; no pedestal step, no trials for the strength. Holds colour in bright cores, where per-channel curves lose it. The object looks a little grey at first because the sky's grey is still in every pixel: `own_colour` next. |
+**Bright parts losing their colour is the stretch, not the data.** A curve applied to R, G and B separately pushes all
+three towards 1 wherever it is bright: M 42 kept 7 % and M 31 5 - 10 % of their own saturation that way, and no later
+saturation step brings back a hue that is gone. Compare candidates with
+`quality_report path=<stretched> linear=<the linear image>` -> `subject_colour`: the share of the data's colour still shown.
+Finding a strength by hand: do not step through values. Two trials either side of the sky target, interpolate, done;
+if five trials have not settled it, the method or the pedestal is wrong, not the value.
 Measured on the same data: a hard two-pass GHS that put the object's bright parts at 0.9 was rejected by the owner
 as blown out; a moderate stretch (object 0.3 - 0.6) followed by local contrast, saturation and a black point was
 accepted. Any of these stretches can reach that foundation; how you get there is yours to find.
@@ -110,6 +117,7 @@ Compare at 1:1 in the sky and on the faintest structure: grain down, structure k
 | command | what it does | know |
 |---|---|---|
 | `ght -sat -D=<d> -B=0 -SP=0` | stretches saturation: grey gains most, saturated pixels are compressed | nothing clips; the gentlest way to strong colour; d about 1 - 1.5 raises a subject's saturation by roughly half |
+| `run_tool own_colour` (`linear` = the linear starless image, `amount`) | raises saturation until the object's bright part is as colourful as the linear data (amount 1), under a sky mask, no channel driven to its ceiling | a measured amount instead of a guess: the place to start, `amount` above 1 only as a stated choice. Refuses when the data hold no colour above their noise. Use it after `hms` and after a palette |
 | `satu <amount> [bg_factor [hue]]` | linear saturation gain, optionally only above a brightness threshold, optionally one hue range | simple; on faint subjects its threshold leaves them grey (use bg_factor 0 and a mask instead) |
 | `rmgreen [type] [amount]` | removes green excess (SCNR) | broadband OSC casts; never on a palette with signal in green |
 | palettes for narrowband | `split` / `pm` / `rgbcomp` | skill `narrowband-color`; can be composed on linear or stretched data - try which keeps the weak line better |
@@ -172,6 +180,7 @@ apart, and a black point at the end.
 
 | the picture shows | usual cause | where to look |
 |---|---|---|
+| bright parts pale but not clipped; dust and core the same cream | a per-channel stretch bleached them | the stretch: one that keeps the channel ratios; `quality_report linear=` measures it |
 | bright parts pale / white, structure gone, neon colour | over-stretched | the stretch: less of it, highlight protection; never a second stretch on top |
 | blotchy, mottled sky | noise stretched too far, or contrast / saturation reached the sky | the stretch, noise reduction, the mask's low edge |
 | object dim under the stars | development stopped at the stretch; one curve for stars and object | contrast, colour, black point, star balance |

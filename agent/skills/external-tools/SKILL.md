@@ -32,6 +32,7 @@ super-resolution).
 | `subsky <degree>` | polynomial surface through sky samples | simple tilts (degree 1), smooth vignetting residue (2) | higher degrees ring on real fields and bend through large objects |
 | `subsky -rbf -samples= -tolerance= -smooth=` | radial basis functions through samples | complex gradients with enough empty sky | samples landing on faint nebula remove it: lower `-tolerance`, check against the survey |
 | `run_tool graxpert_bge` (smoothing 0 - 1, correction subtraction / division) | AI model of the background | fields with little empty sky; default smoothing 0.5 | low smoothing follows - and removes - large faint nebulosity |
+| `run_tool survey_bge` (smoothing 0 - 1) | the narrowband sky survey says what is emission; the gradient is modelled on the image minus that | nebulae that fill the frame, where every other model has no sky to sample and removes nebula with the gradient | needs the plate solution and the network; refuses fields the survey does not cover (it says so). Measures only what the survey explains: compare galaxies and reflection nebulae with `graxpert_bge` |
 | `seqsubsky <seq> 1` before stacking | plane per sub | gradients that change from sub to sub | only that case |
 | nothing | | a flat background (`background_map` span within the noise) | removing a gradient that is not there removes signal |
 Judge: `background_map` before / after; `diff_images` - the removed light must be smooth and must not have the

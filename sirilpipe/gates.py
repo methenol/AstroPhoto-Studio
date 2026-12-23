@@ -16,6 +16,7 @@ stars_count              within 20 %   of the linear star layer's 5 sigma stars,
 stars_round              <= 0.25       median ellipticity (1 - minor / major axis of the second moments) of the 300 brightest unsaturated stars
 stars_coloured           >= 0.10       median (max - min) / max of a star's three aperture fluxes, each taken above the star's own local sky (the 300
                                        brightest unsaturated peaks); colour only, never the light the star sits on
+subject_colour           >= 0.40 of the saturation the subject's bright end has in the linear data (over the sky, noise removed); None when it has none
 stars_physical           <= data + 5 % fraction of the stars measured at colour S/N >= 60 (in the linear data) whose flux colour in the picture is off the
                                        blackbody locus, at most the linear star layer's own fraction + 5 points (0.10 without the linear layer) (green above
                                        both red and blue, or below both, by more than 5 %): stars radiate nearly as blackbodies, whose sRGB colours
@@ -32,7 +33,7 @@ from . import finish
 
 LIMITS = {"sky_median": (0.08, 0.12), "clipped": 0.0005, "white": 0.0005, "sky_chroma": 2.0, "sky_chroma_quadrants": 1.5, "sky_band_structure": 0.008,
           "sky_pixel_noise": 0.008, "stars_count": 0.20, "stars_round": 0.25, "stars_coloured": 0.10,
-          "stars_physical": 0.10}
+          "stars_physical": 0.10, "subject_colour": 0.40}
 STAR_COLOUR_SNR, LOCUS_TOL, PHYSICAL_MARGIN = 60.0, 0.05, 0.05
 # a star is visible when its display peak stands above the starless picture by the CSF visibility threshold at 16 cycles / degree - TMQI.m's
 # threshold for the finished image (lab.objectives.structural_fidelity): 128 / (1.4 CSF(16)) on 0-255
@@ -93,7 +94,13 @@ def _peaks(plane: np.ndarray, level: float) -> np.ndarray:
 
 
 def _ellipticity(win: np.ndarray) -> float:
-    w = win - win.min()
+    """1 - minor / major axis of the star in the middle of the 21 px ``win``: second moments of its inner 11 px above the median of the rest.  Over the
+    whole window the moments grow with the distance squared, and every faint neighbour in a corner counted as elongation (NGC 2237 and the Veil
+    2026-12-23: 0.20 over 21 px, 0.07 and 0.04 for the stars themselves)."""
+    r = win.shape[0] // 2
+    inner = np.zeros(win.shape, bool)
+    inner[r - 5:r + 6, r - 5:r + 6] = True
+    w = np.clip(win - np.median(win[~inner]), 0.0, None)[r - 5:r + 6, r - 5:r + 6]
     s = float(w.sum())
     if s <= 0:
         return 1.0
@@ -143,7 +150,8 @@ def measure_stars(stars: np.ndarray, noise: float) -> dict:
             px = core.reshape(3, -1).sum(1) - core.shape[1] * core.shape[2] * np.median(ring[:, _SAT_RING_MASK], axis=1)
             px = np.maximum(px, 0.0)                                           # a star dimmer than its own ring carries no measurable colour
             sat.append(float((px.max() - px.min()) / max(px.max(), 1e-9)))
-            break
+        else:
+            break                                                              # both are full
     out["ellipticity"] = round(float(np.median(ell)), 3) if ell else None
     out["saturation"] = round(float(np.median(sat)), 3) if sat else None
 
@@ -222,6 +230,53 @@ def off_locus(img: np.ndarray, linear_stars: np.ndarray | None = None, linear_no
     return round(float(off.mean()), 3), int(ok.sum())
 
 
+OWN_COLOUR_SCALES = (2.0, 4.0, 8.0, 16.0)        # px: the smoothing the subject's colour is read at, the finest where it stands out of the noise
+
+
+def own_colour(base: np.ndarray) -> dict | None:
+    """The subject's own colour, read from the linear picture: its light over the sky (each channel less its sky median, smoothed) in the brightest
+    1 % of that light.  ``hi`` that zone, ``sat`` its median HSL saturation (max - min) / (max + min), ``hsv`` its median HSV saturation, both with
+    the noise taken out in quadrature, ``scale`` the smoothing, ``significant`` False when the channel differences are what the noise alone makes.
+
+    The noise matters: three equal channels with an error sigma still differ by 1.69 sigma (the mean range of three normal deviates), so a
+    subject at S/N 2 reads 0.3 - 0.4 saturated while it holds no measured colour at all, and a finish that aims at that number amplifies chroma
+    noise.  Extended light has more to say than one pixel does: where the finest scale does not show the colour a coarser one is tried (the red
+    of faint filaments and nebulae - SNR G180, Sh2-268 - is there at 4 - 8 px and lost in the noise at 2)."""
+    lum = finish.luminance(base)
+    sm = sky_mask(lum)
+    if sm.sum() <= 100:
+        return None
+    out = None
+    for scale in OWN_COLOUR_SCALES:
+        light = np.stack([cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), scale) for c in base])
+        light -= np.array([np.median(c[sm]) for c in light], np.float32)[:, None, None]
+        sigma = float(np.sqrt(np.mean([finish.mad_sigma(c[sm]) ** 2 for c in light])))
+        light = np.maximum(light, 0.0)
+        ls = finish.luminance(light)
+        hi = ls >= np.percentile(ls, 99.0)
+        mx, mn = light.max(0)[hi], light.min(0)[hi]
+        spread, bias = float(np.median(mx - mn)), 1.693 * sigma
+        clean = float(np.sqrt(max(spread ** 2 - bias ** 2, 0.0)))
+        out = {"hi": hi, "sat": clean / max(float(np.median(mx + mn)), 1e-12), "hsv": clean / max(float(np.median(mx)), 1e-12), "scale": scale,
+               "significant": spread >= 3.0 * bias, "snr": round(spread / max(bias, 1e-12), 2)}
+        if out["significant"]:
+            break
+    return out
+
+
+def colour_kept(img: np.ndarray, linear_base: np.ndarray) -> float | None:
+    """The share of the subject's own colour (``own_colour``) the picture still shows in the same zone: display / linear HSV saturation.  A stretch
+    applied to each channel alone drives them all towards 1 and bleaches whatever is bright: M 42 kept 7 % and M 31 5 - 10 % of theirs (2026-12-20)
+    with every other gate silent about it.  ``None`` when the data hold no measurable colour there (noise, or a saturation under 0.05)."""
+    if linear_base is None or linear_base.shape != img.shape:
+        return None
+    own = own_colour(linear_base)
+    if own is None or not own["significant"] or own["hsv"] < 0.05:
+        return None
+    soft = np.stack([cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), own["scale"])[own["hi"]] for c in img])
+    return float(np.median((soft.max(0) - soft.min(0)) / np.maximum(soft.max(0), 1e-9)) / own["hsv"])
+
+
 def display_level(stars_lin: np.ndarray, stars_disp: np.ndarray, value: float) -> float | None:
     """The display value the finishing chain gave the star layer's pixels whose linear value is ``value`` (channel means; the median over the
     pixels within 10 % of it): the detection threshold of the picture's star layer, measured on the render itself.  Predicted from the star
@@ -260,6 +315,9 @@ def compute(img: np.ndarray, *, starless: np.ndarray | None = None, linear_star_
     gate("sky_median", round(sky, 4), lo <= sky <= hi)
     clipped = float((img.max(0) >= CLIP_LEVEL).mean())
     gate("clipped", round(clipped, 6), clipped < LIMITS["clipped"])
+    # read on the starless picture when there is one: a star in front of the subject is not the subject's colour
+    kept_c = colour_kept(img if starless is None or starless.shape != img.shape else np.clip(starless, 0.0, 1.0), linear_base)
+    gate("subject_colour", None if kept_c is None else round(kept_c, 3), kept_c is None or kept_c >= LIMITS["subject_colour"])
     # stars: layer of the picture, footprint of the star cores
     stars = star_layer(img, starless)
     cores = np.zeros(lum.shape, bool)

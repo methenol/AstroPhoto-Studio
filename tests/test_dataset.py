@@ -176,7 +176,7 @@ def test_limit_keeps_first_subs(tmp_path, fake_headers):
 
 
 def test_dualband_names():
-    for f in ("Duo-Band", "LP", "L-eXtreme", "L-eNhance", "Dual Band", "ALP-T"):
+    for f in ("Duo-Band", "LP", "L-eXtreme", "L-eNhance", "Dual Band", "ALP-T", "HO"):
         assert dataset.is_dualband(f), f
     for f in ("", "Astro", "UV/IR Block", "L", "Optolong L-Pro"):
         assert not dataset.is_dualband(f), f
@@ -209,3 +209,10 @@ def test_exposure_combine_tiers_rows(tmp_path, fake_headers):
     assert s._exposure_combine({"hdr": False}) == "joint" and s._exposure_combine({}) == "blend"
     units = s._make_units(debayer=False)
     assert sorted({u.frames[0].exptime for u in units}) == [15.0, 60.0]   # each exposure its own calibration unit
+
+
+def test_an_old_stack_of_a_filter_known_since_is_dual_band():
+    """The DWARF mini's HO stacks were stored as broadband: every palette was silently ignored on them."""
+    from sirilpipe import finish, post
+    assert post._dual_band({"is_dualband": False, "filter": "HO"}) and finish.is_narrowband("ALP-T")
+    assert not post._dual_band({"is_dualband": False, "filter": "Astro"}) and post._dual_band({"is_dualband": True})

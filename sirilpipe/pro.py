@@ -7,25 +7,28 @@ BXT correct only -> plate solve -> SPCC [narrowband mode for dual-band] -> BXT s
 =====  ==============================================================================================================================================================
 step   tool and published parameters (source)
 =====  ==============================================================================================================================================================
-1      starless stretch, background -> 0.10 (Brecher, five finished images 0.09-0.11):  ``stretch_method=ghs2``: GHS two-pass recipe by Siril ``ght`` (Siril GHS tutorial
+1      starless stretch, background -> 0.10 (Brecher, five finished images 0.09-0.11):  ``stretch_method=hms`` (default): VeraLux HyperMetric Stretch, lightness
+       stretched and channel ratios kept, black and white point from the data (``_hms_black_point``, ``stretch.hms_white_point``).  ``ghs2``: GHS two-pass recipe by Siril ``ght`` (Siril GHS tutorial
        https://siril.org/tutorials/ghs/, ghsastro https://www.ghsastro.co.uk/doc/tools/GeneralizedHyperbolicStretch/GeneralizedHyperbolicStretch.html): pass 1 SP just
        left of the histogram peak (the histogram's left half-maximum), b 10, LP 0, HP 1, D raised until the background reaches 0.10 after the black point and pass 2;
        ``linstretch -BP`` at the histogram toe; pass 2 SP on the subject's flat area (median of the nebula mask), b 4 (3-5), D 1 (small), LP = the background, HP < 1
        when ``hdr`` is on.  Alternatives: ``statstretch`` = ``pyscript Statistical_Stretch.py -median T -sigma 5 -linked`` (Seti Astro; T 0.10 for a small target, 0.25
-       when the target fills the frame), ``autoghs``, ``modasinh``, ``autostretch``, ``hms`` (one parameter raised until the sky reaches 0.10).
+       when the target fills the frame), ``autoghs``, ``modasinh``, ``autostretch`` (one parameter raised until the sky reaches 0.10).
 2      highlights: GHS HP < 1 in pass 2 / Statistical Stretch ``-hdr -hdramount 0.15 -hdrknee 0.75`` / Wavescale HDR (``compute_wavescale_hdr``: 5 scales, compression 1.5,
        mask gamma 5.0, Seti Astro, HDR_multiscale.py), switched on by ``hdr`` (autofinish: clipped > 0.05 % or lightness >= 0.97 > 0.05 %).
 3b     ``cc_sharpen``: Cosmic Clarity Sharpen (Both / Stellar Only / Non-Stellar Only, the script's amounts) on the stretched image after the recombination (step 7).
 3      NoiseXTerminator on the stretched starless (RC-Astro / Brecher ``--dn`` 0.6-0.85) with its own colour separation (``--di`` / ``--dc`` at 0.95); fallback GraXpert
        denoise 0.6-0.8.  ``cc_denoise``: Cosmic Clarity Denoise instead (luminance / colour strengths = the same two settings; model ``cc_denoise_model``).  (This replaces any chroma shrinkage of our own.)
+       Once more on the finished starless (``final_denoise``): steps 5 and 6 multiply the noise the first pass left in the subject.
 4      palette (dual-band): Hubble_Palette_from_Dual-Band_OSC.py itself (siril-scripts, run headless by ``hubble_palette_worker.py``): HOO (default; Classic Ha = R,
        OIII = (G + B) / 2, or Improved OIII = (G + B - 0.3 R) / 2) and the Hubble-like SHO / HSO / OSH / OHS / HOS with its synthetic SII, formula preset
-       ``hubble_formula`` (Classic / Improved / Advanced / NonLinear S2); Foraxx (The Coldest Nights) and HOO warm by Siril ``pm``; NBN (Blanshan / Cranfield,
-       Cuiv's script: ``nbn.py``) as the palette ``nbn``, with its OIII boost ``oiii_boost``; SCNR (``scnr``) after the Ha-in-green palettes SHO / OHS.  Broadband: ``rmgreen 3 <scnr>`` (SCNR).
+       ``hubble_formula`` (Classic / Improved / Advanced / NonLinear S2; ``auto`` = the lines normalised to Ha instead, ``_palette_normalised``); Foraxx (The Coldest Nights) and HOO warm by Siril ``pm``; NBN (Blanshan / Cranfield,
+       Cuiv's script: ``nbn.py``) as the palette ``nbn``, with its OIII boost ``oiii_boost``; SCNR (``scnr``) after the Ha-in-green palettes SHO / OHS.
+       Foraxx and the Hubble-like palettes get the leak-corrected OIII at the level of Ha (``_normalise_oiii``) and an equal sky level per channel after (``_neutral_sky``).  Broadband: ``rmgreen 3 <scnr>`` (SCNR).
 5      local contrast under a background mask, after the noise reduction: Siril ``clahe`` (contrast limit 1.5 = Brecher's LHE limit), 150 px then 40 px tiles
        (Brecher M51 / IC 1848 / Sh2-140 scales), blended at 0.4 x ``local_contrast`` (0.5 -> 0.2 = the lowest published strengths 0.18-0.2).
-6      saturation: ``ght -sat`` (Siril's GHS saturation stretch, ghsastro) with D fitted so the subject's mean HSL saturation is multiplied by the ``saturation`` setting, under the
-       range mask, after the chroma noise reduction (``satu``'s linear gain, gated at median + sigma, left faint subjects grey: C 33 2026-10-15).
+6      saturation: ``ght -sat`` (Siril's GHS saturation stretch, ghsastro) with D fitted so the subject's mean HSL saturation is multiplied by the ``saturation`` setting (after hms:
+       brought to the setting x the colour of its own linear light, ``gates.own_colour``), under the range mask, after the chroma noise reduction (``satu``'s linear gain, gated at median + sigma, left faint subjects grey: C 33 2026-10-15).
 7      stars: Seti Astro Star Stretch = ``mtf 0 1/(3^a+1) 1`` on the linear stars (a = 5: ``mtf 0 0.004098 1``); dual-band: invert, ``rmgreen``, invert (Brecher, IC 1848);
        reduction by the DSA star-reduction formula (siril-scripts DSA-Star_Reduction.py, Rich Stevenson: value 0.2 default); recombination by screen
        ``pm "~(~$starless$*~$stars$)"`` (RC-Astro, Brecher).
@@ -55,6 +58,9 @@ from .util import Cancelled
 
 # --- published values (source in the module docstring and at each use)
 SKY_BAND = (0.09, 0.11)            # Brecher's finished backgrounds
+STAR_CONVERGENCE = 3.5             # power of the star colour's convergence to the plain stretch towards the core (HyperMetric Stretch's own default)
+STAR_PEAK = 0.98                   # the colour-preserving star stretch brings a star over range down to this in its largest channel, colour kept: at 1.0 it read as clipped
+SKY_GUARD_MARGIN = 0.002           # the sky guard aims this far inside the sky_median gate: solved to its very edge, the ICC conversion took it over
 SKY_TARGET = 0.10                  # background after the stretch (Brecher: 0.10 / 0.11 / 0.09 / 0.11 / 0.10)
 GHS1_B = 10.0                      # pass 1 local intensity: b 15 -> 10 (ghsastro "perhaps around 10")
 GHS2_B = 4.0                       # pass 2: b 3-5 (ghsastro) / 2-6 (Siril); the ``contrast`` setting
@@ -101,6 +107,7 @@ HUBBLE_FORMULAS = {      # the script's preset_formulas, verbatim (shown in the 
     "NonLinear S2": {"HA": "R", "OIII": "(G + B) * 0.5", "S2": "pow(R, 1.4) * 0.3"},
 }
 HA_GREEN_PALETTES = ("sho", "ohs")
+REMAPPED_PALETTES = ("sho", "hso", "osh", "ohs", "hos", "foraxx", "nbn")      # Ha and OIII in colours that are not theirs: OIII is normalised to Ha first
 CC_SHARPEN_AMOUNT = 0.5            # Cosmic Clarity Sharpen stellar / non-stellar amount: CosmicClarity_Native.py's GUI and CLI default
   # Ha in the green channel: the palettes NarrowbandNormalization.py applies SCNR to
 SHARPEN_SIGMA = 1.0                # px, Siril unsharp sigma for the final sharpening (PixInsight UnsharpMask default 2.0 px std dev at 1x; 1.0 for 2.3-2.8"/px smart-scope data)
@@ -257,6 +264,16 @@ def hsl_saturation(arr: np.ndarray) -> np.ndarray:
     mx, mn = arr.max(0), arr.min(0)
     l, d = 0.5 * (mx + mn), mx - mn
     return np.where(d > 1e-6, d / np.maximum(1.0 - np.abs(2.0 * l - 1.0), 1e-6), 0.0).astype(np.float32)
+
+
+def hold_gamut(out: np.ndarray, before: np.ndarray, peak: float = 0.98) -> np.ndarray:
+    """A colour step's result with no channel driven to its ceiling: where the largest channel passes ``peak`` (or what it was before the step), the
+    colour is drawn toward the pixel's own luminance just far enough - gamut mapping by chroma reduction, hue and luminance kept.  The
+    saturation of an orange front otherwise ends in a flat red channel (NGC 2237 in Foraxx: 0.6 % of the frame clipped)."""
+    lum, mx = finish.luminance(out), out.max(0)
+    lim = np.maximum(peak, before.max(0))
+    t = np.where(mx > lim, np.clip((lim - lum) / np.maximum(mx - lum, 1e-6), 0.0, 1.0), 1.0).astype(np.float32)
+    return np.where(t < 1.0, lum + t * (out - lum), out).astype(np.float32)
 
 
 def fit_saturation_d(s_subject: np.ndarray, factor: float, weight: np.ndarray | None = None) -> tuple[float, float]:
@@ -715,6 +732,12 @@ class Finisher:
     def stretch_prepared(self, base: np.ndarray) -> np.ndarray:
         method = str(self.p.get("stretch_method", "ghs2"))
         method = "ghs2" if method == "ghs" else method
+        if method != "hms" and self.dual and self.palette_name() in REMAPPED_PALETTES:
+            # Ha and OIII moved to other colours: the stretch and the OIII normalisation bring all three channels to one level, and whatever tool did the
+            # stretch the picture ends up grey (IC 1848 SHO after autoghs, 2026-12-23) unless the saturation step gives the subject its own colour back
+            oc = gates.own_colour(base)
+            self.info["own_colour_scale"] = oc["scale"] if oc else None
+            self.info["own_saturation"] = oc["sat"] if oc and oc["significant"] else None
         if method == "statstretch":
             return self._stretch_stat(base)
         if method in ALT_METHODS:
@@ -791,6 +814,38 @@ class Finisher:
         self.info["stretch"] = {"method": "statstretch", "median": t, "coverage": cov, "black_clip": True, "sky_lump": lump}
         return out
 
+    @staticmethod
+    def _own_light(base: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(the linear image over its sky, its lightness), smoothed by 2 px: the light of the subject alone, whose channel ratios are its own colour."""
+        sm = gates.sky_mask(finish.luminance(base))
+        sky = [float(np.median(c[sm])) if sm.sum() > 100 else float(np.median(c)) for c in base]
+        own = np.stack([np.maximum(cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), 2.0) - v, 0.0) for c, v in zip(base, sky)])
+        return own, finish.luminance(own)
+
+    @staticmethod
+    def _subject_saturation(img: np.ndarray, weight: np.ndarray) -> float:
+        """Median (max - min) / (max + min) over the brightest 1 % of ``weight`` (the zone of the ``subject_colour`` gate) - HSL saturation without its lightness term, so that a linear and a
+        stretched picture of the same colour read the same."""
+        hi = weight >= np.percentile(finish.sample(weight, valid_only=False), 99.0)
+        mx, mn = img.max(0)[hi], img.min(0)[hi]
+        return float(np.median((mx - mn) / np.maximum(mx + mn, 1e-9)))
+
+    def _hms_black_point(self, base: np.ndarray, h: dict) -> float:
+        """The black point under a stretch that keeps the channel ratios (HMS).  It shows (channel - black) / (lightness - black), so the sky's residual
+        colour unevenness is divided by the sky's height above black: at the histogram toe (1.4 sigma under the sky of a frame-filling M 31, 3 - 4 on
+        nebulae) it came out as tinted corners and red / teal blotches.  The unevenness is measured (the scatter over the sky of each channel's
+        difference from the channel mean, smoothed to the scale of the blotches: MASK_SIGMA px) and the black point placed where it is HMS_SKY_COLOUR of
+        the sky's height.  Never nearer to the sky than the toe, so nothing more is clipped.  (A fixed 5 sigma, as Statistical_Stretch.py clips,
+        read the halo of M 31 as noise and left the sky grey.)"""
+        from . import stretch as stretch_mod
+        sm = gates.sky_mask(finish.luminance(base))
+        if sm.sum() <= 100:
+            return float(np.clip(h["toe"], 0.0, 0.5))
+        soft = np.stack([cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), MASK_SIGMA) for c in base])
+        off = soft - soft.mean(0)
+        uneven = max(_sigma(o[sm]) for o in off)
+        return float(np.clip(min(h["toe"], h["mode"] - uneven / stretch_mod.HMS_SKY_COLOUR), 0.0, 0.5))
+
     def _stretch_alt(self, base: np.ndarray, method: str) -> np.ndarray:
         from . import stretch as stretch_mod
         t0 = time.time()
@@ -800,14 +855,35 @@ class Finisher:
         # (IC 1805 2026-10-16: median 0.05 with the nebula 0.001 above it); a stretch whose symmetry point sits at that median only maps the pedestal to 0.10
         # and leaves the nebula at the sky level (autoghs / modasinh showed stars only)
         bp = float(np.clip(h0["toe"], 0.0, 0.5))
+        if method == "hms":
+            bp = self._hms_black_point(base, h0)
         base = np.clip((base - bp) / max(1.0 - bp, 1e-6), 0.0, 1.0).astype(np.float32)
         lum = finish.luminance(base)
         h = _hist_stats(lum)
+        white = shown = None
+        if method == "hms":
+            mask, _mi = nebula_mask(lum, h["mode"])
+            step = max(1, int(mask.sum()) // 200000)
+            own, own_l = self._own_light(base)
+            oc = gates.own_colour(base)
+            self.info["own_colour_scale"] = oc["scale"] if oc else None
+            self.info["own_saturation"] = oc["sat"] if oc and oc["significant"] else None      # None: no colour the data can vouch for, nothing to restore
+            # the largest channel as it will be with the subject's own colour (the saturation step brings it back over the pedestal)
+            peak = np.maximum(base.max(0)[mask][::step], lum[mask][::step] * np.minimum(own.max(0)[mask][::step] / np.maximum(own_l[mask][::step], 1e-9), 1.0 / 0.2126))
+            white, shown = stretch_mod.hms_white_point(h["mode"], lum[mask][::step], peak,
+                                                       float(np.percentile(finish.sample(base.max(0)), stretch_mod.HMS_WHITE_PERCENTILE)),
+                                                       stretch_mod.SirilStretcher.hms_protect(float(self.p.get("hdr", 0.5))), float(self.p.get("stretch", SKY_TARGET)))
+            if abs(white - 1.0) > 1e-9:
+                base = np.clip(base / white, 0.0, 1.0).astype(np.float32)
+                lum = finish.luminance(base)
+                h = _hist_stats(lum)
         st = stretch_mod.SirilStretcher(os.path.join(self.work, "stretch"), self.steps)
+        st.protect_b = st.hms_protect(float(self.p.get("hdr", 0.5)))
         planes, rec = st.stretch_to_sky([base[0], base[1], base[2]], {"lum": lum, "sky": h["mode"], "noise": max(h["sigma"], 1e-6), "sky_aim": float(self.p.get("stretch", SKY_TARGET))}, method)
         out = np.stack(planes)
-        self.record(f"stretch ({method})", rec["tool"], out, commands=[f"linstretch -BP={bp:.6f}"] + list(rec["commands"]), seconds=time.time() - t0,
+        self.record(f"stretch ({method})", rec["tool"], out, commands=[f"linstretch -BP={bp:.6f}"] + ([f"fmul {1.0 / white:.6f}"] if white and abs(white - 1.0) > 1e-9 else []) + list(rec["commands"]), seconds=time.time() - t0,
                     params={"value": rec["value"], "trial_fit": rec["trial_fit"], "target_background": float(self.p.get("stretch", SKY_TARGET)), "black_point": round(bp, 6),
+                            **({"white_point": round(white, 6), "subject_shown": shown, "protect_b": st.protect_b} if white else {}),
                             "sky_after_black_point": round(float(h["mode"]), 6)},
                     source="linstretch -BP at the histogram toe (the pedestal of the linear stack), then the tool's published command with its one free parameter raised until the background reaches 0.10")
         self.info["stretch"] = {"method": method, "value": rec["value"]}
@@ -821,9 +897,9 @@ class Finisher:
         method = str(p.get("stretch_method", "ghs2"))
         native = "ghs2" if method == "ghs" else method
         mode = str(p.get("hdr_method", "auto"))
-        use_wave = hdr > 0 and (mode == "wavescale" or (mode == "auto" and native in ALT_METHODS))
+        use_wave = hdr > 0 and (mode == "wavescale" or (mode == "auto" and native in ALT_METHODS and native != "hms"))      # hms: its own highlight control
         self.info["highlights"] = {"clipped": stats["clipped"], "white": stats["white"], "hdr": hdr, "route": "wavescale" if use_wave else (
-            {"ghs2": "GHS HP < 1 (pass 2)", "statstretch": "Statistical Stretch -hdr"}.get(native, "none") if hdr > 0 else "off")}
+            {"ghs2": "GHS HP < 1 (pass 2)", "statstretch": "Statistical Stretch -hdr", "hms": "HMS Protect highlights b"}.get(native, "none") if hdr > 0 else "off")}
         if not use_wave:
             self.record("highlights", self.info["highlights"]["route"] if hdr > 0 else "none (hdr off)", None, params=self.info["highlights"],
                         status="done" if hdr > 0 else "skipped", note="the highlight protection is part of the stretch step" if hdr > 0 else "hdr=0")
@@ -976,6 +1052,23 @@ class Finisher:
         self.denoiser = (tool, run, ceiling, a)
         self.record("noise reduction (stretched)", tool, out, commands=[cmd] if isinstance(cmd, str) else list(cmd), seconds=time.time() - start,
                     params={**params(a), "sky_chroma_before": before, "sky_chroma_after": after}, note=note, source=source)
+        return out
+
+    def final_denoise(self, arr: np.ndarray) -> np.ndarray:
+        """The denoiser the chain chose, once more on the finished starless.  The local contrast, the sharpening and the saturation after the first pass
+        multiply the residual noise of the subject (the background masks spare the sky, so the sky gate never saw it): NGC 2264's red nebula came out
+        peppered at 1:1 while its sky passed."""
+        if not self.external or self.denoiser is None:
+            return arr
+        tool, run, _ceiling, a = self.denoiser
+        t0 = time.time()
+        try:
+            out, cmd = run(a, arr)
+        except (ToolUnavailable, ToolError) as e:
+            self.record("noise reduction (finished starless)", tool, None, status="failed", seconds=time.time() - t0, note=str(e)[:200])
+            return arr
+        self.record("noise reduction (finished starless)", tool, out, commands=[cmd] if isinstance(cmd, str) else list(cmd), seconds=time.time() - t0, params={"amount": a},
+                    note="after the local contrast and the saturation, which multiply what the first pass left in the subject")
         return out
 
     def denoise(self, arr: np.ndarray) -> np.ndarray:
@@ -1255,15 +1348,23 @@ class Finisher:
         pal = self.palette_name()
         boost = float(p.get("oiii_boost", 1.0))
         if self.dual and pal != "natural":
-            ha = arr[0].copy()
+            ha, before = arr[0].copy(), arr
             # the palette chosen decides; the OIII boost is NBN's own setting.  It used to switch NBN on by itself (boost != 1), so with a boost set
             # every other palette of the menu rendered as NBN - the preview "stuck" in NBN whatever palette was picked
+            # a Hubble formula chosen by name is the script's own picture: nothing of ours before or after it
+            scripted = pal in HUBBLE_PALETTES and str(p.get("hubble_formula", "auto") or "auto") != "auto"
+            if pal in REMAPPED_PALETTES and pal != "nbn" and not scripted:  # (NBN normalises itself)
+                arr = self._normalise_oiii(arr, boost)
             if pal == "nbn":
                 out = self._palette_nbn(arr, boost)
+            elif pal in REMAPPED_PALETTES and pal in HUBBLE_PALETTES and not scripted:
+                return self.ha_luminance(self._neutral_sky(self._palette_normalised(arr, pal), before), ha)
             elif pal in HUBBLE_PALETTES:
                 out = self._palette_hubble(arr, pal)
             else:
                 out = self._palette_pm(arr, pal)
+            if pal in REMAPPED_PALETTES and not scripted:
+                out = self._neutral_sky(out, before)
             scnr = float(np.clip(p.get("scnr", 0.0), 0.0, 1.0))
             if pal in HA_GREEN_PALETTES and scnr > 0:
                 out = self._scnr(out, scnr, source="Siril rmgreen on an Ha-in-green palette (NarrowbandNormalization.py applies SCNR to SHO-type palettes)")
@@ -1357,6 +1458,52 @@ class Finisher:
                     except OSError:
                         pass
 
+    def _normalise_oiii(self, arr: np.ndarray, boost: float) -> np.ndarray:
+        """(Ha, OIII, OIII) with the OIII at the level of the Ha (``nbn.normalise_oiii``), for the palettes that give the two lines different colours."""
+        t0 = time.time()
+        # the Ha that leaks through the green and blue filters is taken out first (Hubble_Palette_from_Dual-Band_OSC.py's Improved formula), about the
+        # sky's level so that the sky keeps it: raised to the level of Ha, the leak would be raised with the OIII and grey the whole nebula
+        sky = float(np.median(arr[0]))
+        o = np.clip(0.5 * (arr[1] + arr[2] - 0.3 * (arr[0] - sky)), 0.0, 1.0)
+        o = nbn.denoise_line(o, finish._sky_mask(finish.luminance(arr), edge=finish.EDGE_CROP))
+        out = np.stack([arr[0], (n := nbn.normalise_oiii(arr[0], o, boost)), n]).astype(np.float32)
+        self.record("OIII normalisation", "NarrowbandNormalization.py (nbn.normalise_oiii)", out, commands=[f"nbn.normalise_oiii(Ha=R, OIII=(G+B-0.3*(R-{sky:.4f}))/2, starlet 8-128 px garrote 3 sigma, boost={boost:g})"], seconds=time.time() - t0,
+                    params={"oiii_boost": boost, "derived": nbn.info(np.stack([arr[0], o, o], -1), oiii_boost=boost)},
+                    source="NarrowbandNormalization (Blanshan / Cranfield; Cuiv's script): OIII to the mean and average deviation of Ha before the palette maps them")
+        return out
+
+    def _neutral_sky(self, arr: np.ndarray, before: np.ndarray) -> np.ndarray:
+        """Equal sky level in R, G and B after a palette (per-channel offsets to the sky level the stretch gave ``before``, as ``neutralise`` before the stretch): each line's own
+        normalisation leaves its sky at its own level, and the saturation step then coloured the whole sky (IC 1848: navy in SHO, purple in HSO)."""
+        sm = finish._sky_mask(finish.luminance(arr), edge=finish.EDGE_CROP)
+        if sm.sum() <= 100:
+            return arr
+        med = np.array([float(np.median(c[sm])) for c in arr], np.float32)
+        level = float(np.median(finish.luminance(before)[sm]))            # SCNR and the mapping move the level itself too (SHO: 0.100 -> 0.070)
+        out = np.clip(arr + (level - med)[:, None, None], 0.0, 1.0).astype(np.float32)
+        self.record("background neutralisation (palette)", "per-channel offsets", out, params={"sky_median_before": [round(float(m), 5) for m in med]},
+                    source="PixInsight BackgroundNeutralization: offsets so that the sky has equal levels (no gains)")
+        return out
+
+    def _palette_normalised(self, arr: np.ndarray, pal: str) -> np.ndarray:
+        """SHO / HSO / OSH / OHS / HOS of a dual-band picture as NarrowbandNormalization composes them: every line at the level of Ha.  ``arr`` holds Ha and
+        the normalised OIII.  There is no SII in the data; the synthetic one is the script's non-linear formula (Ha ^ 1.4: SII follows the bright
+        fronts), normalised as well - its (Ha + OIII) / 2 is half OIII and turns the cavities purple, its 0.3 Ha leaves SHO green.  With Ha in the
+        green, average-neutral SCNR takes the green excess down to the mean of the other two, as every SHO recipe does: gold fronts, blue cavities.
+        A formula chosen by name (``hubble_formula``) runs Hubble_Palette_from_Dual-Band_OSC.py itself instead."""
+        t0 = time.time()
+        ha, o = arr[0], arr[1]
+        s2 = nbn.normalise_oiii(ha, np.power(np.clip(ha, 0.0, 1.0), 1.4))
+        lines = {"Ha": ha, "Oiii": o, "S2_synt": s2}
+        letters = HUBBLE_PALETTES[pal]
+        out = np.stack([lines[k] for k in HUBBLE_MAPPING[letters]]).astype(np.float32)
+        if pal in HA_GREEN_PALETTES:
+            out[1] = np.minimum(out[1], 0.5 * (out[0] + out[2]))
+        self.record(f"palette ({pal})", "NarrowbandNormalization (nbn)", out, commands=[f"rgbcomp {' '.join(HUBBLE_MAPPING[letters])}"] + (["SCNR average neutral"] if pal in HA_GREEN_PALETTES else []),
+                    seconds=time.time() - t0, params={"palette": letters, "SII (synthetic)": "Ha ^ 1.4, normalised to Ha", "rgb": " / ".join(HUBBLE_MAPPING[letters])},
+                    source="NarrowbandNormalization (Blanshan / Cranfield; Cuiv's script): lines normalised to Ha, then mapped; SCNR on the Ha-in-green palettes")
+        return out
+
     def _palette_nbn(self, arr: np.ndarray, boost: float) -> np.ndarray:
         t0 = time.time()
         data = np.stack([arr[0], 0.5 * (arr[1] + arr[2]), 0.5 * (arr[1] + arr[2])], axis=-1)
@@ -1429,17 +1576,30 @@ class Finisher:
         """Siril's GHS saturation stretch (``ght -sat``: the hyperbolic stretch applied to the HSL saturation, lightness kept) with D fitted so that the subject's
         mean saturation is multiplied by the ``saturation`` setting, under the range mask (the sky's chroma noise is not raised).  Replaces ``satu``: its gain is
         linear and gated at median + sigma, so on a faint subject (C 33 2026-10-15) +45 % came out as +17 % and the filaments stayed grey."""
-        k = float(np.clip(self.p.get("saturation", 1.45), 1.0, SAT_FACTOR_MAX))
+        lum = finish.luminance(arr)
+        bright = None
+        k = float(np.clip(self.p.get("saturation", 1.0), 1.0, SAT_FACTOR_MAX))
+        own, shown = self.info.get("own_saturation"), None
+        if own and own >= 0.02:
+            # after a stretch that keeps the channel ratios the setting is relative to the data: 1 = the subject as colourful as its linear light over the
+            # sky.  The black point lies below the sky, and the sky's grey pedestal dilutes every ratio (NGC 2264 showed 48 % of its colour).
+            scale = float(self.info.get("own_colour_scale") or gates.OWN_COLOUR_SCALES[0])        # shown and own are read at the same smoothing
+            softc = np.stack([cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), scale) for c in arr])
+            soft = finish.luminance(softc)
+            shown = self._subject_saturation(softc, soft)
+            k = float(np.clip(k * own / max(shown, 1e-3), 1.0, SAT_FACTOR_MAX))
+            # D is fitted where it is judged: fitted over the whole subject, its faint outskirts (hardly touched by the range mask) drove D until the
+            # bright part had twice its own colour (NGC 2264)
+            bright = soft >= np.percentile(finish.sample(soft, valid_only=False), 99.0)
         if k - 1.0 < 1e-3:
             self.record("saturation", "none", None, status="skipped", note="saturation=1")
             return arr
         self._say("Colour")
-        lum = finish.luminance(arr)
         h = _hist_stats(lum)
         mask, mi = nebula_mask(lum, h["mode"])
         w = self.range_mask(lum, mask, mi)
         s = hsl_saturation(arr)
-        use = mask if mask.sum() > 50 else np.ones(mask.shape, bool)
+        use = bright if bright is not None and bright.sum() > 50 else mask if mask.sum() > 50 else np.ones(mask.shape, bool)
         step = max(1, int(use.sum()) // 200000)
         sub, wsub = s[use][::step], w[use][::step]
         before = float(sub.mean())
@@ -1451,7 +1611,7 @@ class Finisher:
             return arr
         lines = ["save sa_a", f"ght -D={d:.6f} -B={SAT_B:g} -SP={SAT_SP:g} -LP=0 -HP=1 -sat", "save sa_b", 'pm "$sa_a$+$sa_m$*($sa_b$-$sa_a$)"']
         t0 = time.time()
-        out = self.siril("sa", arr, lines, "Saturation", extra={"sa_m": np.stack([w, w, w])})
+        out = hold_gamut(self.siril("sa", arr, lines, "Saturation", extra={"sa_m": np.stack([w, w, w])}), arr)
         for f in ("sa_a", "sa_b"):
             fp = os.path.join(self.cwd, f + ".fit")
             if os.path.exists(fp):
@@ -1459,7 +1619,7 @@ class Finisher:
                 os.remove(fpr)
         after = float(hsl_saturation(out)[mask].mean()) if mask.sum() > 50 else float(hsl_saturation(out).mean())
         self.record("saturation", "siril ght -sat + pm (range mask)", out, commands=lines, seconds=time.time() - t0,
-                    params={"D_siril": round(d, 4), "D": round(float(np.expm1(d)), 2), "b": SAT_B, "SP": SAT_SP, "factor": k, "subject_saturation_before": round(before, 4),
+                    params={"D_siril": round(d, 4), "D": round(float(np.expm1(d)), 2), "b": SAT_B, "SP": SAT_SP, "factor": round(k, 4), "setting": self.p.get("saturation"), "own_saturation": own, "shown_saturation": shown, "own_colour_scale": self.info.get("own_colour_scale"), "subject_saturation_before": round(before, 4),
                             "target": round(target, 4), "subject_saturation_after": round(after, 4), "subject_coverage": round(mi["coverage"], 3), "D_capped": capped},
                     note=f"D at its cap {SAT_D_MAX:g} (the target {target:.3f} would need a flattening stretch)" if capped else "",
                     source="Siril ght -sat (GHS saturation mode, ghsastro: the stretch on the saturation channel with the lightness restored); D fitted on the subject's "
@@ -1512,8 +1672,11 @@ class Finisher:
             k = np.where(I > 1e-12, F / np.maximum(I, 1e-12), 0.0)
             lup = x * k[None]
             mx = lup.max(0)
-            lup = np.where(mx > 1.0, lup / np.maximum(mx, 1e-12), lup)[...]
-            out2 = np.clip((1.0 - c) * out + c * lup, 0.0, 1.0).astype(np.float32)
+            lup = np.where(mx > STAR_PEAK, lup * STAR_PEAK / np.maximum(mx, 1e-12), lup)
+            # the colour converges to the plain stretch towards the core, as HyperMetric Stretch does it (weight 1 - L^3.5): normalised by its largest channel
+            # a bright star was one flat disc of one colour, with the per-channel stretch's white core sitting on it as a dot (NGC 2264's S Mon)
+            cw = c * (1.0 - np.clip(F / max(inten, 1e-6), 0.0, 1.0) ** STAR_CONVERGENCE)[None]
+            out2 = np.clip((1.0 - cw) * out + cw * lup, 0.0, 1.0).astype(np.float32)
             self.record("stars colour preservation", "Lupton et al. 2004 colour-preserving stretch", out2, seconds=time.time() - t0, params={"star_color_preservation": c},
                         source="RGB scaled by F(I)/I, clipped by the largest channel (Lupton, Blanton, Fekete et al. 2004, PASP 116, 133; PixInsight ArcsinhStretch)")
             return out2
@@ -1600,7 +1763,7 @@ class Finisher:
             # a render whose sky is already inside it is never touched.  Only the bright side is corrected: the one
             # this campaign measured.  Lifting a frame-filling subject to a number that is not measuring sky is a
             # different decision and no dataset has asked for it.
-            lo, hi = gates.LIMITS["sky_median"]
+            hi = gates.LIMITS["sky_median"][1] - SKY_GUARD_MARGIN
             x0 = (sky - bp) / max(1.0 - bp, 1e-9)
             if 1e-5 < x0 < 0.999:
                 y0 = float(mtf_balance(mid, np.float64(x0)))
@@ -1670,6 +1833,7 @@ class Finisher:
         s, k = self._step("sharpen", self.sharpen, s, k)
         self._pre_saturation = s
         s, k = self._step("saturation", self.saturation, s, k)
+        s, k = self._step("final denoise", self.final_denoise, s, k)
         t, kt = None, "no stars"
         if stars is not None and float(self.p.get("star_reduction", 0.4)) < 1.0:
             t, kt = self._step("stars", self.stars, stars, repr(("stars", self.dual)) if self.memo is not None else None)
@@ -1721,9 +1885,9 @@ class Finisher:
             self.p = {**saved_p, **vals}
             self.records = []
             if "local_contrast" in vals:
-                sl = self.saturation(self.sharpen(self.local_contrast(pre_lc)))
+                sl = self.final_denoise(self.saturation(self.sharpen(self.local_contrast(pre_lc))))
             elif "saturation" in vals:
-                sl = self.saturation(pre)
+                sl = self.final_denoise(self.saturation(pre))
             else:
                 sl = starless
             used = getattr(self, "_sky_noise_used", None)
@@ -1736,7 +1900,14 @@ class Finisher:
             # two-sided: clipping wants weaker settings, the star gates stronger ones; a candidate that clips goes weaker, one that passes the
             # clipping gates but fails another gate goes stronger, one that passes both is kept and a stronger one tried
             lo, hi, best, best_out = 0.0, 1.0, None, None
-            for _ in range(CLIP_CLOSE_STEPS + 1):
+            # the weakest first: when even that clips, no fraction can pass, and the search used to render five more candidates to find out
+            cand, sl = render(0.0)
+            clips, stc = fails(cand)
+            nf = [] if clips else new_fails(cand, sl)
+            attempts.append({"fraction": 0.0, **stc, "new_failures": nf})
+            if not clips and not nf:
+                best, best_out = 0.0, cand
+            for _ in range(0 if clips else CLIP_CLOSE_STEPS):
                 f = round(0.5 * (lo + hi), 4)
                 cand, sl = render(f)
                 clips, stc = fails(cand)

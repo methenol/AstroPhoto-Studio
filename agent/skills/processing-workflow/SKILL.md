@@ -53,7 +53,9 @@ Each entry: the purpose, what to look at first, the decisions, what it must hand
 - Look first: per-sub measurements after registration (`sequence_report`): seeing, trailing, clouds, sky
   brightness, rotation, dither.
 - Decisions: which subs to drop (and why); weighting; rejection method and limits; Bayer drizzle or demosaic;
-  scale and pixel fraction; per-sub corrections the data calls for (banding, changing gradients).
+  scale and pixel fraction; per-sub corrections the data calls for (banding, changing gradients); whether the subs need
+  one brightness scale first (`normalise_subs`) and whether short exposures hold cores the long ones clip
+  (`blend_exposures`).
 - Hands on: a stack with round single stars across the field, no trails or hot-pixel streaks, no banding, edges
   that show where coverage ends. Faults seen here are fixed here.
 - **QC gate**: stack at `stretch=stf`, full frame + 1:1 centre and all four corners; `star_analysis` (FWHM,

@@ -560,7 +560,7 @@ def test_hubble_palette_runs_the_script(tmp_path, monkeypatch):
     lines_run = []
     monkeypatch.setattr(pro, "_community_script", lambda rel: "/scripts/" + os.path.basename(rel))
     monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **kw: (lines_run.append((tag, lines, kw.get("out"))), arr)[1])
-    fin = pro.Finisher(str(tmp_path), {}, {"palette": "sho", "synthetic_luminance": 0.0}, True, keep_pictures=False)
+    fin = pro.Finisher(str(tmp_path), {}, {"palette": "sho", "hubble_formula": "classic", "synthetic_luminance": 0.0}, True, keep_pictures=False)
     fin.colour(_stack())
     tag, lines, out = lines_run[0]
     assert lines[0].startswith("pyscript ") and lines[0].endswith("hubble_palette_worker.py --script /scripts/Hubble_Palette_from_Dual-Band_OSC.py --palette SHO --preset Classic")
@@ -584,7 +584,7 @@ def test_scnr_after_ha_in_green_palettes_only(tmp_path, monkeypatch):
     monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **kw: (lines_run.append(lines), arr)[1])
     for pal, want in (("sho", True), ("hso", False), ("hoo", False)):
         lines_run.clear()
-        pro.Finisher(str(tmp_path), {}, {"palette": pal, "scnr": 0.6, "synthetic_luminance": 0.0}, True, keep_pictures=False).colour(_stack())
+        pro.Finisher(str(tmp_path), {}, {"palette": pal, "hubble_formula": "classic", "scnr": 0.6, "synthetic_luminance": 0.0}, True, keep_pictures=False).colour(_stack())
         assert any("rmgreen 3 0.600" in ls for ls in lines_run) == want
 
 

@@ -7,7 +7,7 @@ from the web UI), with SetiAstro's **Cosmic Clarity** models (Sharpen, Denoise, 
 satellite-trail removal) as an optional path instead of or next to them.  It handles the whole chain: calibration, frame grading, registration with alt-az
 field rotation, Bayer-drizzle integration with rejection, plate solving, gradient removal (GraXpert or
 the NSNS sky survey), spectrophotometric colour calibration (Siril SPCC), deconvolution, noise reduction,
-star separation, the community's finishing workflow (Statistical Stretch or the GHS two-pass stretch, highlight protection,
+star separation, the community's finishing workflow (VeraLux HyperMetric Stretch, which keeps the channel ratios and so the colour of bright cores, or Statistical Stretch / the GHS two-pass stretch, highlight protection,
 HOO and Hubble-like SHO palettes by the Hubble_Palette_from_Dual-Band_OSC.py script on dual-band data, Foraxx, Seti Astro star stretch, screen recombination) and export to a full-resolution
 JPEG + 16-bit TIFF with a sidecar that lists every Siril command and tool call.  Every step is a named
 community tool with its published parameters; the sources are cited in the code.  It includes a web UI,
@@ -128,7 +128,7 @@ server on a private network.
 |---|---|
 | `GET /api/v1/health` | Quick reachability check |
 | `GET /api/v1` | Version, devices, profiles, presets, job kinds, images and uploads folders |
-| `GET /api/v1/profiles` | Named restoration recipes (`astrophoto/pipeline.py` `PROFILES`) |
+| `GET /api/v1/profiles` | Named restoration recipes, and the settings profiles saved in the web UI (`"user": true`) |
 | `POST /api/v1/datasets/resolve` | Whether the server sees a session folder: sub count, target, filter |
 | `PUT /api/v1/uploads/{path}`, `GET /api/v1/uploads?prefix=` | Upload subs (and calibration) the server cannot see; resumable |
 | `POST /api/v1/jobs` | Queue a job |
@@ -159,11 +159,22 @@ curl -X POST http://server:8000/api/v1/jobs -H 'content-type: application/json' 
   (and `n2n-imagemm`) is VeraLux ImageMM on all subs at once. `n2n-network`
   (Noise2Noise + the deconvolution network) is the fast one, and `n2n-rl` uses Noise2Noise with
   Richardson–Lucy (the UI's *Noise2Noise + Richardson-Lucy*); both stack at 2× drizzle (`"stack_params": {"scale": 1}` for native). `stack_params`, `params` and `preset` override single settings on top of the
-  profile. `GET /api/v1/profiles` lists them with their settings.
+  profile. `GET /api/v1/profiles` lists them with their settings. A profile saved in the web UI can be named here too.
 - **client_ref** makes a submission idempotent: sending it again returns the job already queued
   or finished, so a client can safely retry after a lost reply.
 - Uploaded sessions keep their layout, so a DWARF `CALI_FRAME` uploaded beside the session folders
   is found as usual.
+
+### Settings profiles and your own defaults
+
+The *Settings profiles* card in the web UI's sidebar saves every setting on the page (processing, *Integration & options* and
+export) under a name, and loads it onto any dataset. The picture's rotation and the ROI target belong to the dataset, and are
+left out, as are the calibration masters.
+
+*Make current settings the default* changes what the pipeline starts from: new datasets, the *Reset* buttons, API jobs and the
+agent. The card lists what differs from stock, and *Restore stock* puts the pipeline's own defaults back (profiles stay). Only the
+differences are kept, so an update still reaches every setting you left alone. A job's own settings and a named profile win over
+the defaults, and a queued job keeps the settings it was queued with. Both live in `<workdir>/settings.json`.
 
 ### The processing agent
 
@@ -206,7 +217,7 @@ Details: [docs/AGENT.md](docs/AGENT.md).
 | **Star separation** | An **AI star remover trained on your own image** (like StarNet, with no pretrained weights). Its training pairs are made from the dataset: the classic starless image as the background, plus stars rendered with the image's own measured star profile per colour channel (halo and any dark ring included), star colours and brightnesses, up to saturated cores. The network then removes the real stars, including faint ones below the detection limit and stars on nebulosity, where inpainting smears. **Star reduction** at 1 gives the fully starless image. Until the remover is trained, the classic method is used: stars detected on a background mesh scaled to the PSF, with a concentration index that keeps galaxy nuclei and nebula knots out of the star layer, and push-pull inpainting with matched grain. |
 | **Star colour & halos** | Refractors bring blue/violet (and the OIII band) to a slightly different focus, so bright stars get coloured rings. Halo light above the local background is desaturated in linear data. The star layer uses a luminance-only stretch, true linear star colour and an "unscreen" recombination, which gives white cores with no coloured blooming, dark donuts or tints over bright backgrounds. *Star colour preservation* blends in the colour-preserving stretch of Lupton et al. (2004): every pixel's RGB scaled by one factor of its intensity, so the stars keep their linear colour ratios (an L\*a\*b\* composition had pushed 45 % of M 31's well-measured stars off the blackbody locus, green or magenta). |
 | **Stretch** | Four algorithms, as in Siril: **Generalized Hyperbolic Stretch** (default), **arcsinh**, **histogram transformation** (midtones transfer function, as in an autostretch) and **logarithmic**. For each one the strength is solved automatically so that the starless background lands on a target level. The stretch is colour-preserving, with luminance-preserving gamut mapping so that saturated highlights never darken. |
-| **Narrowband (dual-band filter)** | Ha comes from the red pixels and OIII from the green and blue pixels. Ha **leakage into OIII is estimated from the data** (lower envelope of OIII/Ha over high-SNR Ha pixels) and removed. OIII is then linearly fitted to Ha, both are stretched with one curve, and they are combined as **Foraxx** (dynamic), HOO or warm HOO. **Synthetic luminance** (LRGB-style) takes lightness from the best-SNR all-channel stretch, so red-dominant Ha regions keep their full brightness. The palette's colour is used as composed, at full strength everywhere: **nothing is desaturated and no region is treated differently from another**. Colour noise is the job of the *Colour noise reduction* slider, which treats every pixel alike. |
+| **Narrowband (dual-band filter)** | Ha comes from the red pixels and OIII from the green and blue pixels. Ha **leakage into OIII is estimated from the data** (lower envelope of OIII/Ha over high-SNR Ha pixels) and removed. Pick the palette under *Colour*: HOO (the default), or a Hubble look, where OIII is normalised to the level of Ha first: **Foraxx** (gold / red fronts, teal cavities), **SHO** (gold and blue) or NBN; *OIII boost* sets how much teal / blue. The DWARF mini's `HO` filter counts as dual-band. **Synthetic luminance** (LRGB-style) takes lightness from the best-SNR all-channel stretch, so red-dominant Ha regions keep their full brightness. The palette's colour is used as composed, at full strength everywhere: **nothing is desaturated and no region is treated differently from another**. Colour noise is the job of the *Colour noise reduction* slider, which treats every pixel alike. |
 | **Finishing** | Post-stretch starlet shrinkage on luminance, OKLab chroma noise reduction, wavelet local contrast, perceptual (OKLab) vibrance with background protection, SCNR, curves and masked sharpening. |
 | **Colour grade** | An OKLab grade of the finished image: white balance of the object (temperature, tint), hue and chroma of the warm and the cool hues separately (Ha towards crimson or orange, OIII towards cyan or blue), and an S-curve of the object's lightness. The sky is protected. Neutral until Auto-finish (or you) sets it. |
 | **Auto-finish** (default before every export of *Run everything*) | Sets the sliders one at a time from measurements of the image, the way a finisher does, with reference photographs of the target as the targets and the image's own noise and clipping as the limits; then a natural colour grade for the kind of target (see [Auto-finish](#auto-finish)). |
@@ -414,7 +425,7 @@ source above the sliders:
 
 | Setting | Rule |
 |---|---|
-| Stretch | Seti Astro Statistical Stretch (median 0.10 small subject / 0.25 frame-filling) by default; alternatives: Siril GHS two-pass recipe (background 0.10, second pass D 2.5 small subject / 1.5 above 30 % coverage), `autoghs`, `modasinh`, `autostretch`, VeraLux HMS, each after a black point at the histogram toe |
+| Stretch | The tool whose picture shows most of the data's structure over the faint, mid and bright zones, ties broken by the colour kept: VeraLux HyperMetric Stretch (the pipeline's default without Auto-finish), Seti Astro Statistical Stretch (median 0.10 small subject / 0.25 frame-filling), Siril GHS two-pass recipe (background 0.10, second pass D 2.5 small subject / 1.5 above 30 % coverage), `autoghs`, `modasinh`, `autostretch`, each after a black point below the sky |
 | Highlights | GHS HP < 1 at half strength on dual-band nebulae; full when more than 0.05 % of the stretched pixels clip |
 | Noise reduction | NoiseXTerminator 0.6–0.85 on the stretched starless image by the measured SNR (RC-Astro, Brecher), colour denoise 0.95 |
 | Local contrast | Siril `clahe` under a background mask at the lowest published LHE strengths |

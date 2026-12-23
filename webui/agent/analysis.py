@@ -376,13 +376,15 @@ GATE_HINTS = {
     "stars_count": "stars lost (over-aggressive star reduction or noise reduction)",
     "stars_round": "elongated stars (tracking / tilt) or star reduction artefacts",
     "stars_coloured": "washed-out white stars: less stretch on stars, more star saturation",
+    "subject_colour": "the bright part of the subject is bleached: a per-channel stretch or too bright a curve (use a stretch that keeps the channel ratios)",
     "stars_physical": "green or magenta stars: chroma noise or a hue shift (palette / SCNR / colour grade)",
 }
 
 
-def quality_report(img: np.ndarray, starless: np.ndarray | None = None) -> dict:
+def quality_report(img: np.ndarray, starless: np.ndarray | None = None, linear: np.ndarray | None = None) -> dict:
     from sirilpipe import gates
-    g = gates.compute(np.clip(img, 0, 1).astype(np.float32), starless=None if starless is None else np.clip(starless, 0, 1).astype(np.float32))
+    g = gates.compute(np.clip(img, 0, 1).astype(np.float32), starless=None if starless is None else np.clip(starless, 0, 1).astype(np.float32),
+                      linear_base=None if linear is None else np.nan_to_num(linear).astype(np.float32))
     rows = {}
     for k, v in g.items():
         if isinstance(v, dict):

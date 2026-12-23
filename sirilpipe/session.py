@@ -1194,7 +1194,7 @@ class Session:
             gidx.append(g)
             info["groups"].append({"group": g, "exptime": t_ref, "exptimes": mix, "n": len(members),
                                    "live_time": float(sum(rows[i]["exptime"] for i in members)), "reference": rows[best]["name"]})
-        return self._blend_groups(stacks, headers, exps, gidx, rows, inc, rs, info)
+        return self._blend_groups(stacks, headers, exps, gidx, rows, inc, rs, info, self._registered_at(seq, inc))
 
     def _aperture(self, rs: dict) -> float:
         """Photometry aperture radius (stack px) for the group gain: ~3 FWHM of the registered subs."""
@@ -1204,8 +1204,20 @@ class Session:
         except Exception:
             return 8.0
 
+    def _registered_at(self, seq: str, inc: list[int]) -> dict[int, tuple[int, int]] | None:
+        """row -> (x, y) of its registered frame on the canvas of all of them, from the sequence Siril stacked (``r_<seq>_.seq``: every frame's size and
+        translation).  Projecting the frames' outlines through their homographies missed by 35 x 89 px where frames of two sizes (binned and full
+        resolution) were registered together.  None when the sequence is gone or does not hold every frame."""
+        from . import photonorm
+        try:
+            places, _ = photonorm._placements(os.path.join(self.process, f"r_{seq}_.seq"))
+            return {i: places[i + 1][:2] for i in inc}
+        except (OSError, KeyError, ValueError, IndexError, RuntimeError, StopIteration) as e:
+            log.warning("registered frames' places not read (%s: %s): the exposure stacks are placed by the frames' projected outlines", type(e).__name__, e)
+            return None
+
     def _blend_groups(self, stacks: list[np.ndarray], headers: list, exps: list[float], gidx: list[int],
-                      rows: list[dict], inc: list[int], rs: dict, info: dict):
+                      rows: list[dict], inc: list[int], rs: dict, info: dict, frames_at: dict | None = None):
         """Place the group stacks on the union canvas (geometry + whole-pixel refinement) and blend them."""
         if len(stacks) < 2:
             raise RuntimeError("HDR needs at least two exposure groups with 3+ usable frames each")
@@ -1217,6 +1229,10 @@ class Session:
         conv = None
         for g, a in zip(gidx, stacks):
             ig = [i for i in inc if rows[i].get("tier", 0) == g]
+            if frames_at:
+                # the group stack's canvas is the box of its own frames, whose places Siril wrote: read, not predicted
+                offs.append([min(frames_at[i][k] for i in ig) for k in (0, 1)])
+                continue
             hm_g = [rows[i]["H"] for i in ig]
             dx, dy, conv = stackpost.group_offset(a, hm_g, hm_all, sz_all, scale, conv, group_size=self._row_sizes(rows, ig))
             offs.append([dx, dy])
@@ -1227,11 +1243,12 @@ class Session:
         for k in range(len(placed)):
             if k == ref:
                 continue
-            rx, ry = stackpost.refine_shift(placed[ref], placed[k])
+            rx, ry, info["groups"][k]["placement"] = stackpost.place(placed[ref], placed[k])
             if rx or ry:
                 offs[k][0] += rx
                 offs[k][1] += ry
                 placed[k] = stackpost.paste(stacks[k], canvas, offs[k][0], offs[k][1])
+            info["groups"][k]["placed_by"] = "Siril's registered sequence" if frames_at else "projected frame outlines"
             info["groups"][k]["offset"] = offs[k]
             info["groups"][k]["residual_shift"] = [rx, ry]
         valids = [stackpost.valid_mask(p) for p in placed]
@@ -1809,8 +1826,8 @@ class Session:
             "n_files": len(self.infos) if self.infos else None, "exptime": f0.exptime if f0 else None,
             "total_min": total_min, "instrument": (f0.telescope or f0.instrument) if f0 else None,
             "telescope": (f0.telescope or f0.instrument) if f0 else None,
-            "kind": fs.kind if fs else meta.get("kind"), "is_dualband": fs.is_dualband if fs else meta.get("is_dualband"),
-            "narrowband": fs.is_dualband if fs else meta.get("is_dualband"),
+            "kind": fs.kind if fs else meta.get("kind"), "is_dualband": fs.is_dualband if fs else (dataset.is_dualband(meta.get("filter") or "") or meta.get("is_dualband")),
+            "narrowband": fs.is_dualband if fs else (dataset.is_dualband(meta.get("filter") or "") or meta.get("is_dualband")),
             "analysed": self.analysis is not None, "stacked": os.path.exists(self._p("stack.fits")),
             "has_stack": os.path.exists(self._p("stack.fits")), "has_linear": os.path.exists(self._p("linear.fits")),
             "has_starless": os.path.exists(self._p("starless.fits")),

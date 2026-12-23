@@ -23,6 +23,21 @@ def make_header(cards: dict) -> fits.Header:
     return h
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _never_the_real_work_folder(tmp_path_factory):
+    """The server's work folder is a temporary one for the whole run.  A test's own folder is put back when the test ends, and a job thread that finished
+    just after that saved the tests' job list over the user's output/jobs.json (2026-12-23)."""
+    try:
+        from webui import server
+    except Exception:                                             # noqa: BLE001  (tests that need no server run without its packages)
+        yield
+        return
+    real = server.CONFIG["workdir"]
+    server.CONFIG["workdir"] = str(tmp_path_factory.mktemp("workdir"))
+    yield
+    assert server.CONFIG["workdir"] != real                       # not put back: the worker thread lives until the process ends
+
+
 @pytest.fixture()
 def fake_headers(monkeypatch):
     """Register {basename: cards} and patch ``fits.getheader`` (used by dataset.py and calibration.py)."""

@@ -57,9 +57,10 @@ web UI ──SSE / REST──▶ webui/agent (routes, tasks, omp bridge) ──s
 | Area | Tools |
 |---|---|
 | Overview | `status`, `list_datasets`, `inspect_folder`, `inspect_dataset`, `fits_header` |
-| Preprocessing aids | `stage_lights` (symlinks a dataset's subs as Siril sequences in the work folder: Siril cannot `cd` into the read-only library), `sequence_report` (per-sub FWHM / roundness / background / stars / rotation from a registered `.seq`) |
+| Preprocessing aids | `stage_lights` (symlinks a dataset's subs as Siril sequences in the work folder: Siril cannot `cd` into the read-only library), `sequence_report` (per-sub FWHM / roundness / background / stars / rotation from a registered `.seq`), `normalise_subs` (registered subs on one photometric scale, in place), `blend_exposures` (stacks of short and long exposures into one linear image) |
 | Pipeline | `pipeline_options`, `run_pipeline`, `frame_selection`, `render`, `plan_mosaic`, `wait_job`, `cancel_job` |
 | Siril and tools | `siril` (live siril-cli session), `siril_run` (one-shot script via the job queue), `run_tool`, `plate_solve`, `siril_scripts` |
+| The pipeline's own steps | `run_tool` `hms` (VeraLux HyperMetric Stretch), `palette` (Foraxx, SHO, HOO ... with normalised OIII), `own_colour` (saturation up to the linear data's), `survey_bge` (gradient against the sky survey): `webui/agent/craft.py`, the same code the pipeline runs |
 | Eyes | `view_image`, `compare_images` |
 | Numbers | `image_stats`, `histogram`, `background_map`, `star_analysis`, `diff_images`, `quality_report` |
 | Reference | `object_info`, `objects_in_field`, `reference_image` (survey cut on the image's own WCS, Wikipedia, NASA, URL) |

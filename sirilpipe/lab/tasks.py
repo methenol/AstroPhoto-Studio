@@ -1454,7 +1454,7 @@ class FinishTask(Task):
                                         "grade_contrast")}},
         when={"stretch_boost": {"stretch_method": ["statstretch"]}, "contrast": {"stretch_method": _GHS}, "color_preservation": {"stretch_method": _GHS},
               "cc_denoise_model": {"cc_denoise": [True]}, "cc_stellar_amount": {"cc_sharpen": ["both", "stellar"]},
-              "cc_nonstellar_amount": {"cc_sharpen": ["both", "nonstellar"]}, "hubble_formula": {"palette": _HUBBLE}, "oiii_boost": {"palette": ["nbn"]},
+              "cc_nonstellar_amount": {"cc_sharpen": ["both", "nonstellar"]}, "hubble_formula": {"palette": _HUBBLE}, "oiii_boost": {"palette": ["nbn", "foraxx", *_HUBBLE]},
               "brightness": {"sky_levelling": [False]}, "sky_level": {"sky_levelling": [True]}})
     # every setting is searched over its whole range: what is feasible is the objective's to decide (the finishing gates are its constraints),
     # not a narrowed search space

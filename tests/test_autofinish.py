@@ -105,3 +105,16 @@ def test_run_references_only_defined_names():
     used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     missing = sorted(u for u in used if u not in local and not hasattr(af, u) and not hasattr(builtins, u))
     assert not missing, missing
+
+
+def test_a_dark_sky_is_not_cut_and_lifted_back():
+    """M 42 2026-12-23: the black point took the sky from 0.05 to 0.01 and the midtones raised it to 0.10, whitening the nebula."""
+    rng = np.random.default_rng(5)
+    img = np.clip(0.05 + rng.normal(0, 0.003, (3, 300, 300)), 0, 1).astype(np.float32)
+    img[:, 100:160, 100:160] = np.array([0.7, 0.3, 0.25], np.float32)[:, None, None]
+    bp, med, _ = af.black_point(img)
+    out = af.apply_levels(img, af.levels_for(img, bp))
+    assert bp == 0.0 and np.allclose(out, img, atol=1e-3)
+    bright = np.clip(img + 0.15, 0, 1)
+    d = af.apply_levels(bright, af.levels_for(bright, af.black_point(bright)[0]))
+    assert abs(float(np.median(d)) - 0.10) < 0.01

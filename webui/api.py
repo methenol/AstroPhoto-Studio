@@ -200,10 +200,21 @@ def _job(job_id: str) -> dict:
     return j
 
 
+def _all_profiles() -> dict:
+    """The pipeline's own profiles and the ones saved in the web UI ("user": True).  ``default`` = the defaults in force: what the
+    user set in them wins over the profile's own stack_params (its autofinish off); start_job puts them under every job."""
+    user, base = srv.user_defaults()["stack_params"], srv.PROFILES["default"]
+    out = {**srv.PROFILES, "default": {**base, "stack_params": {k: v for k, v in base["stack_params"].items() if k not in user}}}
+    for name, p in srv.userconf.load(srv.CONFIG["workdir"])["profiles"].items():
+        if name not in out:
+            out[name] = {"label": f"{name} (saved in the web UI)", "user": True, **{g: p.get(g) or {} for g in srv.userconf.GROUPS}}
+    return out
+
+
 def _profiles() -> dict:
-    PROFILES, STACK_DEFAULTS = srv.PROFILES, srv.stack_defaults()
+    PROFILES, STACK_DEFAULTS = _all_profiles(), srv.stack_defaults()
     return {name: {"label": p.get("label", name), "stack_params": p.get("stack_params", {}),
-                   "params": p.get("params", {}),
+                   "params": p.get("params", {}), **({"user": True, "export": p["export"]} if p.get("user") else {}),
                    "effective": {k: {**STACK_DEFAULTS, **p.get("stack_params", {})}[k]
                                  for k in ("deconv_method", "ai_deconvolution", "imagemm_n2n", "star_remover", "scale")}}
             for name, p in PROFILES.items()}
@@ -314,7 +325,7 @@ def submit(body: dict = Body(...)):
     dataset's object | frame: the frame's centre), roi_target (the target when not the dataset's object: a catalogue name or
     "ra,dec" in degrees), client_ref (the client's id for this job: submitting it again returns the job
     already queued or done instead of a second one), label (shown in the Jobs panel)."""
-    PROFILES = srv.PROFILES
+    PROFILES = _all_profiles()
     srv._load_jobs()
     ref = body.get("client_ref")
     if ref:
@@ -345,7 +356,7 @@ def submit(body: dict = Body(...)):
         "kind": kind, "folder": os.pathsep.join(folders),
         "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), **({"roi_crop_percent": roi} if roi else {}), **_roi_centring(body)},
         "params": {**srv.PRESETS.get(preset or "", {}), **prof.get("params", {}), **(body.get("params") or {})},
-        "export": body.get("export") or {},
+        "export": {**prof.get("export", {}), **(body.get("export") or {})},
         "origin": body.get("origin") or "api", "profile": profile, "client_ref": ref,
         "label": body.get("label")})
     import json as _json
@@ -393,17 +404,18 @@ def submit_mosaic(body: dict = Body(...)):
     if not seen["n_fits"]:
         raise HTTPException(422, "no FITS subs in the mosaic's folders")
     profile = body.get("profile") or "default"
-    if profile not in srv.PROFILES:
-        raise HTTPException(400, f"unknown profile {profile!r}; one of {list(srv.PROFILES)}")
+    profs = _all_profiles()
+    if profile not in profs:
+        raise HTTPException(400, f"unknown profile {profile!r}; one of {list(profs)}")
     preset = body.get("preset")
     if preset and preset not in srv.PRESETS:
         raise HTTPException(400, f"unknown preset {preset!r}; one of {list(srv.PRESETS)}")
-    prof = srv.PROFILES[profile]
+    prof = profs[profile]
     job = srv.start_job({
         "kind": "mosaic", "folder": os.pathsep.join(sorted(set(all_folders))),
         "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), "mosaic": manifest},
         "params": {**srv.PRESETS.get(preset or "", {}), **prof.get("params", {}), **(body.get("params") or {})},
-        "export": body.get("export") or {},
+        "export": {**prof.get("export", {}), **(body.get("export") or {})},
         "origin": body.get("origin") or "api", "profile": profile, "client_ref": ref, "label": body.get("label") or manifest["target"]})
     import json as _json
     j = srv.JOBS[_json.loads(job.body)["id"]]

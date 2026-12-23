@@ -71,17 +71,20 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   `roi_crop_percent` (keep this % of the frame, after restoration; centred on the plate-solved target by default: `roi_center` target | frame, `roi_target` = a catalogue name or "ra,dec" when the object name is not the target), `star_remover` (run starnet in all).
 - `autofinish` / `hypertune`: never - the pipeline's auto-finish is broken and is forced off for agent jobs; you do the finishing.
 
+The defaults `pipeline_options` shows may be the user's own (set in the web UI): they apply to whatever you leave out.
+
 ## params (finishing; render / export)
 Linear: `background` on, `bg_method` auto | reference (NSNS survey model, plate solve needed) | graxpert | poly | rbf,
 `bg_correction` subtract | divide, `bg_smoothing`, `white_balance` auto (SPCC) | stars | background | none,
 `spcc_sensor`, `spcc_filter`, `spcc_white_ref`, `deconvolution` 0-1, `denoise` 0-1, `bxt_auto` + bxt_* strengths,
 `linear_denoise_auto` + `linear_denoise_strength`, `nxt_iterations`.
-Stretch: `stretch_method` statstretch (Seti Statistical Stretch) | ghs2 (GHS two-pass) | autoghs | modasinh |
-autostretch | hms (VeraLux HyperMetric); `stretch` = target background 0.04-0.35 (0.08-0.12 typical); `stretch_boost`;
+Stretch: `stretch_method` hms (VeraLux HyperMetric, the default: keeps the colour of bright cores) | statstretch (Seti
+Statistical Stretch) | ghs2 (GHS two-pass) | autoghs | modasinh | autostretch; `stretch` = target background 0.04-0.35 (0.08-0.12 typical); `stretch_boost`;
 `hdr` 0-1.5 (bright cores); `contrast` (GHS b, 3-5); `auto_stretch`; `color_preservation`.
 Colour: `palette` auto | natural | hoo | hoo_improved | sho | hso | osh | ohs | hos | foraxx | hoo_warm | nbn,
-`hubble_formula`, `oiii_boost`, `synthetic_luminance`, `oiii_unmix`, `saturation` 1-4 (x the subject's mean
-saturation), `chroma_denoise`, `scnr` (green removal).
+(for a Hubble look: foraxx = gold / red fronts, teal cavities; sho = gold and blue; both raise OIII to the level of Ha,
+`oiii_boost` > 1 = more teal), `hubble_formula` (auto = normalised), `synthetic_luminance`, `oiii_unmix`, `saturation` 1-4 (with hms relative to the
+data: 1 = the subject's own linear colour; otherwise x the picture's mean saturation), `chroma_denoise`, `scnr` (green removal).
 Stars: `star_separation`, `star_removal` auto | sxt | starnet | darkstar | none, `star_reduction` 0-1 (1 = starless),
 `star_intensity` 0-1.5, `star_saturation` 0-2.5, `star_color_preservation`, `halo_suppress`.
 Detail: `luminance_denoise`, `cc_sharpen` off | both | stellar | nonstellar (+ amounts), `cc_denoise`, `local_contrast`

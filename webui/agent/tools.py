@@ -392,6 +392,7 @@ files beside them as `<key>.fit` (Siril opens them by that name: `-dark=<key>`).
       {"folder": {"type": "string"}, "out": {"type": "string"}, "prefix": {"type": "string", "maxLength": 12},
        "masters": {"type": "object"}}, required=("folder",))
 def stage_lights(ctx, folder: str, out: str | None = None, prefix: str = "n", masters: dict | None = None):
+    from sirilpipe.dataset import is_dualband
     s = _scanned(ctx, folder)
     fs = s.fs
     dst = writable(ctx, out or os.path.join(ctx.work_dir, "process"))
@@ -412,7 +413,7 @@ def stage_lights(ctx, folder: str, out: str | None = None, prefix: str = "n", ma
             os.symlink(f.path, os.path.join(dst, f"{name}_{k:05d}.fit"))
         temps = [f.temp for f in frames if f.temp is not None]
         seqs.append({"sequence": name, "subs": len(frames), "night_folder": key[0], "exptime_s": key[1], "gain": key[2], "size": [key[3], key[4]],
-                     "bayer": frames[0].bayer or "mono / debayered", "filter": frames[0].filter,
+                     "bayer": frames[0].bayer or "mono / debayered", "filter": frames[0].filter, "dual_band_filter": is_dualband(frames[0].filter),
                      "sensor_temp_c_median": round(float(np.median(temps)), 1) if temps else None,
                      "integration_min": round(sum(f.exptime for f in frames) / 60, 1),
                      "device_rejected_subs": sum(1 for f in frames if f.device_rejected),
@@ -539,7 +540,7 @@ the finishing parameters (params: key, label, type, range or choices, default), 
 it before run_pipeline or render. The pipeline-studio skill explains each in depth.""")
 def pipeline_options(ctx):
     srv = _srv(ctx)
-    return {"stack_params_defaults": srv.stack_defaults(), "finishing_params_defaults": {**srv.DEFAULTS, **srv.EXTRA_DEFAULTS},
+    return {"stack_params_defaults": srv.stack_defaults(), "finishing_params_defaults": srv.current_defaults()["params"],
             "finishing_param_spec": srv.PARAM_SPEC, "profiles": {k: v["stack_params"] for k, v in srv.PROFILES.items()},
             "presets": srv.PRESETS, "job_kinds": {k: v for k, v in srv.JOB_KINDS.items() if k not in ("autofinish", "tools", "agent")},
             "not_for_the_agent": "autofinish and hypertune are off for agent jobs (auto-finish is broken: you do the finishing yourself)"}
@@ -679,7 +680,7 @@ def render(ctx, folder: str, params: dict | None = None, max_side: int = 1400):
     s = _session(ctx, folder)
     t0 = time.time()
     try:
-        jpeg = s.preview_jpeg(params or {}, max_side=max_side)
+        jpeg = s.preview_jpeg({**_srv(ctx).user_defaults()["params"], **(params or {})}, max_side=max_side)
     except Exception as e:                                         # noqa: BLE001
         raise ToolError(f"render failed: {type(e).__name__}: {str(e)[:600]}") from None
     return _show(ctx, jpeg, f"render {os.path.basename(s.dir)}", [f"Rendered {s.folder} with {json.dumps(params or {})} in {time.time() - t0:.0f} s"])
@@ -901,13 +902,20 @@ Run one external tool on a FITS image through the job queue (output: a new FITS 
        separately - never dn with di/dc; it iterations),
   sxt (StarXTerminator; stars true writes the stars image too, unscreen true|false),
   cc_sharpen (mode Both|Stellar Only|Non-Stellar Only, stellar_amount, nonstellar_amount), cc_denoise (mode full|luminance,
-  strength, color_strength), cc_superres (scale 2|3|4), cc_darkstar (mode additive|unscreen), cc_satellite (cli list).
+  strength, color_strength), cc_superres (scale 2|3|4), cc_darkstar (mode additive|unscreen), cc_satellite (cli list),
+  survey_bge (linear, plate-solved: removes what the narrowband sky survey cannot explain, so nebula that fills the frame stays; smoothing 0-1),
+  hms (VeraLux HyperMetric Stretch, linear starless in, stretched out: keeps the channel ratios; sky 0.10 = the target sky level,
+       protect 0-1.5 = highlight protection; levels the channels' sky first; black and white point are measured),
+  palette (stretched starless, dual-band only: palette foraxx|sho|hso|osh|ohs|hos|hoo|hoo_improved|hoo_warm|nbn; oiii_boost 1 = OIII at the level
+       of Ha; formula auto|classic|improved|advanced|nonlinear_s2 = the community script's own formula; ha_luminance 0-1),
+  own_colour (stretched starless; linear = path of the linear starless image, amount 1 = as colourful as the data; sky masked, no channel clips).
 Cosmic Clarity and StarNet in non-linear mode expect a stretched image in [0, 1]. A tool that is not installed or not
 licensed is reported as such (status shows what is available). RC-Astro: an option equal to the tool's default (e.g. NXT
 dn / di / dc 0.9) is not written on the command line - the tool applies the same default; the result's
 effective_parameters list every value used.""",
       {"tool": {"type": "string", "enum": ["graxpert_bge", "graxpert_denoise", "graxpert_deconv_obj", "graxpert_deconv_stellar", "starnet", "bxt", "nxt", "sxt",
-                                           "cc_sharpen", "cc_denoise", "cc_superres", "cc_darkstar", "cc_satellite"]},
+                                           "cc_sharpen", "cc_denoise", "cc_superres", "cc_darkstar", "cc_satellite",
+                                           "survey_bge", "hms", "palette", "own_colour"]},
        "input": {"type": "string"}, "output": {"type": "string"}, "options": {"type": "object"},
        "device": {"type": "string", "enum": ["auto", "gpu", "cpu"]}, "wait_s": {"type": "number", "minimum": 0, "maximum": WAIT_MAX}},
       required=("tool", "input", "output"), long=True)
@@ -916,6 +924,8 @@ def run_tool(ctx, tool: str, input: str, output: str, options: dict | None = Non
     if not src.lower().endswith((".fit", ".fits", ".fts")):
         raise ToolError("the tools take FITS input: save the image as FITS with Siril first")
     dst = writable(ctx, output)
+    if tool == "own_colour" and (options or {}).get("linear"):
+        options = {**options, "linear": resolve(ctx, str(options["linear"]))}
     j = _queue(ctx, {"kind": "agent", "params": {"op": "tool", "tool": tool, "input": src, "output": dst, "options": options or {}, "device": device},
                      "label": f"agent: {tool}"})
     out = _wait(ctx, j["id"], wait_s)
@@ -936,6 +946,39 @@ def _note_tool_run(ctx, out: dict) -> None:
         ctx.mgr.update(ctx.task_id, lambda t: t.setdefault("tool_runs", []).append(rec))
     except AttributeError:
         pass
+
+
+@tool("normalise_subs", """
+Put the frames of a registered sequence (what seqapplyreg wrote: r_...) on one photometric scale, in place: each frame's channels
+are multiplied by the flux ratio of stars confirmed in several frames. Run it between seqapplyreg and stack whenever
+transparency, nights, exposures or gains differ, then stack with -norm=add. scale=one (default): everything into one
+stack; scale=per_exposure: each exposure time at its own scale, to stack separately and join with blend_exposures.
+Reports the factors and the hazy frames; when it cannot measure, it says why and changes nothing.""",
+      {"seq": {"type": "string"}, "scale": {"type": "string", "enum": ["one", "per_exposure"]},
+       "wait_s": {"type": "number", "minimum": 0, "maximum": WAIT_MAX}}, required=("seq",), long=True)
+def normalise_subs(ctx, seq: str, scale: str = "one", wait_s: float = 900):
+    p = resolve(ctx, seq, must_exist=False)
+    path = next((c for c in (p, p + ".seq", p + "_.seq", p.rstrip("_") + "_.seq") if c.endswith(".seq") and os.path.isfile(c)), None)
+    if not path:
+        raise ToolError(f"no .seq file for {seq!r}")
+    path = writable(ctx, path)
+    j = _queue(ctx, {"kind": "agent", "params": {"op": "normalise", "seq": path, "scale": scale}, "label": "agent: photometric normalisation"})
+    return _wait(ctx, j["id"], wait_s)
+
+
+@tool("blend_exposures", """
+Join linear stacks of different sub exposures (e.g. 15 s and 60 s) into one linear image: brightness matched by star
+photometry, sub-pixel aligned, star sizes matched, weighted by inverse variance; where the long exposure is clipped the short one takes over (bright cores).
+All stacks must come from ONE registration (register the merged sequence once, seqapplyreg once, stack each exposure
+without -maximize). stacks: [{"path": "s60.fit", "exptime": 60}, {"path": "s15.fit", "exptime": 15}] - exptime is one
+sub's seconds (default: the stack header's).""",
+      {"stacks": {"type": "array", "minItems": 2, "maxItems": 6, "items": {"type": "object", "properties": {"path": {"type": "string"}, "exptime": {"type": "number"}},
+                                                                       "required": ["path"]}},
+       "output": {"type": "string"}, "wait_s": {"type": "number", "minimum": 0, "maximum": WAIT_MAX}}, required=("stacks", "output"), long=True)
+def blend_exposures(ctx, stacks: list, output: str, wait_s: float = 900):
+    items = [{"path": resolve(ctx, str(s["path"])), "exptime": s.get("exptime")} for s in stacks]
+    j = _queue(ctx, {"kind": "agent", "params": {"op": "blend", "stacks": items, "output": writable(ctx, output)}, "label": "agent: exposure blend"})
+    return _wait(ctx, j["id"], wait_s)
 
 
 @tool("plate_solve", """
@@ -1167,9 +1210,10 @@ def background_map(ctx, path: str, cells: int = 24):
 The studio's finishing specification measured on a stretched (finished or nearly finished) picture: sky level, clipping,
 white areas, sky tint and its uniformity, large-scale sky structure, sky pixel noise, stars kept / round / coloured /
 physical colours - each pass / fail with its limit and what to change. Give `starless` (the stretched starless image the
-stars were added to) for the star gates when you have it. Run it on every candidate final image.""",
-      {"path": {"type": "string"}, "starless": {"type": "string"}}, required=("path",))
-def quality_report(ctx, path: str, starless: str | None = None):
+stars were added to) for the star gates when you have it, and `linear` (the linear image before the stretch, same crop
+and size) for how much of the subject's own colour the picture kept. Run it on every candidate final image.""",
+      {"path": {"type": "string"}, "starless": {"type": "string"}, "linear": {"type": "string"}}, required=("path",))
+def quality_report(ctx, path: str, starless: str | None = None, linear: str | None = None):
     a = _load_region(ctx, path, None)
     if a.shape[0] == 1:
         a = np.repeat(a, 3, 0)
@@ -1182,7 +1226,12 @@ def quality_report(ctx, path: str, starless: str | None = None):
             raise ToolError(f"starless {sl.shape} and picture {a.shape} differ in size")
     if imaging.looks_linear(a):
         raise ToolError("this image is linear (unstretched): the quality gates judge a stretched picture - use image_stats / background_map on linear data")
-    return {"path": resolve(ctx, path), **analysis.quality_report(a, sl)}
+    lin = None
+    if linear:
+        lin = _load_region(ctx, linear, None)
+        if lin.shape != a.shape:
+            raise ToolError(f"linear {lin.shape} and picture {a.shape} differ in size: give the linear image of the same crop")
+    return {"path": resolve(ctx, path), **analysis.quality_report(a, sl, lin)}
 
 
 def _load_region(ctx, path: str, region):

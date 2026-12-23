@@ -92,7 +92,13 @@ seqapplyreg all -framing=max -drizzle -scale=1 -pixfrac=1 -kernel=square -filter
 stack r_all rej w 4 3 -norm=addscale -output_norm -rgb_equal -maximize -32b -weight=wfwhm -out=../stack
 ```
 Demosaiced / mono sequences: `seqapplyreg all -framing=max -interp=lanczos4 -filter-included`, same `stack`.
-- Result: `<work>/stack.fit`. Mixed exposures: `-weight=noise`. More than ~1000 subs: add `-fastnorm`.
+- **Brightness scale of the subs.** `-norm=addscale` scales each sub by the spread of its pixels, which is mostly sky
+  noise: a night with a brighter sky is scaled down too far (uneven rejection, coloured speckles in bright cores). When
+  nights, transparency, gain or exposure differ, run `normalise_subs seq=<work>/process/r_all` between `seqapplyreg` and
+  `stack` (channels scaled by the flux of common stars), then stack the same command with `-norm=add -weight=noise`. It
+  changes the `r_` frames in place, running it twice changes nothing more, and it names the hazy subs. It refuses
+  sequences it cannot measure: read why, and use `addscale` only then.
+- Result: `<work>/stack.fit`. Mixed exposures: next section, or one stack with `-weight=noise`. More than ~1000 subs: add `-fastnorm`.
 - Rejection is a choice: `rej w <low> <high>` winsorized sigma (a lower high limit removes more trails and more
   signal), `s` sigma, `a` MAD, `l` linear fit, `m` median, `n` none. Look at the stack for surviving trails and at the
   rejection percentages in the log. Avoid `g` (GESDT) on this version.
@@ -113,6 +119,22 @@ Demosaiced / mono sequences: `seqapplyreg all -framing=max -interp=lanczos4 -fil
   `nbstars`, or none. Measured on the same frames, noise vs wfwhm: IC 1805 sky noise -13 % for star peaks -3.5 % (star
   S/N +13 %); C 34 noise -7..10 % for peaks -1.5 %.
 - "different image sizes but no registration data" after `-framing=max`: re-apply with `-framing=current`.
+
+### Several exposure times of one target
+Long subs hold the faint parts, short subs the bright cores the long ones clip. One stack of all averages clipped cores
+in; two stacks blended keep both. Worth it when the long subs' cores are clipped (`star_analysis`, `image_stats` on a
+long sub over the object's core), and the short set has enough subs to hold the core.
+```
+register all -2pass                               # ONE registration of every exposure (merged sequence, each with its own dark)
+seqapplyreg all -framing=current -filter-included # one frame for all (not max)
+```
+`normalise_subs seq=r_all scale=per_exposure`, then one stack per exposure from that same sequence (`select` /
+`unselect r_all <from> <to>`, `stack r_all rej w 4 3 -norm=add -weight=noise -filter-included -32b -out=../s60`; no
+`-maximize`, no `-output_norm`: it rescales each stack on its own), then
+`blend_exposures stacks=[{"path": "s60.fit"}, {"path": "s15.fit"}] output=stack.fit`.
+Read its report: every channel's gain near 1 and alike, `psf_sigma` alike in the channels. A gain far from 1 means that
+exposure's stack is on another scale (haze, another camera gain): it was matched, look for the cause. QC at 1:1 on the
+brightest stars and the object's core: no coloured discs or rings, core structure present.
 
 ### Drizzle or demosaic, and the scale
 - **Bayer drizzle at scale 1** (above) is the standard for dithered OSC data: true colour at every pixel, no
@@ -177,6 +199,7 @@ colour calibration; deconvolution after it; star separation last.
 | `seqfixbanding seq a s` | `unband_seq` |
 | `seqmerge_cfa p0 p1 p2 p3 RGGB` | `mCFA_p0` |
 | `seqextract_HaOIII seq` | `Ha_seq`, `OIII_seq` |
+| `normalise_subs` | the `r_seq` frames themselves, in place |
 | `stack seq ... -out=name` | `name.fit` |
 
 ## Other inputs

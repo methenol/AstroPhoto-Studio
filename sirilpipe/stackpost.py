@@ -378,7 +378,7 @@ def calibrate_to_reference(ref: np.ndarray, img: np.ndarray, valid: np.ndarray, 
     m = cv2.GaussianBlur(np.ascontiguousarray(img, np.float32), (0, 0), 2.0)[valid]
     r0, m0 = float(np.median(r)), float(np.median(m))
     sg = star_gain(ref, img, valid, sat_ref, sat_img, radius)
-    if sg is not None and 0.5 < sg[0] < 2.0:
+    if sg is not None and 0.1 < sg[0] < 10.0:                 # measured on stars: applied whatever it is (outside 0.5-2 the planes were blended unscaled)
         return sg[0], m0 - sg[0] * r0, n
     sig = 1.4826 * float(np.median(np.abs(r[r <= np.quantile(r, 0.6)] - r0)))
     top = 0.6 * sat_ref if sat_ref else float(np.quantile(r, 0.9999))
@@ -401,7 +401,7 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
 
     * radiance = stack / exposure; every shorter exposure is calibrated to the longest (gain from star photometry,
       offset from the sky, ``calibrate_to_reference``);
-    * weight = taper / variance, the variance from the sky-limited Poisson-Gaussian model of each stack
+    * weight = taper / variance, the variance (of the calibrated radiance) from the sky-limited Poisson-Gaussian model of each stack
       (``sky_noise_model``), 0 outside the stack's footprint (``valids``);
     * taper = cosine, 1 -> 0 between 0.85 and 0.97 of the group's MEASURED clip level (``saturation_level``, per
       group and channel: the normalised stacks clip at 0.98-1.15 of the ADC full scale, and a stack of clipped subs is
@@ -420,6 +420,7 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
     ref = int(np.argmax(exptimes))
     both = [np.logical_and(valids[ref], v) for v in valids]
     rad = [np.zeros(shape, np.float32) for _ in stacks]
+    gains = [[1.0] * n_ch for _ in stacks]
     sat_rad = [[None] * n_ch for _ in stacks]                       # clip level in calibrated radiance
     for j, (s, t, vm) in enumerate(zip(stacks, exptimes, valids)):
         info = {"exptime": float(t), "noise": [], "saturation": [], "gain_offset": []}
@@ -436,6 +437,7 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
                 r = ((r - o) / g).astype(np.float32)
                 info["gain_offset"].append([g, o, npx])
             rad[j][c] = r
+            gains[j][c] = g
             sat_rad[j][c] = ((sat / t - o) / g) if sat else None
         report["inputs"].append(info)
     acc = np.zeros(shape, np.float32)
@@ -446,7 +448,8 @@ def hdr_blend(stacks: list[np.ndarray], exptimes: list[float], valids: list[np.n
         for c in range(n_ch):
             plane = stacks[j][c]
             sky, b = sky_noise_model(plane, vm)
-            var = np.maximum(b * np.maximum(plane, sky) / (t * t), 1e-18)
+            # the noise of the CALIBRATED radiance, (s / t - o) / g: a group five times too faint is raised, and its noise with it
+            var = np.maximum(b * np.maximum(plane, sky) / (t * t * gains[j][c] ** 2), 1e-18)
             w = np.where(vm, 1.0 / var, 0.0).astype(np.float32)
             sr = sat_rad[j][c]
             if sr is not None:
@@ -677,7 +680,10 @@ def psf_match_sigma(ref: np.ndarray, img: np.ndarray, valid: np.ndarray, sat_ref
                     sat_img: float | None = None, radius: int = 10, max_sigma: float = 6.0) -> float:
     """Width (px) of the Gaussian that, convolved into ``img``, makes its stars look like ``ref``'s (0 when ``img`` is
     not the sharper one): minimum over sigma of the squared difference of the flux-normalised, background-subtracted
-    star patches (unsaturated in both planes) of the two stacks."""
+    star patches (unsaturated in both planes) of the two stacks, the MEDIAN over the stars.  The sum over them was decided by one to three
+    peaks that are a star in one stack only (a hot pixel, a cosmic ray, a neighbour: 50 - 79 % of the cost on C 20, 2026-12-23): normalised by
+    next to no flux their noise asks for the widest Gaussian, and 13 blended stacks had one channel of the short exposures blurred by up to
+    6 px while the others got 1 - coloured halos, and a gain measured on the smeared stars (0.20 for 0.44)."""
     from scipy import ndimage as ndi
     pad = radius + 4
     sm = cv2.GaussianBlur(np.ascontiguousarray(ref, np.float32), (0, 0), 1.5)
@@ -699,8 +705,7 @@ def psf_match_sigma(ref: np.ndarray, img: np.ndarray, valid: np.ndarray, sat_ref
     ap, an = rr <= radius, (rr >= radius + 1.5) & (rr <= pad)
     inner_m = rr <= radius
     sigmas = np.arange(0.0, max_sigma + 1e-6, 0.25)
-    cost = np.zeros(len(sigmas))
-    n = 0
+    costs = []
     for y, x in zip(ys, xs):
         a = ref[y - pad:y + pad + 1, x - pad:x + pad + 1].astype(np.float64)
         b = img[y - pad:y + pad + 1, x - pad:x + pad + 1].astype(np.float64)
@@ -711,16 +716,18 @@ def psf_match_sigma(ref: np.ndarray, img: np.ndarray, valid: np.ndarray, sat_ref
         if fa <= 0:
             continue
         a = a / fa
+        cost = np.full(len(sigmas), np.inf)
         for k, sg in enumerate(sigmas):
             bb = cv2.GaussianBlur(b, (0, 0), sg) if sg > 0 else b
             bb = bb - np.median(bb[an])
             fb = float(bb[ap].sum())
-            if fb <= 0:
-                cost[k] += 1e3
-                continue
-            cost[k] += float(((bb / fb - a)[inner_m] ** 2).sum())
-        n += 1
-    if n < 8:
+            if fb > 0:
+                cost[k] = float(((bb / fb - a)[inner_m] ** 2).sum())
+        costs.append(cost)
+    if len(costs) < 8:
+        return 0.0
+    cost = np.median(np.array(costs), axis=0)
+    if not np.isfinite(cost).all():                                 # most of the peaks are no stars in img: nothing to match on
         return 0.0
     k = int(np.argmin(cost))
     if k in (0, len(sigmas) - 1):
@@ -753,6 +760,39 @@ def match_psf(ref: np.ndarray, img: np.ndarray, valid_ref: np.ndarray, valid_img
         return img, valid_img, sig
     out *= vm[None]
     return out, vm & valid_mask(out), sig
+
+
+def measured_shift(ref: np.ndarray, img: np.ndarray) -> tuple[int, int, float, float]:
+    """(dx, dy) to ADD to ``img``'s placement so that its stars fall on ``ref``'s, measured over the whole frame, with the correlation there and at
+    no shift: the FFT cross-correlation of the two green planes' star light (band-passed, compressed so that no single star decides)."""
+    def stars(a):
+        x = np.nan_to_num(np.asarray(a[1], np.float32))
+        x = np.where(x > 0, x, float(np.median(x[x > 0])) if (x > 0).any() else 0.0).astype(np.float32)
+        x = cv2.GaussianBlur(x, (0, 0), 1.2) - cv2.GaussianBlur(x, (0, 0), 6.0)
+        s = 1.4826 * float(np.median(np.abs(x[::4, ::4]))) or 1e-12
+        x = np.log1p(np.clip(x / s - 5.0, 0.0, None))
+        x[~cv2.erode(valid_mask(a).astype(np.uint8), np.ones((41, 41), np.uint8)).astype(bool)] = 0.0       # the frame's own edge is no star
+        return x
+    p, q = stars(ref), stars(img)
+    norm = float(np.sqrt((p.astype(np.float64) ** 2).sum() * (q.astype(np.float64) ** 2).sum()))
+    if norm <= 0:
+        return 0, 0, 0.0, 0.0
+    H, W = p.shape
+    fh, fw = cv2.getOptimalDFTSize(2 * H), cv2.getOptimalDFTSize(2 * W)
+    c = np.fft.irfft2(np.fft.rfft2(p, (fh, fw)) * np.conj(np.fft.rfft2(q, (fh, fw))), (fh, fw)) / norm
+    y, x = np.unravel_index(int(np.argmax(c)), c.shape)
+    return int(x - fw if x > fw // 2 else x), int(y - fh if y > fh // 2 else y), float(c[y, x]), float(c[0, 0])
+
+
+def place(ref: np.ndarray, img: np.ndarray, max_shift: int = 3) -> tuple[int, int, dict]:
+    """Whole-pixel correction to ``img``'s placement on ``ref``: the search within ``max_shift`` px of the placement predicted, checked against the
+    stars themselves.  A prediction further off than the search reaches used to go unnoticed and the exposures were blended side by side, every star
+    twice (IC 410 2026-12-23: 35 x 89 px off, two frame sizes in one registration)."""
+    dx, dy, peak, here = measured_shift(ref, img)
+    info = {"star_correlation": round(peak, 3), "at_prediction": round(here, 3)}
+    if max(abs(dx), abs(dy)) > max_shift and peak > 0.1 and peak > 2.0 * here:
+        return dx, dy, {**info, "corrected": "the predicted placement was off: the shift the stars show"}
+    return (*refine_shift(ref, img, max_shift), info)
 
 
 def paste(stack: np.ndarray, canvas_hw: tuple[int, int], dx: int, dy: int) -> np.ndarray:

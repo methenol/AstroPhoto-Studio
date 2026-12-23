@@ -62,21 +62,52 @@ def _synthetic_green(ha: np.ndarray, oiii: np.ndarray, mode: str, amount: float)
     return np.clip(g, 0.0, 1.0)
 
 
+def denoise_line(x: np.ndarray, sky: np.ndarray, first: int = 3, last: int = 7, k: float = 3.0) -> np.ndarray:
+    """Large-scale noise of a line's plane removed: a starlet (B3 a trous) decomposition whose scales ``first``..``last`` (8 to 128 px) are shrunk
+    by the non-negative garrote w (1 - (k sigma / w)^2)+ (Gao 1998; Starck & Murtagh's k-sigma significance), sigma of each scale from the MAD
+    over the ``sky`` pixels.  The normalisation multiplies OIII by the ratio of the lines, and with it the blotches that the pixel denoisers leave
+    at these scales (NGC 2237 2026-12-23: a teal-mottled sky).  Significant structure passes nearly unchanged; the finer scales are the
+    pixel denoiser's and stay as they are."""
+    import cv2
+    c = np.ascontiguousarray(x, np.float32)
+    if sky.sum() < 1000:
+        return x
+    out = np.zeros_like(c)
+    for j in range(last + 1):
+        ker = np.zeros(4 * 2 ** j + 1, np.float32)
+        ker[:: 2 ** j] = np.array([1, 4, 6, 4, 1], np.float32) / 16.0
+        n = cv2.sepFilter2D(c, -1, ker, ker, borderType=cv2.BORDER_REFLECT)
+        w = c - n
+        if j >= first:
+            v = w[sky]
+            t = k * 1.4826 * float(np.median(np.abs(v - np.median(v))))
+            w = w * np.clip(1.0 - (t / np.maximum(np.abs(w), 1e-12)) ** 2, 0.0, 1.0)
+        out += w
+        c = n
+    return np.clip(out + c, 0.0, 1.0).astype(np.float32)
+
+
+def normalise_oiii(ha: np.ndarray, oiii: np.ndarray, boost: float = 1.0, shadow_point: float = 1.0) -> np.ndarray:
+    """The script's normalisation alone: the stretched OIII brought to the level of the stretched Ha (its mean and average deviation above the shadow
+    point) by a midtones transfer.  Every palette that maps the two lines to different colours needs it: dual-band OIII is several times fainter than Ha,
+    and unnormalised every channel of an SHO or Foraxx picture is mostly Ha - one colour (IC 1848: SHO all green, Foraxx all orange, 2026-12-23)."""
+    M_ha, E0_ha = _channel_stats(ha, shadow_point)
+    M_o, E0_o = _channel_stats(oiii, shadow_point)
+    ref = 1.0 - M_o
+    if abs(ref) < 1e-9:
+        ref = 1e-9
+    E1 = _boost_factor(E0_o / ref, E0_ha / ref, boost)
+    stretched = _mtf(E1, _rescale(oiii, M_o, 1.0))
+    return np.clip(1.0 - (1.0 - stretched) * (1.0 - np.minimum(oiii, M_o)), 0.0, 1.0)
+
+
 def normalise(data: np.ndarray, **params) -> np.ndarray:
     """HOO narrowband normalisation of the stretched ``data`` (H, W, 3) in [0, 1] with Ha in R and OIII in B (G is replaced by the synthetic green).  ``params`` override
     ``DEFAULTS`` (``oiii_boost``, ``blend_mode``, ``blend_amount``, ``shadow_point``, ``highlight_reduction``, ``brightness``)."""
     q = {**DEFAULTS, **params}
     data = np.asarray(data, dtype=np.float32)
     ha, oiii = data[:, :, 0], data[:, :, 2]
-    M_ha, E0_ha = _channel_stats(ha, q["shadow_point"])
-    M_o, E0_o = _channel_stats(oiii, q["shadow_point"])
-    ref = 1.0 - M_o
-    if abs(ref) < 1e-9:
-        ref = 1e-9
-    A0_ha, A0_o = E0_ha / ref, E0_o / ref
-    E1 = _boost_factor(A0_o, A0_ha, q["oiii_boost"])
-    stretched = _mtf(E1, _rescale(oiii, M_o, 1.0))
-    oiii_norm = np.clip(1.0 - (1.0 - stretched) * (1.0 - np.minimum(oiii, M_o)), 0.0, 1.0)
+    oiii_norm = normalise_oiii(ha, oiii, q["oiii_boost"], q["shadow_point"])
     out = np.empty_like(data)
     out[:, :, 0] = ha
     out[:, :, 2] = oiii_norm

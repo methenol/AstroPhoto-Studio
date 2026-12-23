@@ -147,22 +147,51 @@ STACK_DEFAULTS = {
 }
 
 
-def sr_defaults() -> tuple[dict, dict]:
-    """(stack_params, params) the defaults take for the super-resolution: 2x by Cosmic Clarity Super-Resolution when its
-    model is installed - with Cosmic Clarity Sharpen (both) on the finished image - else 2x Bayer drizzle.  Read at every
-    use, so a model downloaded in the Tools panel changes the defaults without a restart."""
+def sr_defaults() -> dict:
+    """The stack_params the defaults take for the super-resolution: 2x by Cosmic Clarity Super-Resolution when its model is
+    installed, else 2x Bayer drizzle.  Read at every use, so a model downloaded in the Tools panel changes the defaults
+    without a restart.  Cosmic Clarity Sharpen is not switched on with it: the linear image is deconvolved already, and the
+    second sharpening raised the clipped pixels 6 - 10 x (M 42 0.26 -> 1.6 %, M 31 0.03 -> 0.19 %).  It stays an option (cc_sharpen)."""
     try:
         ready = bool(tools_mod.cosmic_clarity.ready("superres"))
     except Exception:                                              # noqa: BLE001  (not installed / no tools: drizzle)
         ready = False
     if ready:
-        return {"scale": 2.0, "superres_method": "cosmic_clarity"}, {"cc_sharpen": "both"}
-    return {"scale": 2.0, "superres_method": "drizzle"}, {}
+        return {"scale": 2.0, "superres_method": "cosmic_clarity"}
+    return {"scale": 2.0, "superres_method": "drizzle"}
+
+
+def stock_defaults() -> dict:
+    """The pipeline's own defaults, {params, stack_params, export}: what "restore stock" goes back to."""
+    return {"params": {**DEFAULTS, **EXTRA_DEFAULTS}, "stack_params": {**STACK_DEFAULTS, **sr_defaults()}, "export": dict(userconf.EXPORT_STOCK)}
+
+
+def user_defaults() -> dict:
+    """The settings the user changed in the defaults, {params, stack_params, export} (webui/userconf.py)."""
+    return userconf.user_defaults(CONFIG["workdir"], stock_defaults())
+
+
+def current_defaults() -> dict:
+    """The defaults in force, {params, stack_params, export}: stock with the user's changes."""
+    user = user_defaults()
+    return {g: {**v, **user[g]} for g, v in stock_defaults().items()}
 
 
 def stack_defaults() -> dict:
-    """STACK_DEFAULTS with the super-resolution of ``sr_defaults``: the defaults the web UI, the profiles and the jobs use."""
-    return {**STACK_DEFAULTS, **sr_defaults()[0]}
+    """The integration & options defaults in force: STACK_DEFAULTS with the super-resolution of ``sr_defaults`` and the user's
+    own changes: the defaults the web UI, the profiles and the jobs use."""
+    return current_defaults()["stack_params"]
+
+
+def with_user_defaults(params: dict, stack_params: dict, export_opts: dict) -> tuple[dict, dict, dict]:
+    """A job's settings over the user's defaults, fixed when it is queued: changing the defaults later leaves it alone."""
+    user = user_defaults()
+    sp = {**user["stack_params"], **stack_params}
+    if "deconv_method" in stack_params and "deconv_stars_method" not in stack_params:
+        sp["deconv_stars_method"] = ""                             # one deconvolution named: the stars follow it (_run_session_job)
+    elif "deconv_method" in sp:                                    # the user's own default names the objects' tool: the stars keep theirs
+        sp.setdefault("deconv_stars_method", stock_defaults()["stack_params"]["deconv_stars_method"])
+    return {**user["params"], **params}, sp, {**user["export"], **export_opts}
 
 
 def default_scale(deconv_method: str) -> float:
@@ -201,12 +230,12 @@ PROFILES = {
 
 PRESETS = {
     "Balanced": {},
-    "Vivid nebula": {"saturation": 1.8, "local_contrast": 1.4, "stretch": 0.09, "contrast": 4.0, "oiii_boost": 1.0,
+    "Vivid nebula": {"saturation": 1.4, "local_contrast": 1.0, "stretch": 0.09, "contrast": 4.0, "oiii_boost": 1.0,
                      "star_reduction": 0.5, "star_intensity": 0.8},
     "Starless-ish": {"star_reduction": 0.8, "star_intensity": 0.45, "local_contrast": 1.0},
-    "Galaxy / broadband": {"palette": "natural", "stretch": 0.09, "contrast": 4.0, "saturation": 1.4,
+    "Galaxy / broadband": {"palette": "natural", "stretch": 0.09, "contrast": 4.0, "saturation": 1.1,
                            "local_contrast": 0.8, "star_reduction": 0.2, "bg_degree": 2},
-    "Natural colour": {"palette": "natural", "saturation": 1.3, "scnr": 0.6},
+    "Natural colour": {"palette": "natural", "saturation": 1.0, "scnr": 0.6},
     "Deep & dark": {"stretch": 0.06, "black_point": 0.0, "contrast": 6.0, "local_contrast": 1.0},
 }
 
@@ -320,9 +349,66 @@ def index():
 
 @app.get("/api/system")
 def system():
-    return clean_json({"version": __version__, "backend": "siril", "devices": device_info(), "defaults": {**DEFAULTS, **EXTRA_DEFAULTS, **sr_defaults()[1]},
-                       "stack_defaults": stack_defaults(), "param_spec": list(PARAM_SPEC), "presets": PRESETS,
+    cur = current_defaults()
+    return clean_json({"version": __version__, "backend": "siril", "devices": device_info(), "defaults": cur["params"],
+                       "stack_defaults": cur["stack_params"], "export_defaults": cur["export"], "param_spec": list(PARAM_SPEC), "presets": PRESETS,
                        "images_root": CONFIG["images"], "tools": tools_status(), "job_kinds": JOB_KINDS})
+
+
+# ------------------------------------------------------------------ settings profiles & the user's defaults (webui/userconf.py)
+
+def _settings_view() -> dict:
+    """Everything the page's Settings profiles card shows, and the defaults in force."""
+    stock, user, cur = stock_defaults(), user_defaults(), current_defaults()
+    return clean_json({"profiles": userconf.load(CONFIG["workdir"])["profiles"], "defaults": cur["params"], "stack_defaults": cur["stack_params"],
+                       "export_defaults": cur["export"],
+                       "changed": [{"group": g, "key": k, "stock": stock[g][k], "value": v} for g in userconf.GROUPS for k, v in user[g].items()]})
+
+
+def _clean_settings(body: dict) -> dict:
+    try:
+        return userconf.clean(body, stock_defaults(), PARAM_SPEC)
+    except userconf.SettingsError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _settings_view()
+
+
+@app.put("/api/settings/defaults")
+def put_defaults(body: dict = Body(...)):
+    """{params, stack_params, export} become the pipeline's defaults: the page, /api/v1 jobs and the agent start from them."""
+    userconf.set_defaults(CONFIG["workdir"], _clean_settings(body), stock_defaults())
+    return _settings_view()
+
+
+@app.delete("/api/settings/defaults")
+def restore_stock_defaults():
+    userconf.set_defaults(CONFIG["workdir"], None, stock_defaults())
+    return _settings_view()
+
+
+@app.post("/api/settings/profiles")
+def post_profile(body: dict = Body(...)):
+    """Save {name, params, stack_params, export}; 409 when the name exists and ``overwrite`` is not set."""
+    try:
+        name = userconf.profile_name(body.get("name"))
+    except userconf.SettingsError as e:
+        raise HTTPException(400, str(e))
+    if name in PROFILES:
+        raise HTTPException(400, f"{name!r} is one of the pipeline's own profiles: choose another name")
+    if not userconf.save_profile(CONFIG["workdir"], name, _clean_settings(body), bool(body.get("overwrite"))):
+        raise HTTPException(409, f"a profile named {name!r} exists")
+    return _settings_view()
+
+
+@app.delete("/api/settings/profiles")
+def remove_profile(name: str):
+    if not userconf.delete_profile(CONFIG["workdir"], name):
+        raise HTTPException(404, f"no profile {name!r}")
+    return _settings_view()
 
 
 CALIB_DIRS = frozenset({"cali_frame", "dwarf_dark", "dark", "darks", "flat", "flats", "bias", "biases", "offsets",
@@ -812,9 +898,7 @@ def _failed_steps(s: Session, since: float) -> list[str]:
 
 def _run_session_job(kind: str, s: Session, progress, params: dict, stack_params: dict, export_opts: dict):
     """Map a job kind onto the Session methods (api-contract.md section 2)."""
-    sp = {**stack_defaults(), **stack_params}
-    if "cc_sharpen" not in params and str(sp.get("superres_method")) == "cosmic_clarity":
-        params = {**params, "cc_sharpen": "both"}           # Cosmic Clarity in use: its Sharpen (both) by default
+    sp = {**stock_defaults()["stack_params"], **stack_params}      # (the user's defaults are in the job already: with_user_defaults)
     if "deconv_method" in stack_params and "deconv_stars_method" not in stack_params:
         sp["deconv_stars_method"] = ""           # one deconvolution named (an API client, a 1.x profile): the stars follow it (post.deconv_choice)
     # the auto-crop is decided at stack time, so the two processing settings that control it travel
@@ -1015,7 +1099,7 @@ def _cleanup_after(kind: str, s, stack_params: dict | None, job: dict, ended: bo
     (``ended``), which keeps the calibrated subs the stack reads (sirilpipe.cleanup).  A failed or cancelled job is
     cleaned too: they left 365 GB of frames behind (2026-12-14).  Never fails the job."""
     from sirilpipe import cleanup
-    sp = {**stack_defaults(), **(stack_params or {})}
+    sp = {**stock_defaults()["stack_params"], **(stack_params or {})}
     if s is None or not _truthy(sp.get("cleanup_intermediates", True)):
         return
     level = "scratch" if ended and kind in CLEANUP_SCRATCH_KINDS else "calibrated"
@@ -1113,12 +1197,14 @@ def start_job(body: dict = Body(...)):
         folder = body["folder"]
         dataset = (st.get("object") or os.path.basename(s.folders[0])) + (f" ({len(s.folders)} sessions)" if len(s.folders) > 1 else "")
         n_subs = st.get("n_files")
+    params, stack_params, export_opts = body.get("params") or {}, body.get("stack_params") or {}, body.get("export") or {}
+    if kind not in ("tools", "agent") and not body.get("rerun"):         # (a job run again keeps the settings it had)
+        params, stack_params, export_opts = with_user_defaults(params, stack_params, export_opts)
     JOBS[job_id] = {"id": job_id, "kind": kind, "folder": folder, "dataset": dataset,
                     "n_subs": n_subs, "state": "queued", "progress": 0.0, "message": "Waiting in the queue",
                     "log": [], "stages": [], "created": time.time(), "started": None, "result": None,
-                    "params": body.get("params") or {}, "stack_params": body.get("stack_params") or {},
-                    "export_opts": body.get("export") or {}}
-    if kind == "all" and (body.get("stack_params") or {}).get("hypertune"):
+                    "params": params, "stack_params": stack_params, "export_opts": export_opts}
+    if kind == "all" and stack_params.get("hypertune"):
         JOBS[job_id]["variant"] = "hypertune"          # its own label, and its own history for the time estimate (hours, not minutes)
     # set by /api/v1 (webui/api.py): who submitted it, which profile, the client's own reference
     for k in ("origin", "profile", "client_ref", "label", "agent_task"):
@@ -1224,7 +1310,7 @@ def rerun_job(job_id: str):
     j = JOBS.get(job_id)
     if not j:
         raise HTTPException(404)
-    return start_job({"kind": j["kind"], "folder": j["folder"], "params": j.get("params"),
+    return start_job({"kind": j["kind"], "folder": j["folder"], "rerun": True, "params": j.get("params"),
                       "stack_params": j.get("stack_params"), "export": j.get("export_opts"),
                       "origin": j.get("origin"), "profile": j.get("profile"), "label": j.get("label")})
 
@@ -2052,6 +2138,7 @@ def explore_data(body: dict = Body(...)):
 # itself: run as `python -m webui.server`, an `import webui.server` would load a second copy
 # with its own (empty) job table.
 from webui import api as _api  # noqa: E402
+from webui import userconf  # noqa: E402
 
 _api.mount(app, sys.modules[__name__])
 

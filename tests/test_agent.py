@@ -599,3 +599,33 @@ def test_rcastro_tool_input_range_and_fit_extension(tmp_path, monkeypatch):
     assert r["ok"], r
     assert seen["dst"].endswith(".fits") and os.path.isfile(tmp_path / "o.fit") and not os.path.exists(seen["dst"])
     assert r["meta"]["stars_path"] == str(tmp_path / "o-stars.fit") and os.path.isfile(r["meta"]["stars_path"])
+
+
+def test_the_craft_tools_run_through_the_agents_own_interface(env):
+    """normalise_subs / blend_exposures / the new run_tool steps: listed, queued as jobs, paths held to the task's folder."""
+    from sirilpipe import fitsio
+    from astropy.io import fits
+    c, m = env["client"], env["m"]
+    tid = _task_on_disk(m)
+    h = {"Authorization": "Bearer tok"}
+
+    def rpc(method, params):
+        return c.post(f"/mcp/{tid}", json={"jsonrpc": "2.0", "id": 3, "method": method, "params": params}, headers=h).json()["result"]
+    tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
+    assert {"normalise_subs", "blend_exposures"} <= set(tools)
+    assert {"survey_bge", "hms", "palette", "own_colour"} <= set(tools["run_tool"]["inputSchema"]["properties"]["tool"]["enum"])
+    assert "linear" in tools["quality_report"]["inputSchema"]["properties"]
+    work = m.ctx(tid).work_dir if hasattr(m, "ctx") else os.path.join(m.task_dir(tid), "work")
+    os.makedirs(work, exist_ok=True)
+    rng = np.random.default_rng(5)
+    for n, t in (("l", 60.0), ("s", 15.0)):
+        a = (0.02 * t / 60 + rng.normal(0, 1e-4, (3, 200, 200))).astype(np.float32)
+        for y, x in rng.integers(30, 170, (25, 2)) if n == "l" else ():
+            a[:, y - 1:y + 2, x - 1:x + 2] += 0.05
+        fitsio.write_rgb(os.path.join(work, n + ".fit"), a, fits.Header({"EXPTIME": t}))
+    stacks = [{"path": os.path.join(work, "l.fit")}, {"path": os.path.join(work, "s.fit")}]
+    r = rpc("tools/call", {"name": "blend_exposures", "arguments": {"stacks": stacks, "output": os.path.join(work, "o.fit"), "wait_s": 60}})
+    assert not r.get("isError"), r
+    assert os.path.isfile(os.path.join(work, "o.fit"))
+    r = rpc("tools/call", {"name": "blend_exposures", "arguments": {"stacks": stacks, "output": str(env["images"] / "o.fit")}})
+    assert r.get("isError") and not (env["images"] / "o.fit").exists()

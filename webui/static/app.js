@@ -47,10 +47,12 @@ async function init() {
   buildParamUI();
   buildPresets();
   bindUI();
+  resetExportOpts();
   resetStackParams(true);       // the served defaults (Cosmic Clarity super-resolution when installed), not the page's own
   loadExperimentChoices();
   const adv = $(".sidebar details.adv"); if (adv) adv.addEventListener("toggle", ev => { if (ev.target.open) loadExperimentChoices(); });
   Tools.init();
+  SettingsProfiles.init();
   await loadDatasets();
   const last = splitFolders(store.get("lastFolder"));
   if (last.length && last.every(p => S.datasets.some(d => d.path === p))) {
@@ -310,12 +312,26 @@ function saveParams() {
   if (!S.folder) return;
   const base = currentDefaults(), changed = {};
   for (const [k, v] of Object.entries(S.params)) if (JSON.stringify(base[k]) !== JSON.stringify(v)) changed[k] = v;
-  store.set("params:" + S.folder, { changed, base });
+  // what Auto-finish set (S.autoParams) is a measurement of one stack, not a choice of the user: marked, so that it is not carried into other defaults
+  const auto = Object.keys(changed).filter(k => S.autoParams && k in S.autoParams && JSON.stringify(S.autoParams[k]) === JSON.stringify(changed[k]));
+  store.set("params:" + S.folder, { changed, base, auto });
 }
 function storedParams(folder) {
   const rec = store.get("params:" + folder, null);
   if (!rec || typeof rec !== "object" || !rec.changed || !rec.base) { if (rec) store.set("params:" + folder, null); return {}; }
-  return rec.changed;
+  const now = currentDefaults(), changed = { ...rec.changed };
+  let auto = rec.auto;
+  // saved before the marks: ghs_d2 / star_stretch have no control on the page, only Auto-finish sets them, and then every value is its (the palette it
+  // cannot have chosen - auto only takes the palettes of the two recorded lines - and the rotation are the user's)
+  if (!auto) auto = ("ghs_d2" in changed || "star_stretch" in changed)
+    ? Object.keys(changed).filter(k => k !== "rotation" && !(k === "palette" && !["auto", "natural", "hoo", "hoo_improved", "hoo_warm", "foraxx", "nbn"].includes(changed[k]))) : [];
+  const stale = !rec.auto || Object.keys(now).some(k => JSON.stringify(now[k]) !== JSON.stringify(rec.base[k]));
+  S.autoParams = null;
+  if (auto.length && stale) {
+    auto.forEach(k => delete changed[k]);
+    toast("Settings of an earlier Auto-finish were left out: the current defaults are in use");
+  } else if (auto.length) S.autoParams = Object.fromEntries(auto.map(k => [k, changed[k]]));
+  return changed;
 }
 
 function buildPresets() {
@@ -467,6 +483,7 @@ function renderAutofinish(res) {
 function applyAutofinish(res) {
   if (!res?.params) return;
   S.params = { ...S.params, ...res.params };
+  S.autoParams = { ...res.params };
   applyParamsToUI(); saveParams(); schedulePreview(0);
   renderAutofinish(res);
 }
@@ -511,8 +528,11 @@ function renderHypertune(rep) {
 }
 
 function resetStackParams(quiet = false) {
-  // every option back to the pipeline's STACK_DEFAULTS (served by /api/system)
-  const D = S.system.stack_defaults;
+  // every option back to the defaults in force (served by /api/system: the pipeline's, with the user's own changes)
+  setStackParams(S.system.stack_defaults);
+  if (!quiet) toast("Integration & compute options reset to defaults");
+}
+function setStackParams(D) {
   for (const [k, v] of Object.entries(D)) {
     const el = $("#sp-" + k); if (!el) continue;
     if (el.type === "checkbox") el.checked = !!v;
@@ -521,8 +541,13 @@ function resetStackParams(quiet = false) {
     if (el.type === "range" && el.nextElementSibling?.tagName === "OUTPUT") el.nextElementSibling.textContent = (+v).toFixed(1);
   }
   syncHypertune();
-  if (!quiet) toast("Integration & compute options reset to defaults");
 }
+function setExportOpts(eo) {
+  const q = $("#ex-quality"); q.value = eo.quality; if (q.nextElementSibling?.tagName === "OUTPUT") q.nextElementSibling.textContent = eo.quality;
+  const up = $("#ex-upscale"), opt = [...up.options].find(o => +o.value === +eo.upscale); if (opt) up.value = opt.value;
+  $("#ex-tiff").checked = !!eo.tiff;
+}
+function resetExportOpts() { setExportOpts(S.system.export_defaults); }
 
 /* ------------------------------------------------------------ settings from an experiment */
 let EXPERIMENTS = [];
@@ -889,11 +914,7 @@ async function editExport(name) {
   applyHypertune({ stack_params: r.stack_params });
   for (const id of ["deconv_method", "deconv_stars_method"]) $("#sp-" + id)?.dispatchEvent(new Event("change", { bubbles: true }));
   const eo = r.export_opts;
-  if (eo) {
-    const q = $("#ex-quality"); q.value = eo.quality; if (q.nextElementSibling?.tagName === "OUTPUT") q.nextElementSibling.textContent = eo.quality;
-    const up = $("#ex-upscale"), opt = [...up.options].find(o => +o.value === +eo.upscale); if (opt) up.value = opt.value;
-    $("#ex-tiff").checked = !!eo.tiff;
-  }
+  if (eo) setExportOpts(eo);
   switchTab("process");
   schedulePreview(0);
   const stale = [!r.same_stack && "stack", !r.same_restore && "linear restoration"].filter(Boolean);

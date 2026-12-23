@@ -94,6 +94,27 @@
 </details>
     </section>
 
+    <section class="card" id="settingsCard">
+      <h3>Settings profiles</h3>
+      <div class="row gap">
+        <select id="profSelect" title="Your saved profiles: every processing, integration and export setting of the page"></select>
+        <button class="btn small" id="profLoad" title="Put the selected profile's settings on the page">Load</button>
+        <button class="btn small ghost" id="profDelete" title="Delete the selected profile">Delete</button>
+      </div>
+      <div class="row gap">
+        <input id="profName" type="text" maxlength="60" placeholder="Profile name" title="Name to save the page's current settings under">
+        <button class="btn small" id="profSave" title="Save every setting on the page under this name. The picture's rotation and the ROI target belong to the dataset and are left out.">Save</button>
+      </div>
+      <div class="defaults-box small">
+        <div id="defState"></div>
+        <details id="defChanged" hidden><summary>Show the changes</summary><div id="defList" class="mono"></div></details>
+        <div class="row gap">
+          <button class="btn tiny" id="defSave" title="The page's current settings become the pipeline's defaults: what new datasets, the Reset buttons, API jobs and the agent start from">Make current settings the default</button>
+          <button class="btn tiny ghost" id="defStock" title="Put the pipeline's own defaults back. Your profiles stay.">Restore stock</button>
+        </div>
+      </div>
+    </section>
+
     <section class="card" id="toolsCard">
       <h3>Tools <button class="btn tiny ghost" id="toolsRefresh" title="Check the tools again">Refresh</button></h3>
       <div id="toolsBody" class="small muted">Checking the tools…</div>
@@ -350,6 +371,7 @@
   </main>
 </div>
 <div id="toast" class="toast" hidden></div>
+<script src="/static/settings.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/tools.js"></script>
 <script src="/static/explore.js"></script>

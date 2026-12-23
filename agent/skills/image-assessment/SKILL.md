@@ -96,7 +96,7 @@ you can show that (a measurement, or the same limit visible in the stack). Then 
 | `star_analysis` | FWHM and elongation over the field, saturated stars, star colours, rings |
 | `diff_images` | what a step removed or added: signal lost, star flux kept, noise change |
 | `sequence_report` | per-sub quality before stacking |
-| `quality_report` | a checklist of gates on a finished picture - pointers to look at, see below |
+| `quality_report` | a checklist of gates on a finished picture - pointers to look at, see below. Give `linear` (the linear image, same crop, orientation and size) for `subject_colour`: how much of the object's own colour is still shown |
 
 Numbers confirm or explain what the eye sees. They do not decide that a picture is finished, and a picture that
 "passes" while failing the first-glance test is a failed picture.
