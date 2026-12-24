@@ -538,13 +538,18 @@ def row_banding_ratio(paths: list[str], pattern: str = "RGGB") -> dict:
 
 def deband_sub(path: str) -> float:
     """One calibrated CFA sub de-banded in place: each Bayer plane less its sky row offsets (``sky_row_profile`` on ``plane_sky``), written back
-    as float32 on Siril's scale (0-1) over the file itself, never through a symlink (lights-only sets link to the raw subs).  Returns the largest
-    offset removed (in the sub's units)."""
+    in the sub's own format over the file itself, never through a symlink (lights-only sets link to the raw subs).  Returns the largest
+    offset removed (in the sub's units).
+
+    The format stays: only the banded nights pass here, and Siril's ``merge`` refuses nights of different formats (M 42 2026-12-24: eight 16-bit
+    nights and a de-banded one written as 32-bit).  An integer sub is rounded with a random dither, as ``subsky -dither`` does: offsets under one
+    step (DWARF NGC 281: 0.4 ADU rms per sub) would vanish in a plain rounding, dithered they are right on average and add up over the frames."""
+    import zlib
     from astropy.io import fits
     with fits.open(path) as h:
         hdr = h[0].header.copy()
+        dtype = h[0].data.dtype.newbyteorder("=")
         d = np.asarray(h[0].data, dtype=np.float64)
-        bitpix = int(h[0].header.get("BITPIX", -32))
     out = d.copy()
     big = 0.0
     for (oy, ox), pl in _bayer_planes(d):
@@ -553,10 +558,12 @@ def deband_sub(path: str) -> float:
         big = max(big, float(np.abs(off).max()) if off.size else 0.0)
     for k in ("BZERO", "BSCALE"):
         hdr.remove(k, ignore_missing=True)
-    # float32 on Siril's own scale (an integer sub as Siril reads it: 0-1 of the integer range).  Rounded back to 16 bits, the offsets went:
-    # DWARF NGC 281's real banding is 0.4 ADU rms per sub - under one step, it stacks over the frames - and rounding kept 1.66 of 1.70
-    scale = float(2 ** bitpix - 1) if bitpix in (8, 16) else 1.0
-    data = (out / scale).astype(np.float32)
+    if dtype.kind in "ui":
+        rng = np.random.default_rng(zlib.crc32(os.path.basename(path).encode()))         # the same sub gives the same file; every sub its own dither
+        lim = np.iinfo(dtype)
+        data = np.clip(np.floor(out + rng.random(out.shape)), lim.min, lim.max).astype(dtype)
+    else:
+        data = out.astype(np.float32)
     tmp = path + ".deband.tmp"
     fits.PrimaryHDU(data=data, header=hdr).writeto(tmp, overwrite=True)
     if os.path.islink(path):

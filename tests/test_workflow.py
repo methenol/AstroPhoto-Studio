@@ -246,8 +246,8 @@ def test_sub_banding_reads_the_sky_not_the_nebula_and_removes_only_banding(tmp_p
     os.symlink(p, link)
     before = fits.getdata(link).astype(np.float64)
     w.deband_sub(link)
-    after = fits.getdata(link).astype(np.float64) * 65535.0                       # float on Siril's 0-1 scale (sub-ADU offsets kept)
-    assert fits.getdata(link).dtype.kind == "f" and fits.getdata(link).dtype.itemsize == 4 and os.path.islink(link) is False
+    after = fits.getdata(link).astype(np.float64)
+    assert fits.getdata(link).dtype == np.uint16 and os.path.islink(link) is False    # its own format: Siril merges no nights of different formats
     assert np.array_equal(fits.getdata(p).astype(np.float64), before)              # the raw sub untouched
     sky_rows = lambda a: np.median(a[:, 600:], axis=1)                              # columns right of the nebula: sky
     hp = lambda v: v - np.convolve(v, np.ones(51) / 51, "same")
@@ -256,6 +256,31 @@ def test_sub_banding_reads_the_sky_not_the_nebula_and_removes_only_banding(tmp_p
     corr = after - before
     neb, sky = np.median(corr[300:700, 300:500], axis=1), np.median(corr[300:700, 600:], axis=1)
     assert np.abs(neb - sky).max() <= 1.0
+
+
+def test_debanding_keeps_the_format_and_removes_bands_under_one_step(tmp_path, monkeypatch):
+    """M 42 2026-12-24: one banded night of nine was written as 32-bit and ``merge`` refused it.  In 16 bits the faint bands still have to go: a
+    fixed pattern of 0.4 ADU over many subs is out of their mean after the correction."""
+    import numpy as np
+    from astropy.io import fits
+    rng = np.random.default_rng(5)
+    band = np.repeat(rng.normal(0, 0.4, 100), 2)
+    monkeypatch.setattr(w, "plane_sky", lambda pl: None)
+    monkeypatch.setattr(w, "sky_row_profile", lambda pl, sky: (None, band[::2]))
+    mean = np.zeros((200, 300))
+    for i in range(40):
+        p = str(tmp_path / f"light_{i:05d}.fit")
+        fits.PrimaryHDU(np.rint(1000 + band[:, None] + rng.normal(0, 10, (200, 300))).astype(np.uint16)).writeto(p)
+        w.deband_sub(p)
+        with fits.open(p) as h:
+            assert h[0].header["BITPIX"] == 16 and h[0].data.dtype == np.uint16
+            mean += np.asarray(h[0].data, float) / 40
+    left = np.polyfit(band, mean.mean(axis=1), 1)[0]                                # the share of the band pattern that is still there
+    assert abs(left) < 0.15
+    f = str(tmp_path / "pp_light_00001.fit")
+    fits.PrimaryHDU(np.full((200, 300), 0.02, np.float32)).writeto(f)
+    w.deband_sub(f)
+    assert fits.getheader(f)["BITPIX"] == -32                                       # a calibrated 32-bit sub stays one
 
 
 def test_frame_background_scripts_follow_the_official_siril_script(tmp_path):
