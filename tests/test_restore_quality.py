@@ -178,7 +178,8 @@ def test_survey_gradient_keeps_the_sky_pedestal_and_clips_nothing(tmp_path, monk
     assert rec["status"] == "done" and rec["params"]["clipped_fraction"] == 0.0
     assert int((r.arr == 0).sum()) == 0
     sky = finish.luminance(r.arr)
-    assert abs(float(np.median(sky)) / ped - 1) < 0.05               # the pedestal kept
+    # the pedestal kept, and with it the mean of what is taken off (as GraXpert "subtract" and Siril subsky do): the level is ped + mean(g)
+    assert abs(float(np.median(sky)) / (ped + float(g.mean())) - 1) < 0.01
     assert abs(finish.lower_half_sigma(finish.sample(sky)) / noise_in - 1) < 0.1     # the noise untouched
     assert abs(float(np.median(sky[:, : w // 8])) - float(np.median(sky[:, -w // 8:]))) < 0.1 * float(g.max())      # the gradient gone
 

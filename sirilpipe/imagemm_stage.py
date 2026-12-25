@@ -86,7 +86,7 @@ PARAM_KEYS = {"imagemm_iterations": "iterations", "imagemm_huber": "huber_delta"
               "imagemm_psf_asymmetry": "psf_asymmetry", "imagemm_psf_radial_wings": "psf_radial_wings",
               "imagemm_star_disc_bound": "star_disc_bound",
               "imagemm_bloom_grow": "bloom_grow", "imagemm_point_init": "point_init", "imagemm_point_kernel": "point_kernel",
-              "imagemm_censor_saturated": "censor_saturated"}
+              "imagemm_censor_saturated": "censor_saturated", "imagemm_residual": "residual"}
 LIMITS = {"iterations": (1, 200), "kappa": (1.01, 50.0), "huber_delta": (0.001, 1.0), "mu": (0.0, 1.0),
           "stop_epsilon": (1e-8, 1e-3), "psf_sigma": (0.5, 3.0), "shot_noise_scale": (0.0, 10.0),
           "read_noise": (0.0, 1.0)}                  # the script's spin-box ranges
@@ -189,6 +189,7 @@ def map_params(stack_params: dict | None) -> dict:
     kw["point_init"] = _flag(kw["point_init"])
     kw["point_kernel"] = _flag(kw["point_kernel"])
     kw["censor_saturated"] = _flag(kw["censor_saturated"])
+    kw["residual"] = _flag(kw["residual"])
     kw["variance_from"] = "data" if str(kw["variance_from"]) == "data" else "model"
     kw["r"] = int(min(3, max(1, round(float(sp.get("imagemm_r") or 1)))))
     return kw
@@ -754,9 +755,9 @@ def cfa_layout(calibrated: str, drizzled: str) -> tuple[dict[tuple[int, int], in
 
 
 def write_saturation_masks(process: str, sat: dict[int, np.ndarray], shape: tuple[int, int], flip: bool, grow: int = SAT_GROW,
-                           layout: dict | None = None) -> None:
+                           layout: dict | None = None, shifts: dict | None = None) -> None:
     """``immsat_NNNNN.fit``: 255 where a raw pixel within ``grow`` px is saturated (uint8, the CFA geometry); with a CFA
-    ``layout`` three planes, plane c from the saturated raw pixels of colour c only."""
+    ``layout`` three planes, plane c from the saturated raw pixels of colour c only.  ``shifts``: the channel alignment's."""
     from astropy.io import fits
     se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
     H, W = shape
@@ -768,9 +769,13 @@ def write_saturation_masks(process: str, sat: dict[int, np.ndarray], shape: tupl
             cols = rc[:, 1]
             if layout:
                 colour = np.array([layout[(int(r_) % 2, int(c_) % 2)] for r_, c_ in zip(rows, cols)])
-                for c in range(3):
+                for c, name in enumerate("RGB"):
                     sel = colour == c
-                    m[c, rows[sel], cols[sel]] = 255
+                    # (the channel's pixels are resampled shifted onto the green: the mask's whole pixels go with them)
+                    dx, dy = (int(round(v)) for v in ((shifts or {}).get(num) or {}).get(name, (0, 0)))
+                    r_, c_ = rows[sel] - dy, cols[sel] - dx
+                    k = (r_ >= 0) & (r_ < H) & (c_ >= 0) & (c_ < W)
+                    m[c, r_[k], c_[k]] = 255
                     m[c] = cv2.dilate(m[c], se)
             else:
                 m[0, rows, cols] = 255
@@ -889,6 +894,13 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
     lines = [f"cd {quote(process)}", f"seqapplyreg {bkg} {rs} {reg_args}", "setfindstar reset", f"seqfindstar r_{bkg}"]
     runner.run("\n".join(lines) + "\n", "imagemm_register", expect=[f"r_{bkg}_.seq"],
                count_glob=f"r_{bkg}_[0-9]*.fit", total=len(nums), label="ImageMM: registering the frames")
+    # the stack's channel alignment: the same shifts, measured again on the same calibrated subs, or its stars would sit beside the stack's
+    align = {"applied": False}
+    if (meta.get("channel_alignment") or {}).get("applied"):
+        from . import chanalign
+        align = chanalign.of_session(process, seq, rows, inc, None if state.get("debayer") else str(meta.get("bayer") or "").upper(), say, checkpoint)
+        if align["applied"]:
+            chanalign.apply(runner, process, bkg, nums, ref if ref in nums else nums[0], f"{rs} {reg_args}", align["shifts"], progress=say)
     cosmetic_report = {"choice": cosmetic}
     if cosmetic == "compare_warp":
         # the frames' transients (warm pixels the dark left, cosmic rays, satellites, planes) out of the restoration as missing
@@ -932,7 +944,8 @@ def siril_preprocess(session_dir: str, meta: dict, inc: list[int], rows: list[di
                 layout, l_info = cfa_layout(os.path.join(process, f"{seq}_{probe:05d}.fit"),
                                             os.path.join(process, f"r_{bkg}_{probe:05d}.fit"))
                 sat_info["cfa_layout"] = l_info
-            write_saturation_masks(process, sat, shape, flip=not same, grow=reach if drizzle else SAT_GROW, layout=layout)
+            write_saturation_masks(process, sat, shape, flip=not same, grow=reach if drizzle else SAT_GROW, layout=layout,
+                                   shifts=align["shifts"] if align["applied"] else None)
             write_registration(os.path.join(process, "immsat_.seq"), sorted(sat), reg, ref, 3 if layout else 1, name="immsat", mono_layer=True)
             n_sat = len(sat)
 
@@ -1155,7 +1168,8 @@ def _signature(keys, crop, region, scale, flip, cosmetic=True, subsky=False) -> 
 
 
 STAR_REPORT = ("saturated_cores", "bloom_grow", "point_initial", "saturated_photometry", "saturated_point_sources",
-               "restored_psf_stars", "censored_extended_px", "censored_bound_px", "psf_radial_wings", "psf_wing_chroma")
+               "restored_psf_stars", "censored_extended_px", "censored_bound_px", "psf_radial_wings", "psf_wing_chroma",
+               "psf_asymmetry", "saturated_reference_stars", "residual")
 # Every star, not the first two dozen: the star verdicts are per star, and a field of a few hundred saturated cores is
 # ~50 KB of meta -- cheaper than the one defect a truncated list hides. (C 49 measured 43; only 24 were ever visible.)
 STAR_LIST_CAP = 400

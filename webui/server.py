@@ -78,6 +78,8 @@ STACK_DEFAULTS = {
     "sensitivity": 1.0,      # frame-rejection aggressiveness
     "pattern_correction": True,
     "defect_map": True,      # warm / cold pixels found on the lights (persistent over same-colour neighbours where the sky moved), Siril seqcosme_cfa (sirilpipe.defects)
+    "dark_scaling": True,    # the dark's pixel pattern scaled to what the raw subs hold of it (sirilpipe.darkscale; needs no bias)
+    "channel_alignment": True,  # red and blue put on the green of every sub in the registration's resampling: atmospheric dispersion (sirilpipe.chanalign)
     "dark_optimisation": False,  # Siril calibrate -opt (needs a bias of the lights' offset; refused and recorded otherwise); not validated on a dataset yet
     "denoise_iters": 2000,
     "ai_deconvolution": True,
@@ -125,12 +127,13 @@ STACK_DEFAULTS = {
     "imagemm_bound_sigma": None,   # lower bound's margin below the local background (latent sigma); None = by what ImageMM restores:
                                    # 3 for the objects only (the noise left alone), 1 for its stars (3 left rings, 0 a halo)
     "imagemm_saturated_points": False,  # saturated cores as point sources at iteration 10 (superseded by the photometry)
-    "imagemm_saturated_photometry": True,  # saturated cores' colour from their unsaturated wings (PSF photometry), shape g_sigma
+    "imagemm_saturated_photometry": False,  # write a modelled star over each saturated core after the restoration (left grey discs; the stars are fitted)
     "imagemm_psf_asymmetry": True,  # the optics' fixed one-sided wing (m = 1, 2) from the frames' mean, in every kernel
     "imagemm_psf_radial_wings": True,  # the PSF's extended wing joined from unsaturated + saturated stars (Infante-Sainz 2020)
-    "imagemm_bloom_grow": 4,       # px round each frame's saturated pixels treated as missing (charge spill / non-linearity)
+    "imagemm_bloom_grow": 0,       # px round each frame's saturated pixels treated as missing (charge spill / non-linearity)
     "imagemm_point_init": True,    # saturated stars start as points (the censored cores left the starting halo in place)
-    "imagemm_censor_saturated": False,  # saturated pixels as censored data (Whyte et al.) instead of missing (the paper's mask)
+    "imagemm_censor_saturated": True,  # saturated pixels as censored data (Whyte et al.) and bright stars fitted as points; off = missing (the paper's mask)
+    "imagemm_residual": True,      # the frames' residual added back to the restoration (CLEAN's last step): the measured grain next to bright stars
     "imagemm_reference_psf": True, "imagemm_photometry": True, "imagemm_noise_model": "ptc", "imagemm_huber_sigma": 2.0,
     "imagemm_subsky": False,       # the script's per-frame seqsubsky (removes part of large targets)
     "imagemm_n2n": True,           # v1 contract field (reported by /api/v1/profiles "effective"); no effect

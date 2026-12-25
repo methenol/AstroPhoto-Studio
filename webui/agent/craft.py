@@ -78,7 +78,7 @@ def hms(src: str, dst: str, opts: dict, work: str, progress, checkpoint) -> dict
 def palette(src: str, dst: str, opts: dict, work: str, progress, checkpoint) -> dict:
     from sirilpipe import fitsio
     from sirilpipe.dataset import is_dualband
-    _known(opts, "palette", "formula", "oiii_boost", "ha_luminance")
+    _known(opts, "palette", "formula", "oiii_boost", "ha_luminance", "ha_leak_removed")
     pal, formula = str(opts.get("palette", "")).lower(), str(opts.get("formula", "auto")).lower()
     if pal not in PALETTES:
         raise ValueError(f"palette must be one of {', '.join(PALETTES)}")
@@ -88,6 +88,8 @@ def palette(src: str, dst: str, opts: dict, work: str, progress, checkpoint) -> 
     warn = _stretched(a, "a palette")
     fin = _finisher(work, h, {"palette": pal, "hubble_formula": formula, "oiii_boost": _amount(opts, "oiii_boost", 1.0, 0.2, 5.0),
                               "synthetic_luminance": _amount(opts, "ha_luminance", 0.0, 0.0, 1.0)}, True, progress, checkpoint)
+    fin.leak_removed = bool(opts.get("ha_leak_removed", False))
+    fin.ha_leak = {"why": "not removed on the linear data (run_tool ha_leak before the stretch, then ha_leak_removed = true here)"}
     out = fin.colour(np.clip(np.nan_to_num(a), 0.0, 1.0).astype(np.float32))
     meta = {**_records(fin), **warn}
     fitsio.write_rgb(dst, out, h)
@@ -97,6 +99,21 @@ def palette(src: str, dst: str, opts: dict, work: str, progress, checkpoint) -> 
     if pal in ("sho", "hso", "osh", "ohs", "hos"):
         meta["synthetic_sii"] = "the data hold no SII: it is derived from Ha - say so in the summary"
     return meta
+
+
+def ha_leak(src: str, dst: str, opts: dict, work: str, progress, checkpoint) -> dict:
+    from sirilpipe import fitsio, haleak, post
+    from . import imaging
+    _known(opts, "spcc_sensor", "spcc_filter", "spcc_white_ref")
+    a, h = fitsio.read_rgb(src)
+    if not imaging.looks_linear(a):
+        raise ValueError("the image is stretched: the leak is a fixed fraction of the red on linear data only (after SPCC, before the stretch)")
+    args, _ = post.spcc_arguments(h, {}, opts)                 # as the SPCC step chooses them; raises when the camera is unknown
+    fin = _finisher(work, h, {}, True, progress, checkpoint)
+    fin.ha_leak = haleak.predict(args)
+    out = fin.remove_ha_leak(np.nan_to_num(a).astype(np.float32))
+    fitsio.write_rgb(dst, out, h)
+    return {**_records(fin), "leak": fin.ha_leak, "note": "for the palettes that recolour Ha and OIII; give palette ha_leak_removed = true afterwards"}
 
 
 def own_colour(src: str, dst: str, opts: dict, work: str, progress, checkpoint) -> dict:
@@ -147,7 +164,7 @@ def survey_bge(src: str, dst: str, opts: dict, work: str, progress, checkpoint) 
     return {"steps": [rec], "scaled_by": round(k * back, 6)}
 
 
-TOOLS = {"survey_bge": survey_bge, "hms": hms, "palette": palette, "own_colour": own_colour}
+TOOLS = {"survey_bge": survey_bge, "hms": hms, "ha_leak": ha_leak, "palette": palette, "own_colour": own_colour}
 
 
 def run(name: str, src: str, dst: str, opts: dict, progress, checkpoint) -> dict:

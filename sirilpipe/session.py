@@ -27,7 +27,7 @@ from datetime import datetime
 
 import numpy as np
 
-from . import __version__, calibration, dataset, defects, fitsio, stackpost, tools, workflow
+from . import __version__, calibration, chanalign, darkscale, dataset, defects, fitsio, stackpost, tools, workflow
 from .dataset import Frame, FrameSet
 from .siril import SirilError, SirilRunner, parse_seq, quote
 from .util import (Cancelled, clean_json, dataset_slug, read_json, restoration_done, slugify, split_folders,  # noqa: F401
@@ -45,6 +45,13 @@ DARK_OPT_DEFAULT = False
 # sensor flagged; the linear stack's sky noise 3.6-5.6 % lower per channel, the compare-warp transients 1.45 % -> 0.58 % of the
 # pixel-frames, star photometry unchanged at every brightness (only a constant per-channel factor from the re-measured normalisation).
 DEFECT_MAP_DEFAULT = True
+# The master dark's pixel pattern scaled to what the lights hold of it (sirilpipe.darkscale; needs no bias, unlike -opt).  Pattern left
+# in held-out raw subs, rms ADU without a dark / with the master as it is / scaled (DWARF 3, 2026-12-24): C 31 30 s, dark 13 C too warm
+# 44.8 / 84.9 / 29.4 (k 0.30); C 34 90 s, 8 C too warm 79.4 / 94.7 / 38.2 (k 0.45); Sh2-134 60 s, 1 C 19.5 / 8.6 / 8.1 (k 0.86).
+DARK_SCALING_DEFAULT = True
+# Red and blue put on the green of every sub in the registration's resampling (sirilpipe.chanalign): atmospheric dispersion.  Sh2-132
+# (DWARF 3 dual-band, 2026-12-24): red 0.31 px from green in the stack, 0.01 px after; star flux unchanged at every brightness.
+CHANNEL_ALIGNMENT_DEFAULT = True
 SWAP_NAME = "stack_original.fits"        # stack.fits while post.restore reads imagemm.fits in its place
 _IMAGEMM_WARNED = False                  # log "ImageMM unavailable" once per process
 STAGES = ["Scanning frames", "Calibrating", "Registering (pass 1/2)", "Registering (pass 2/2)",
@@ -54,6 +61,12 @@ STAGES = ["Scanning frames", "Calibrating", "Registering (pass 1/2)", "Registeri
 class PreviewSuperseded(Cancelled):
     """A newer preview of the dataset was requested while this one waited for the render lock or rendered (a ``Cancelled``, so the steps
     that re-raise a cancel stop for it too)."""
+
+
+def read_seq_nums(path: str) -> list[int]:
+    """The file number of each image of a Siril sequence."""
+    from .imagemm_stage import read_seq
+    return read_seq(path)["nums"]
 
 
 def local_copy_enabled() -> bool:
@@ -415,9 +428,10 @@ class Session:
             units.append(workflow.Unit(index=k, dir=d, frames=frs, calib=rep, group=gi))
         return units
 
-    def _ensure_masters(self, units: list[workflow.Unit], progress=None, dark_opt: bool = False) -> None:
+    def _ensure_masters(self, units: list[workflow.Unit], progress=None, dark_opt: bool = False, dark_scaling: bool = False) -> None:
         """Build raw-frame masters through Siril (cached by name = hash of the frames) and calibrate DWARF-style
-        flat masters with the bias.  Fills ``unit.masters`` with the file names to pass to Siril."""
+        flat masters with the bias.  Fills ``unit.masters`` with the file names to pass to Siril.  ``dark_scaling``: the dark's
+        pixel pattern scaled to each unit's lights (``darkscale``; the scaled master is a file of the session, the original stays)."""
         runner = None
         for u in units:
             rep = u.calib or {}
@@ -466,7 +480,23 @@ class Session:
                 u.dark_opt = True
             elif paths.get("dark"):
                 paths.pop("bias", None)               # never bias + dark on lights (it would be subtracted twice)
+                if dark_scaling:
+                    paths["dark"] = self._scaled_dark(u, paths["dark"], progress)
             u.masters = paths
+
+    def _scaled_dark(self, u: workflow.Unit, dark: str, progress=None) -> str:
+        """The unit's dark with its pattern scaled to the unit's lights, or ``dark`` itself (``u.dark_scale`` says which and why)."""
+        t0 = time.time()
+        if progress:
+            progress(0, 1, "Calibrating: fitting the dark to the subs")
+        try:
+            path, u.dark_scale = darkscale.scaled_master(dark, [self._path(f) for f in u.frames], self.calib_dir, self.checkpoint,
+                                                         names=[f.path for f in u.frames])
+        except (OSError, ValueError, StopIteration) as e:
+            path, u.dark_scale = dark, {"applied": False, "k": 1.0, "why": f"not measured: {e}"}
+            log.warning("dark scaling: %s", u.dark_scale["why"])
+        self._time("dark_scaling", time.time() - t0)
+        return path
 
     # ------------------------------------------------------------------ registration / analysis
     @staticmethod
@@ -570,6 +600,18 @@ class Session:
             return False
         return True
 
+    @staticmethod
+    def _dark_scaling_report(units: list[workflow.Unit], asked: bool) -> dict:
+        """What the dark scaling did, one entry per unit with a dark."""
+        if not asked:
+            return {"applied": False, "why": "dark_scaling = off (setting)"}
+        reps = [{"exptime": u.frames[0].exptime, "gain": u.frames[0].gain, "subs": len(u.frames),
+                 **(u.dark_scale or {"applied": False, "why": "dark_optimisation (calibrate -opt) scales this dark"})}
+                for u in units if u.masters.get("dark") and u.frames]
+        if not reps:
+            return {"applied": False, "why": "no dark master"}
+        return {"applied": any(r["applied"] for r in reps), "method": "pixel pattern of the master scaled to the raw subs' (sirilpipe.darkscale)", "units": reps}
+
     def _dark_opt_coefficients(self) -> dict | None:
         """{min, median, max} of the dark coefficients Siril's ``calibrate -opt`` logged ("Dark optimization of image N: k0=..."),
         from the newest calibrate logs; None when none were logged."""
@@ -597,6 +639,12 @@ class Session:
     def _dark_opt_param(sp: dict | None) -> bool | None:
         """The stack parameter ``dark_optimisation`` (Siril calibrate -opt): None = not given."""
         v = (sp or {}).get("dark_optimisation")
+        return None if v is None else v not in (False, 0, "false", "off")
+
+    @staticmethod
+    def _dark_scaling_param(sp: dict | None) -> bool | None:
+        """The stack parameter ``dark_scaling`` (the dark's pattern scaled to the lights): None = not given."""
+        v = (sp or {}).get("dark_scaling")
         return None if v is None else v not in (False, 0, "false", "off")
 
     def _signature(self, units: list[workflow.Unit], debayer: bool, banding: str | None = None, frame_bkg: bool = False,
@@ -628,7 +676,7 @@ class Session:
 
     def _ensure_registered(self, progress, sensitivity: float, debayer: bool = False, force: bool = False,
                            hdr: bool | None = None, banding: bool | None = None, frame_bkg: bool | None = None,
-                           dark_opt: bool | None = None, defect_map: bool | None = None) -> dict:
+                           dark_opt: bool | None = None, defect_map: bool | None = None, dark_scaling: bool | None = None) -> dict:
         """Calibrate + 2-pass registration unless the process dir already holds a registration of exactly
         these inputs.  Returns the state dict."""
         if self.fs is None:
@@ -644,7 +692,9 @@ class Session:
         state = read_json(st_path, {}) or {}
         # dark_opt=None (analysis, ImageMM's re-calibration): keep what the registered state was made with
         dopt = bool(state.get("dark_opt_requested", DARK_OPT_DEFAULT) if dark_opt is None else dark_opt)
-        self._ensure_masters(units, progress, dark_opt=dopt)
+        # (a state from before the option was made without it)
+        dscale = bool(state.get("dark_scaling_requested", DARK_SCALING_DEFAULT if not state else False) if dark_scaling is None else dark_scaling)
+        self._ensure_masters(units, progress, dark_opt=dopt, dark_scaling=dscale)
         # banding=None (analysis): keep what the registered state was made with (default on), so analysing never re-registers
         band = self._banding_on(units, debayer, state.get("banding_requested", True) if banding is None else banding)
         fbkg = bool(state.get("frame_bkg_requested", True) if frame_bkg is None else frame_bkg)
@@ -724,6 +774,7 @@ class Session:
                                                                        "no bias master next to the dark (calibrate -opt needs both)")
                                         if dopt and any(u.masters.get("dark") for u in units) else
                                         ("no dark master" if dopt else "dark_optimisation = off (setting)")}),
+                 "dark_scaling_requested": dscale, "dark_scaling": self._dark_scaling_report(units, dscale),
                  "frame_bkg_requested": fbkg,
                  "frame_background": {"command": f"seqsubsky <{'Bayer plane' if not debayer else 'sequence'}> {workflow.FRAME_BKG_DEGREE}",
                                       "source": "Siril OSC_Preprocessing_BackgroundExtraction script"} if fbkg else None,
@@ -820,7 +871,7 @@ class Session:
             self.scan(progress)
             self._rows = None
             self._ensure_registered(progress, float(sensitivity), banding=self._banding_param(stack_params), frame_bkg=self._frame_bkg_param(stack_params),
-                                    dark_opt=self._dark_opt_param(stack_params),
+                                    dark_opt=self._dark_opt_param(stack_params), dark_scaling=self._dark_scaling_param(stack_params),
                                     defect_map=self._defect_map_param(stack_params))
             self._load_rows()
             self._apply_selection(float(sensitivity))
@@ -895,7 +946,7 @@ class Session:
             t_all = time.time()
             if self.fs is None:
                 self.scan(progress)
-            state = self._ensure_registered(progress, sens, debayer, banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp), dark_opt=self._dark_opt_param(sp), defect_map=self._defect_map_param(sp))
+            state = self._ensure_registered(progress, sens, debayer, banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp), dark_opt=self._dark_opt_param(sp), dark_scaling=self._dark_scaling_param(sp), defect_map=self._defect_map_param(sp))
             rows = self._load_rows()
             if (self.analysis or {}).get("sensitivity") != sens:
                 self._apply_selection(sens)
@@ -958,6 +1009,7 @@ class Session:
                            expect=[f"r_{seq}_.seq"], count_glob=f"r_{seq}_[0-9]*.fit", total=len(inc),
                            label="Applying registration")
             self._time("apply_registration", time.time() - t0)
+            align_info = self._align_channels(runner, seq, rows, inc, rs, ref_fine, sp, debayer, progress)
             groups = sorted({rows[i].get("tier", 0) for i in inc})
             hdr_stack = bool(hdr_on and len(groups) > 1)
             norm, norm_info = self._photometric(seq, rows, inc, sp, rs, medf, progress,
@@ -975,6 +1027,7 @@ class Session:
             meta = self._finish_stack(arr, hdr, sp, rs, rej, inc, rows, medf, progress, hdr_info)
             if cw_info is not None:
                 meta["artifact_rejection"] = cw_info
+            meta["channel_alignment"] = align_info
             meta["normalisation"] = norm_info.get("method", "addscale")
             meta["normalisation_info"] = {k: v for k, v in norm_info.items() if k != "factors"}
             if hdr_dropped:
@@ -985,6 +1038,28 @@ class Session:
             write_json(self._p("stack_meta.json"), meta)
             self._invalidate_after_stack()
             return clean_json(meta)
+
+    def _align_channels(self, runner, seq: str, rows: list[dict], inc: list[int], rs: dict, ref_idx: int | None, sp: dict, debayer: bool, progress) -> dict:
+        """The registered frames' red and blue planes put on the green one (``chanalign``); what was measured and done, for stack_meta.
+        ``ref_idx``: the row of the frame whose grid the frames were applied on (None: the registration's own reference)."""
+        v = sp.get("channel_alignment", CHANNEL_ALIGNMENT_DEFAULT)
+        if v in (False, 0, "false", "off"):
+            return {"applied": False, "why": "channel_alignment = off (setting)"}
+        pattern = (self.fs.bayer or "").upper()
+        if not debayer and sorted(pattern) != sorted("RGGB"):
+            return {"applied": False, "why": "no Bayer mosaic: the subs have no colour channels to align"}
+        t0 = time.time()
+        m = chanalign.of_session(self.process, seq, rows, inc, None if debayer else pattern, self._cb(progress), self.checkpoint)
+        shifts = m.pop("shifts")
+        if m["applied"]:
+            nums = read_seq_nums(os.path.join(self.process, f"{seq}_.seq"))
+            ref = ref_idx if ref_idx is not None else self._reference_index(seq, rows)
+            if ref is None:
+                m.update(applied=False, why="the registration's reference frame is not known")
+            else:
+                m.update(chanalign.apply(runner, self.process, seq, [nums[i] for i in inc], nums[ref], workflow.apply_args(rs), shifts, progress=self._cb(progress)))
+        self._time("channel_alignment", time.time() - t0)
+        return m
 
     def _compare_warp(self, seq: str, rows: list[dict], inc: list[int], rs: dict, progress, hdr_stack: bool) -> dict:
         """Compare-warp artifact rejection on the registered frames (``sirilpipe.compare_warp``), one blend tier at a time (the
@@ -1064,8 +1139,10 @@ class Session:
         with self.lock:
             meta = read_json(self._p("stack_meta.json"), {}) or {}
             sp = dict(stack_params if stack_params is not None else (meta.get("params") or {}))
+            if stack_params is None and "channel_alignment" not in meta:
+                sp["channel_alignment"] = False                       # a stack from before the alignment: its subsets are made as it was
             sens = float(sp.get("sensitivity", 1.0) or 1.0)
-            state = self._ensure_registered(progress, sens, self._debayer(sp), banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp), dark_opt=self._dark_opt_param(sp), defect_map=self._defect_map_param(sp))
+            state = self._ensure_registered(progress, sens, self._debayer(sp), banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp), dark_opt=self._dark_opt_param(sp), dark_scaling=self._dark_scaling_param(sp), defect_map=self._defect_map_param(sp))
             if stack_params is not None and (self.analysis or {}).get("sensitivity") != sens:
                 self._apply_selection(sens)
                 self.analysis = {**(self.analysis or {}), "sensitivity": sens}
@@ -1095,6 +1172,7 @@ class Session:
             self.last_reference = rows[ref_idx]["name"] if ref_idx is not None else self._reference_name(seq, rows)
             runner.run(workflow.apply_script(self.process, seq, n, [i for i in range(len(rows)) if i not in applied], rs, reference=ref_idx), "apply_registration",
                        expect=[f"r_{seq}_.seq"], count_glob=f"r_{seq}_[0-9]*.fit", total=len(inc), label="Applying registration (frame subsets)")
+            self._align_channels(runner, seq, rows, inc, rs, ref_idx, sp, self._debayer(sp), progress)
             sub_hdr = bool(hdr_on and len({rows[i].get("tier", 0) for i in inc}) > 1)
             norm, _ = self._photometric(seq, rows, inc, sp, rs, medf, progress, *(self._tier_refs(rows, inc) if sub_hdr else (None, None)))
             if rej.get("compare_warp"):
@@ -1351,7 +1429,8 @@ class Session:
             "saturation": sat,
             "created": datetime.now().isoformat(timespec="seconds"),
             "calibration": {"dark": masters.get("dark"), "flat": masters.get("flat"), "bias": masters.get("bias"),
-                            "cc": "dark 3 3" if masters.get("dark") else None, "summary": rep.get("summary")},
+                            "cc": "dark 3 3" if masters.get("dark") else None, "summary": rep.get("summary"),
+                            "dark_scaling": self._dark_scaling_report(getattr(self, "_units", []), bool((read_json(os.path.join(self.process, "state.json"), {}) or {}).get("dark_scaling_requested")))},
             "banding": band,
             "siril_version": "1.4.4", "sirilpipe_version": __version__,
             "params": sp, "local_norm": bool((read_json(os.path.join(self.process, "state.json"), {}) or {}).get("frame_bkg_requested")), "sensor_pattern": None, "split": None,
@@ -1567,7 +1646,7 @@ class Session:
         sp = dict((self.meta or {}).get("params") or {})
         log.info("ImageMM: the calibrated subs were removed after the last run - calibrating and registering again")
         self._ensure_registered(progress, float(sp.get("sensitivity", 1.0) or 1.0), self._debayer(sp), force=True,
-                                banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp), dark_opt=self._dark_opt_param(sp), defect_map=self._defect_map_param(sp))
+                                banding=self._banding_param(sp), frame_bkg=self._frame_bkg_param(sp), dark_opt=self._dark_opt_param(sp), dark_scaling=self._dark_scaling_param(sp), defect_map=self._defect_map_param(sp))
 
     def _imagemm_stage(self, sp: dict, progress) -> tuple[bool, dict]:
         """Run the ImageMM stage.  Returns (imagemm.fits is usable, record for restore_meta.json)."""

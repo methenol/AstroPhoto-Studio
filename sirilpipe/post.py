@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 
 from . import skyref as skyref_mod, export as export_mod
-from . import finish, fitsio, gates, pro, tools
+from . import finish, fitsio, gates, haleak, pro, tools
 from .siril import SirilError, SirilRunner
 from .tools import ToolError, ToolUnavailable
 from .util import Cancelled
@@ -2887,6 +2887,7 @@ class _Layers:
         rm = _load_json(_p(session, "restore_meta.json"))
         self.denoised = os.path.basename(self.src) == "linear.fits" and any(
             r.get("step") == "denoise" and r.get("status") == "done" and r.get("tool") != "none" for r in rm.get("steps", []))
+        self.ha_leak = haleak.of_restore(rm) if os.path.basename(self.src) == "linear.fits" else {"why": "the stack was not colour-calibrated"}
         if max_side:
             self.fwhm_px *= min(1.0, max_side / max(self.base.shape[1:]))
             self.base = _reduce(self.base, max_side)
@@ -2967,7 +2968,8 @@ def _render(layers: _Layers, p: dict, dual: bool, external: bool, work: str, sp:
     if str(p.get("stretch_method")) in ("mtf", "asinh", "log"):      # the old numpy statistical stretches are gone: the default recipe runs
         p = {**p, "stretch_method": DEFAULTS["stretch_method"]}
     fin = pro.Finisher(work, layers.header, p, dual, external=external, progress=(steps.sub if steps else None), checkpoint=(steps.checkpoint if steps else checkpoint), tick=tick,
-                       device=_device_gpu(sp), steps=steps, keep_pictures=pictures, coverage=layers.coverage, memo=memo, measure_steps=measure_steps)
+                       device=_device_gpu(sp), steps=steps, keep_pictures=pictures, coverage=layers.coverage, memo=memo, measure_steps=measure_steps,
+                       ha_leak=getattr(layers, "ha_leak", None))
     img, info = fin.run(base, stars)
     info["star_layer"] = "separate" if stars is not None else "none"
     info["palette"] = fin.palette_name() if dual else "natural"

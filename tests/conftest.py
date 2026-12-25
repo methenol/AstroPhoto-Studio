@@ -64,7 +64,10 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
-def _no_local_catalogue(monkeypatch):
-    """Plate solving in the tests sees no local Gaia astrometric catalogue (whatever the machine has installed), unless a test says otherwise."""
+def _no_local_catalogue(request, monkeypatch):
+    """Plate solving in the unit tests sees no local Gaia astrometric catalogue (whatever the machine has installed), unless a test says otherwise.  The
+    integration tests in the image use the installed one, as the application does: without it they depend on VizieR, which times out."""
+    if request.node.get_closest_marker("docker"):
+        return
     from sirilpipe import tools
     monkeypatch.setattr(tools.GaiaAstrometric, "ensure", lambda self, progress=None, checkpoint=None: False)

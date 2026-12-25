@@ -906,8 +906,11 @@ Run one external tool on a FITS image through the job queue (output: a new FITS 
   survey_bge (linear, plate-solved: removes what the narrowband sky survey cannot explain, so nebula that fills the frame stays; smoothing 0-1),
   hms (VeraLux HyperMetric Stretch, linear starless in, stretched out: keeps the channel ratios; sky 0.10 = the target sky level,
        protect 0-1.5 = highlight protection; levels the channels' sky first; black and white point are measured),
+  ha_leak (linear dual-band image after SPCC, before the stretch: the Ha that the sensor's green and blue filters let through, from SPCC's sensor
+       curves, out of G and B; then give palette ha_leak_removed = true; options spcc_sensor, spcc_filter, spcc_white_ref as SPCC ran),
   palette (stretched starless, dual-band only: palette foraxx|sho|hso|osh|ohs|hos|hoo|hoo_improved|hoo_warm|nbn; oiii_boost 1 = OIII at the level
-       of Ha; formula auto|classic|improved|advanced|nonlinear_s2 = the community script's own formula; ha_luminance 0-1),
+       of Ha; formula auto|classic|improved|advanced|nonlinear_s2 = the community script's own formula; ha_luminance 0-1;
+       ha_leak_removed true after ha_leak, else 0.3 of the stretched red is taken out of the OIII),
   own_colour (stretched starless; linear = path of the linear starless image, amount 1 = as colourful as the data; sky masked, no channel clips).
 Cosmic Clarity and StarNet in non-linear mode expect a stretched image in [0, 1]. A tool that is not installed or not
 licensed is reported as such (status shows what is available). RC-Astro: an option equal to the tool's default (e.g. NXT
@@ -915,7 +918,7 @@ dn / di / dc 0.9) is not written on the command line - the tool applies the same
 effective_parameters list every value used.""",
       {"tool": {"type": "string", "enum": ["graxpert_bge", "graxpert_denoise", "graxpert_deconv_obj", "graxpert_deconv_stellar", "starnet", "bxt", "nxt", "sxt",
                                            "cc_sharpen", "cc_denoise", "cc_superres", "cc_darkstar", "cc_satellite",
-                                           "survey_bge", "hms", "palette", "own_colour"]},
+                                           "survey_bge", "hms", "ha_leak", "palette", "own_colour"]},
        "input": {"type": "string"}, "output": {"type": "string"}, "options": {"type": "object"},
        "device": {"type": "string", "enum": ["auto", "gpu", "cpu"]}, "wait_s": {"type": "number", "minimum": 0, "maximum": WAIT_MAX}},
       required=("tool", "input", "output"), long=True)

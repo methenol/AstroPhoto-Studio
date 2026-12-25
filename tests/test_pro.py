@@ -181,7 +181,7 @@ def test_the_chain_runs_in_siril_and_records_every_step(tmp_path):
     fin = pro.Finisher(str(tmp_path), {"ROWORDER": "BOTTOM-UP"}, p, True, external=False)
     out, info = fin.run(np.clip(sl, 0, 1), st)
     names = [r["step"] for r in info["chain"]]
-    assert names[0].startswith("starless") and "stretch pass 1 (GHS)" in names and "palette (hoo)" in names and "recombine + star reduction" in names
+    assert names[0].startswith("starless") and "stretch pass 1 (GHS)" in names and "palette (hoo_improved)" in names and "recombine + star reduction" in names
     assert all(r.get("picture") and os.path.exists(r["picture"]) for r in info["chain"] if r["status"] == "done")
     cmds = " ".join(c for r in info["chain"] for c in r["commands"])
     assert "ght -D=" in cmds and "linstretch -BP=" in cmds and "mtf 0 0.004098 1" in cmds and 'pm "~(~$rc_sl$*~$rc_st$)"' in cmds and "clahe 1.5" in cmds

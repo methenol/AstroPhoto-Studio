@@ -446,6 +446,7 @@ def test_tools_status_shape(monkeypatch, tmp_path):
     monkeypatch.setenv("STARNET_DIR", str(tmp_path / "missing"))
     monkeypatch.setenv("ASTROPHOTO_TOOLS_HOME", str(tmp_path / "t"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "x"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))    # (the Gaia catalogues live under it)
     tools.rcastro._info_cache = None                      # the singleton caches info() for a few seconds
     st = tools.tools_status()
     assert set(st) == {"siril", "graxpert", "starnet", "rcastro", "cosmic_clarity", "gaia", "gaia_astro"}

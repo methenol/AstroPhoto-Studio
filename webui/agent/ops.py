@@ -122,6 +122,7 @@ TOOLS = {
     "cc_satellite": "Cosmic Clarity satellite-trail removal",
     "survey_bge": "Gradient against the sky survey (linear, plate-solved)",
     "hms": "VeraLux HyperMetric Stretch (linear starless image)",
+    "ha_leak": "Ha leak out of green and blue (linear dual-band image after SPCC)",
     "palette": "Dual-band palette (stretched starless image)",
     "own_colour": "Saturation up to the data's own colour (stretched starless image)",
 }
@@ -188,7 +189,7 @@ def _tool(params: dict, progress, checkpoint) -> dict:
             meta["flags_note"] = ("a value equal to the tool's own default is not written on the command line (RC-Astro: at-default "
                                   "parameters can be omitted) - the tool applies that same default, so `flags` lists only the "
                                   "non-default values; effective_parameters are the values the tool used")
-        elif name in ("survey_bge", "hms", "palette", "own_colour"):
+        elif name in ("survey_bge", "hms", "ha_leak", "palette", "own_colour"):
             from . import craft
             meta = craft.run(name, src, dst, opts, progress, checkpoint)
         elif name.startswith("cc_"):

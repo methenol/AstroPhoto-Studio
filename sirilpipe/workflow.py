@@ -79,6 +79,7 @@ class Unit:
     group: int = 0                 # exposure group (one per exposure time and gain; 0 when there is only one)
     dark_opt: bool = False         # calibrate -bias -dark -opt (Siril's dark optimisation; masters then keep the bias)
     dark_opt_refused: str | None = None   # why the optimisation was not applied although asked for
+    dark_scale: dict | None = None        # the dark's pattern scaled to the lights (darkscale's report; None = not asked)
 
     @property
     def calibrated(self) -> bool:
@@ -679,14 +680,18 @@ def apply_script(process_dir: str, seq: str, n: int, excluded: list[int], resamp
         lines.append(f"setref {seq} {int(reference) + 1}")
     for a, b in ranges(excluded):
         lines.append(f"unselect {seq} {a + 1} {b + 1}")
-    args = [f"seqapplyreg {seq}", f"-framing={resampling.get('framing', 'max')}", f"-scale={resampling.get('scale', 1.0):g}"]
+    lines.append(f"seqapplyreg {seq} {apply_args(resampling)}")
+    return "\n".join(lines) + "\n"
+
+
+def apply_args(resampling: dict) -> str:
+    """The arguments of ``seqapplyreg <sequence>`` for a resampling decision (the channel alignment resamples with the same)."""
+    args = [f"-framing={resampling.get('framing', 'max')}", f"-scale={resampling.get('scale', 1.0):g}"]
     if resampling["mode"] == "drizzle":
         args += ["-drizzle", f"-pixfrac={resampling['pixfrac']:g}", f"-kernel={resampling['kernel']}"]
     else:
         args.append(f"-interp={resampling.get('interp', 'lanczos4')}")
-    args.append("-filter-included")
-    lines.append(" ".join(args))
-    return "\n".join(lines) + "\n"
+    return " ".join([*args, "-filter-included"])
 
 
 def unstackable_max_framing(seq_file: str) -> bool:

@@ -124,6 +124,31 @@ switches (``run_imagemm`` arguments, ``imagemm_*`` settings), on by default.
     first night and 0.73-0.82 on the others; ImageMM's nucleus R/G 1.32-1.37 against the stack's 1.69 - the 4-20 px ring's red and
     blue at 0.70 / 0.74 of the stack, its green 0.86 - and a magenta disc; the 172 frames of one throughput alone restored to
     1.67).  The drop of a cloudy frame (change 21) still reads green's s_t.
+45-51. Bright stars are point sources (2026-12-24; Hook & Lucy 1994; Magain, Courbin & Sohy 1998, ApJ 494, 472).  Changes 25, 29, 30 and 33 dropped
+    the pixels round a clipped core, started the star blurred and afterwards wrote a modelled star on a fitted floor over it: a grey disc without
+    the sky's grain round every bright star.  Now every measured pixel is used and nothing is written over the result:
+    45. a clipped star's place and its flux per channel by maximum likelihood on the pixels that hold data (``_fit_point``); the restoration
+        keeps that light (it is in the lower bound) and fits everything else round it;
+    49. what the star's image holds besides the frames' mean kernel (its place in the field, its colour, the drizzle's 2 px sampling pattern) is taken
+        off the frames with it, up to the kernel's error as the field's bright stars show it (``_kernel_error``): fitted as sky it became
+        arcs, rings and single bright pixels at 5-10 px.  A neighbour star is kept out of it (``_neighbours``);
+    51. the bright stars that are not clipped the same way (``_bright_stars``), with all of their light kept;
+        close stars are fitted together (``_blended_stars``); a clipped patch on a nebula or in a halo is a star if its rings say so
+        (``_is_point``), else it stays censored data (35).
+    52. with a finer output grid too: fitted at the frames' resolution, placed on the fine grid (``_native_kernel``, ``_place_points``).
+    53. with the fine grid's kernel fitted to the measured star image (it was up to 8 % wrong: fitted to the native kernel).
+    54. on a nebula the difference is split between star and nebula by their expected sizes (Wiener), and the kernel's error is a smooth function
+    of the radius: by rings, and with 30 % assumed where no star shows it, stars on M 42 had fine rings and a flat disc with a sharp rim.
+    A star clipped in every frame has no data under its plateau: that part of the sky stays at the background without grain.
+46. The frames' residual is added back at the end (``_add_residual``, ``residual``; the last step of CLEAN, Hogbom 1974): on the lower bound the restored sky
+    is one flat level, and what was measured there is in the residual.  Next to a bright star the residual is mostly the kernel's error; its
+    fine part is scaled to the restored sky's grain, its broad part weighted by the error.  Nothing is added where no frame has data.
+41-44, 47, 48, 50. The extended PSF measured from more stars and to where they end: stars normalised by their 6 px flux; one-sided clip rule at the clip
+    level only (``CLIP_FRAC``); the non-radial part per ring to m = 4, from clipped stars too; clipped stars with a fitted flux in the
+    star list; a power law beyond the measured rings; fluxes and profile solved together; ring means near the core.
+40. The radial wing (28, 32) is taken from the rings only as far as the stars show it: to the first radius beyond 8 px where three rings
+    together hold less than 3 standard errors of light (the stars' sky noise, or their scatter where that is larger); beyond, a power law.  The rings are clipped at 0, so noise or the nebula under a handful of stars read
+    as wing to 70 px: 5 bright stars on a Sh2-171 crop gave kernels with a second-moment width of 40 px for stars of 2.6 px (2026-12-24).
 34. The point a saturated star starts from is its PSF, not a delta (``point_kernel``): ``_point_initial`` deposits the light its wings' photometry
     measures through the frames' own mean kernel (``keff`` - the mean extended frame kernel convolved with g_sigma, the very basis the wing amplitude was
     least-squared on, support to 80 px) instead of through a 1 px Gaussian, because a star deposited as a delta has no halo for the restoration to
@@ -170,27 +195,29 @@ DEFAULTS = {"iterations": 150, "kappa": 2.0, "huber_delta": 0.05, "mu": 0.1, "st
             # pipeline options (not in the script), on by default: each fixed a measured defect (module docstring)
             "variance_from": "model", "per_channel_psf": True, "latent_sigma": 1.0, "lower_bound": "local",
             "reference_psf": True, "photometry": True, "noise_model": "ptc", "huber_sigma": 2.0,
-            "halo": False, "saturated_points": False, "saturated_photometry": True,
+            "halo": False, "saturated_points": False,
+            # (changes 25 / 33, off since 45: they replaced a saturated star by a modelled image on a fitted floor - a grey disc round it)
+            "saturated_photometry": False,
             # (change 26, off: on M 31 the mean image's wings carried galaxy light - diffuse residual 0.02 -> 0.17)
             "psf_wings": False, "psf_asymmetry": True, "psf_radial_wings": True,
             # the lower bound's margin below the local background, in the latent's pixel sigma (change 11): M 31 rings at
             # 5-10 px round the 12 brightest stars -1.17 / -0.34 / -1.04 sigma (R / G / B) at 3, -0.02 / +0.45 / -0.07 at
             # 1, +0.5 / +1.1 / +0.5 at 0 (a halo, and a clipped noise floor: sky noise 0.8 x the stack's)
             "bound_sigma": 1.0, "star_disc_bound": True,
-            # pixels within this many px of a frame's saturated pixels (same channel) are missing data, not censored: the
-            # saturated stars hold 17-37 % more light at 4-7 px than the PSF of the unsaturated ones (charge spill /
-            # non-linearity next to a full well; M 31 2026-10-22), and the restoration built a shell of it round every core
-            "bloom_grow": 4,
+            # px round a frame's saturated pixels taken as missing data (change 29).  0 since change 45: those pixels are measured, they say
+            # how bright the star is, and what they hold besides the PSF's light goes into the star's own image (change 49)
+            "bloom_grow": 0,
             # saturated stars start as points (change 30): the starting halo stayed where the censored cores left it free
             "point_init": True,
             # deposit that point through the frames' own kernel rather than as a 1 px Gaussian (change 34): a delta has no halo to refine against.
             # Measured on C 20 (its ImageMM delivery, 14 rewritten stars): those stars hold 68.5 % of their r<12 light inside r<2 (the stack: 10.7 %) and 1/8 of its share at r4-6.
             # The A/B that settled the default is C 49's (change 34's entry): 0.71 -> 0.82 of the stack's r0-12 light kept, per-star light unchanged.
             "point_kernel": True,
-            # saturated pixels are missing data (the paper's mask), not censored: next to a full well the detector is
-            # non-linear (charge spill to 8-10 px round the brightest stars, M 31), and "at least the clip level" there
-            # forced the star's light up until its wings over-predicted 6-18 px - a moat held at the lower bound
-            "censor_saturated": False}
+            # saturated pixels are censored data, "at least the clip level" (Whyte, Sivic & Zisserman 2014).  With the update alone that forced
+            # the star's light up until its wings over-predicted 6-18 px; the star's light is now fitted (change 45) and held
+            "censor_saturated": True, "residual": True}
+# the second moment's cos 2a part of what a point leaves of a star, over the star's own, above which it is a close double (change 51)
+DOUBLE_MOMENT = 0.08
 SATURATION_FRAC = 0.995          # build_mask_and_variance(saturation_frac=0.995)
 # PSF cut-outs: the script's crop_size 31 (33 x 33).  PIPELINE (change 15): 79 (81 x 81, radius 40 px).  IC 1805: 6 % of a
 # star's light lies beyond 16 px (93.8 % within 16, 96.2 % within 39, 99 isolated stars of the stack); a unit-sum 33 px
@@ -205,6 +232,7 @@ MIN_STAR_SNR = 20.0              # aperture SNR a star needs to enter the PSF st
 WING_JOIN = 5.0                  # px: a frame's kernel is its own inside, the mean image's radial wing beyond (change 28)
 SAT_BLEND = 3.0              # px over which a saturated star's photometric core joins the restoration
 SAT_WING_SNR = 5.0         # sigmas of the wing annulus' own noise a channel must reach before its colour may set a core's
+CLIP_FRAC = 0.9                  # of the highest flagged value next to it: a flagged pixel at the clip level (change 42)
 SPARSE_FRAC = 0.95               # a pixel valid in fewer of the frames than this is the star's model (change 25): the frames that
                                  # still see it there are the poorer-seeing ones (a smaller saturated core) - a biased sample
 TAIL_FLOOR = 0.01                # x the restoration's pixel noise: a saturated star's tail is carried out to this level (change 33)
@@ -885,6 +913,9 @@ def _star_disc_background(bg: np.ndarray, img: np.ndarray, discs: list) -> np.nd
             keep = nk
             coef = np.linalg.lstsq(A[keep], v[keep], rcond=None)[0]
         pv = (coef[0] + coef[1] * (gx - x) + coef[2] * (gy - y)).astype(np.float32)
+        # (never beyond the values it was fitted on: next to a very bright star the free pixels are a few on one side, on its halo, and the plane
+        # ran far below the sky across the disc - a patch of doubled grain on C 34, 2026-12-24)
+        pv = np.clip(pv, *np.quantile(v[keep], [0.05, 0.95]).astype(np.float32))
         t = np.clip((d - r) / float(DISC_TAPER), 0.0, 1.0)
         wgt = (0.5 + 0.5 * np.cos(np.pi * t)).astype(np.float32)         # 1 inside the disc, 0 at radius + DISC_TAPER
         acc[ya:yb, xa:xb] += wgt * pv
@@ -903,6 +934,22 @@ class ImageMMEngine:
         tvw = 0.0
         self.psf_solver = PSFSolver(device=device_name, tv_weight=tvw)
         self.last_run_info: dict = {}
+
+    @staticmethod
+    def _clipped(d, sat, frac: float = CLIP_FRAC, win: int = 9):
+        """PIPELINE (change 42): of a frame's flagged pixels ``sat`` (1, C, H, W) those that hold the clip level: at least ``frac`` of the
+        highest flagged value within ``win`` px, above the channel's sky.  Only they say "at least this much light".  The mask also
+        flags the pixels a clipped one was resampled into (2 px round it); one-sided, a frame can only raise those, never lower them,
+        and the restoration followed the brightest of the frames, not their mean: too bright at 4-8 px round every saturated star
+        (C 31: +50 % at 6-8 px), the sky outside pressed to its lower bound to make up for it - a smooth dark ring.  They have
+        no part in that frame's fit; the frames whose pixels there are clean measure them."""
+        import torch
+        import torch.nn.functional as F
+        ok = sat & torch.isfinite(d)
+        sky = torch.nanmedian(d[..., ::8, ::8].flatten(2), dim=2).values[..., None, None]
+        v = torch.where(ok, d - sky, torch.zeros_like(d)).clamp(min=0.0)
+        top = F.max_pool2d(v, win, stride=1, padding=win // 2)
+        return ok & (v > 0) & (v >= frac * top)
 
     def downsample(self, hr_tensor, r):
         """Operator D: Average Pooling (Paper-Faithful)."""
@@ -1126,7 +1173,7 @@ class ImageMMEngine:
     def _reference_catalog(ref: np.ndarray, store, m: int = 7, isolation: float = 6.0) -> list[tuple[float, float]]:
         """Star positions on the latent grid: findstar's stars (of the frame with the most) re-centroided on the
         frames' mean image (an iterated Gaussian-weighted centroid, sigma 3 px: robust to a ring-shaped PSF), with no
-        other star within ``isolation`` px.  Saturated stars stay in: each frame's saturation flags drop their cut-outs."""
+        other star within ``isolation`` px.  (findstar leaves saturated stars out: ``_saturated_stars``.)"""
         H, W = ref.shape
         src = max(store.stars, key=len) if len(store) else []
         yy, xx = np.mgrid[-m:m + 1, -m:m + 1]
@@ -1156,6 +1203,50 @@ class ImageMMEngine:
                 keep.append((x, y))
         return keep
 
+    def _saturated_stars(self, ref_all: np.ndarray, cover: np.ndarray, hole: np.ndarray, catalog, noise, R: int = 40):
+        """PIPELINE (change 47): {(x, y): (their light within 6 px, within ``AP_RADIUS`` px, per channel)} of the saturated stars, for the PSF's wing and shape.  findstar does not report them, so the
+        catalogue held none, and the extended PSF "joined from stars of different brightness" was joined from the faint ones: C 31's wing
+        ended at 9-13 px, below the two brightest stars' light there by a third and at 14 px by two thirds.
+
+        ``ref_all`` (C, H, W) the frames' mean over their unsaturated pixels, ``cover`` (C, H, W) the fraction of frames in it, ``hole``
+        (H, W) the pixels any frame saturated.  Each hole's centre is fitted (``_fit_point``) with the unsaturated stars' mean image, on the
+        pixels that at least 30 % of the frames measured; a hole the image does not fit (two stars, a nucleus) is left out.  The fit's
+        flux scales the star in the profiles: over its first rings outside the hole the faint stars' profile is noise in red and blue."""
+        from scipy.ndimage import find_objects, label
+        C, H, W = ref_all.shape
+        lab, n = label(hole, structure=np.ones((3, 3), int))
+        if not n:
+            return {}
+        T = np.zeros((C, 2 * R + 1, 2 * R + 1))
+        img = np.where(hole[None] | (cover < 0.5), np.nan, ref_all).astype(np.float32)
+        for c in range(C):
+            t_, n_ = self.psf_solver.extract_and_stack_stars(img[c], catalog)
+            if n_ < 5:
+                return {}
+            t = t_.detach().cpu().numpy().astype(np.float64)
+            h = min(t.shape[0] // 2, R)
+            k = t.shape[0] // 2
+            T[c, R - h:R + h + 1, R - h:R + h + 1] = t[k - h:k + h + 1, k - h:k + h + 1]
+        rT = np.hypot(*(np.mgrid[-R:R + 1, -R:R + 1]))
+        ap6, ap8 = T[:, rT <= 6.0].sum(1), T[:, rT <= AP_RADIUS].sum(1)
+        out = {}
+        for q, sl in enumerate(find_objects(lab), 1):
+            ys, xs = np.nonzero(lab[sl] == q)
+            if len(ys) < 4 or len(ys) > MAX_SAT_CORE_PX:
+                continue
+            ys, xs = ys + sl[0].start, xs + sl[1].start
+            iy, ix = int(round(ys.mean())), int(round(xs.mean()))
+            if not (R < ix < W - R - 1 and R < iy < H - R - 1):
+                continue
+            w = (slice(None), slice(iy - R, iy + R + 1), slice(ix - R, ix + R + 1))
+            rh = math.sqrt(len(ys) / math.pi)
+            other = (lab[w[1:]] > 0) & (lab[w[1:]] != q)
+            fit = self._fit_point(ref_all[w].astype(np.float64), T, (cover[w] >= 0.3) & ~other[None], noise, (0.0, 0.0), rh + 6.0)
+            if fit is not None:
+                F = np.asarray(fit[1])
+                out[(ix + fit[0][1], iy + fit[0][0])] = (F * ap6, F * ap8)
+        return out
+
     @staticmethod
     def _aperture_fluxes(img: np.ndarray, catalog, r_ap: float = 8.0, r_in: float = 12.0, r_out: float = 18.0) -> np.ndarray:
         """Aperture photometry at the catalogue positions (sky: the annulus median); NaN where a pixel is missing."""
@@ -1178,82 +1269,161 @@ class ImageMMEngine:
         return out
 
     @staticmethod
-    def _nonradial_psf(ref: np.ndarray, catalog, n: int = 81, min_snr: float = 100.0, mask_r: float = 8.0,
-                       r_max: float = 16.0, taper: float = 4.0, r_in: float = 4.0, r_full: float = 7.0):
-        """(the non-radial part of the PSF, (n, n), zero sum in every 1 px ring; stars; dipole at 5-15 px; its angle) from
-        the bright unsaturated stars of the frames' mean image ``ref`` (NaN where a frame was saturated / missing): each
-        cut-out sub-pixel centred, its background the median at 25-38 px, other stars masked (``mask_r``), normalised by
-        its 8 px aperture flux; the flux-weighted mean over the stars with aperture SNR >= ``min_snr``, then minus its ring
-        means, tapered to 0 from ``r_max`` (beyond, the mean image's light is mostly other sources).  None with < 5 stars."""
+    def _nonradial_psf(ref: np.ndarray, catalog, n: int = 81, min_snr: float = 30.0, mask_r: float = 8.0,
+                       r_max: float = 16.0, taper: float = 4.0, share: float = 0.25, fluxes: dict | None = None):
+        """(the non-radial part of the PSF as a share of its ring's light, (n, n), zero sum in every 1 px ring; stars; dipole at
+        5-15 px; its angle; the rings' mean light, from 1 px out) from the stars of the frames' mean image ``ref`` (NaN where a frame was saturated / missing).
+        Per star, on its sub-pixel centre: the sky a plane through 25-38 px, other stars masked (``mask_r``), and for every ring the
+        mean and the angular terms m = 1 .. 4 by least squares; a saturated star gives only the rings outside its hole (+ 1 px), scaled to the
+        unsaturated stars' profile there.  A ring's terms are the stars' matched-filter mean, 3-sigma clipped over the stars, no star
+        with more than ``share`` of the weight (a neighbour or a lump of nebula under one star is not the PSF).
+        None with fewer than 5 unsaturated stars."""
+        # PIPELINE (change 44): the saturated stars measure the rings outside their plateau at 10 x the signal-to-noise of the
+        # unsaturated ones, which alone gave the elongation at 7-9 px as 0.5-0.6 of the ring (C 31, S/N of the ring ~5) where the
+        # bright stars have 0.1-0.3: noise in every frame's kernel, so a dark lobe at both ends of every star's long axis
         H, W = ref.shape
         m = n // 2
-        yy, xx = np.mgrid[:n, :n] - m
-        rr = np.hypot(yy, xx)
-        rb = np.rint(rr).astype(int)
-        ann, ap = (rr >= BG_ANNULUS[0]) & (rr <= BG_ANNULUS[1]), rr <= AP_RADIUS
-        acc = np.zeros((n, n)); wsum = np.zeros((n, n)); used = 0
+        yy, xx = np.mgrid[-m:m + 1, -m:m + 1]
+        kmax = int(r_max + taper) + 1
+        M_ = 4
+        stars = []
         for (x, y) in catalog:
             ix, iy = int(round(x)), int(round(y))
-            if not (m + 3 < ix < W - m - 3 and m + 3 < iy < H - m - 3):
+            if not (m < ix < W - m - 1 and m < iy < H - m - 1):
                 continue
-            big = ref[iy - m - 2:iy + m + 3, ix - m - 2:ix + m + 3].astype(np.float32)
-            if not np.isfinite(big[m - 6:m + 11, m - 6:m + 11]).all():
-                continue                                   # (a saturated or incomplete core)
-            fin = np.isfinite(big)
-            sh = np.float32([[1, 0, x - ix], [0, 1, y - iy]])
-            cut = cv2.warpAffine(np.where(fin, big, 0).astype(np.float32), sh, (big.shape[1], big.shape[0]), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)[2:-2, 2:-2]
-            ok = cv2.warpAffine(fin.astype(np.float32), sh, (big.shape[1], big.shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)[2:-2, 2:-2] > 0.99
+            cut = ref[iy - m:iy + m + 1, ix - m:ix + m + 1].astype(np.float64)
+            dx, dy = xx - (x - ix), yy - (y - iy)
+            rr, th = np.hypot(dy, dx), np.arctan2(dy, dx)
+            ok = np.isfinite(cut)
+            hole = ~ok & (rr <= 15)
+            if hole.sum() > MAX_WING_HOLE_PX:                       # (a galaxy nucleus, not a star)
+                continue
+            r_ex = float(rr[hole].max()) + 1.0 if hole.any() else -1.0
             for (ox, oy) in catalog:
                 dx_, dy_ = ox - x, oy - y
                 if (dx_ or dy_) and abs(dx_) < m + mask_r and abs(dy_) < m + mask_r:
-                    ok &= (yy - dy_) ** 2 + (xx - dx_) ** 2 > mask_r ** 2
-            bgv = cut[ann & ok]
-            if bgv.size < 50:
+                    ok &= (dy - dy_) ** 2 + (dx - dx_) ** 2 > mask_r ** 2
+            ann = (rr >= BG_ANNULUS[0]) & (rr <= BG_ANNULUS[1]) & ok
+            if ann.sum() < 50:
                 continue
-            bg = np.median(bgv)
-            sig = 1.4826 * np.median(np.abs(bgv - bg))
-            c_ = cut - bg
-            flux = float(c_[ap].sum())
-            if flux <= 0 or flux < min_snr * sig * np.sqrt(ap.sum()):
+            v = cut[ann]
+            keep = np.ones(v.size, bool)
+            D = np.c_[np.ones(v.size), dx[ann], dy[ann]]
+            for _ in range(3):
+                pl = np.linalg.lstsq(D[keep], v[keep], rcond=None)[0]
+                res = v - D @ pl
+                sig = 1.4826 * np.median(np.abs(res[keep] - np.median(res[keep])))
+                keep = np.abs(res) < 3.0 * max(sig, 1e-30)
+            c_ = cut - (pl[0] + pl[1] * dx + pl[2] * dy)
+            ap = rr <= AP_RADIUS
+            flux = float(c_[ap & ok].sum()) if r_ex < 0 else (fluxes or {}).get((x, y), np.nan)
+            if r_ex < 0 and not flux > min_snr * sig * np.sqrt(ap.sum()):
                 continue
-            acc += np.where(ok, c_, 0.0)                   # (flux-weighted mean of the unit-flux profiles)
-            wsum += np.where(ok, flux, 0.0)
-            used += 1
-        if used < 5:
+            rb = np.rint(rr).astype(int)
+            T, S = np.full((kmax + 1, 1 + 2 * M_), np.nan), np.full(kmax + 1, np.nan)
+            for k in range(1, kmax + 1):
+                ring = rb == k
+                sel = ring & ok
+                if k <= r_ex or sel.sum() < max(6, 0.7 * ring.sum()):
+                    continue
+                t_ = th[sel]
+                # (the ring is 1 px wide on a steep profile: the light's fall with radius is a term of the fit, not scatter)
+                J = min(M_, max(2, int(sel.sum()) // 6))            # (an inner ring of 8 px has no m = 3, 4)
+                B = np.stack([np.ones(t_.size)] + [f(j * t_) for j in range(1, J + 1) for f in (np.cos, np.sin)] + [rr[sel] - k], 1)
+                T[k] = 0.0
+                T[k, :1 + 2 * J] = np.linalg.lstsq(B, c_[sel], rcond=None)[0][:1 + 2 * J]
+                S[k] = sig * math.sqrt(2.0 / sel.sum())             # (sky noise of one angular term)
+            stars.append([flux, T, S, r_ex])
+        uns = [q for q in stars if q[3] < 0]
+        if len(uns) < 5:
             return None
-        A = np.where(wsum > 0, acc / np.maximum(wsum, 1e-30), 0.0)
-        th = np.arctan2(yy, xx)
-        # only the low angular orders (m = 1, 2) of each ring, smoothed in radius: the optics' lopsided lobe.  The full
-        # residual of 30-40 stars also held their faint neighbours and noise, and every lump of it came back inverted
-        # round every bright star (dark blobs on one side, M 31 2026-10-22)
-        kmax = int(r_max + taper) + 1
-        coef = np.zeros((kmax + 1, 4))
+
+        def ring_mean(items, k, j):
+            f = np.array([q[0] for q in items]); t = np.array([q[1][k, j] for q in items]); s_ = np.array([q[2][k] for q in items])
+            ok_ = np.isfinite(t) & np.isfinite(s_) & (s_ > 0) & np.isfinite(f)
+            if ok_.sum() < 3:
+                return np.nan, np.nan
+            v, e = t[ok_] / f[ok_], s_[ok_] / f[ok_]
+            w = 1.0 / e ** 2
+            for _ in range(20):                                     # (no star above ``share`` of the weight)
+                w = np.minimum(w, max(share, 1.0 / len(w)) * w.sum())
+            o_ = np.argsort(v)
+            med = float(np.interp(0.5 * w.sum(), np.cumsum(w[o_]) - 0.5 * w[o_], v[o_]))
+            d = np.abs(v - med)
+            o2 = np.argsort(d)
+            sc = 1.4826 * float(np.interp(0.5 * w.sum(), np.cumsum(w[o2]) - 0.5 * w[o2], d[o2]))
+            in_ = d <= 3.0 * np.hypot(sc, e)
+            w = w * in_
+            val = float((w * v).sum() / w.sum())
+            err = math.sqrt(float((w ** 2 * np.maximum(e ** 2, (v - val) ** 2)).sum())) / w.sum()
+            return val, err
+
+        P = np.array([ring_mean(uns, k, 0)[0] if k else np.nan for k in range(kmax + 1)])
+        for q in stars:                                             # a saturated star's flux: its first rings against the profile
+            if q[3] >= 0 and not np.isfinite(q[0]):
+                ks = [k for k in range(1, kmax + 1) if np.isfinite(q[1][k, 0]) and np.isfinite(P[k]) and P[k] > 0][:5]
+                if len(ks) >= 3 and ks[0] <= 10:
+                    q[0] = float(np.sum(q[1][ks, 0] * P[ks] / q[2][ks] ** 2) / np.sum(P[ks] ** 2 / q[2][ks] ** 2))
+        use = [q for q in stars if np.isfinite(q[0]) and q[0] > 0]
+        for _ in range(30):                                         # (their fluxes and the profile together: ``_radial_wing_profile``, change 50)
+            pe = [ring_mean(use, k, 0) if k else (np.nan, np.nan) for k in range(kmax + 1)]
+            P, E = np.array([v[0] for v in pe]), np.array([v[1] for v in pe])
+            moved = 0.0
+            for q in use:
+                if q[3] < 0:
+                    continue
+                p_, e_ = q[1][:, 0] / q[0], q[2] / q[0]
+                k = np.flatnonzero(np.isfinite(p_) & np.isfinite(e_) & np.isfinite(P) & np.isfinite(E) & (P > 5.0 * E))
+                if len(k) >= 3:
+                    w_ = 1.0 / (e_[k] ** 2 + (0.05 * P[k]) ** 2)
+                    a = float((w_ * p_[k] * P[k]).sum() / (w_ * P[k] ** 2).sum())
+                    if a > 0:
+                        q[0] *= a
+                        moved = max(moved, abs(a - 1.0))
+            if moved < 1e-3:
+                break
+        rel, wt = np.zeros((kmax + 1, 2 * M_)), np.zeros(kmax + 1)
+        M0 = np.zeros(kmax + 1)
         for k in range(1, kmax + 1):
-            sel = rb == k
-            if sel.sum() < 6:
-                continue
-            t_, v_ = th[sel], A[sel] - A[sel].mean()
-            B = np.c_[np.cos(t_), np.sin(t_), np.cos(2 * t_), np.sin(2 * t_)]
-            coef[k] = np.linalg.lstsq(B, v_, rcond=None)[0]
+            m0, _ = ring_mean(use, k, 0)
+            q = [ring_mean(use, k, j) for j in range(1, 2 * M_ + 1)]
+            se = float(np.median([v[1] for v in q]))
+            if not (np.isfinite(m0) and np.isfinite(se)) or m0 <= 5.0 * se:     # the ring's light is not measured well enough to have a shape
+                break
+            rel[k], wt[k], M0[k] = np.array([v[0] for v in q]) / m0, (m0 / max(se, 1e-30)) ** 2, m0
+            # (m = 3, 4 - a comatic star's one-sided fan is not a dipole and an ellipse - by what of them is above their error)
+            for j in range(3, M_ + 1):
+                a2, e2 = q[2 * j - 2][0] ** 2 + q[2 * j - 1][0] ** 2, q[2 * j - 2][1] ** 2 + q[2 * j - 1][1] ** 2
+                rel[k, 2 * j - 2:2 * j] *= max(0.0, 1.0 - 4.0 * e2 / max(a2, 1e-60))
+        if not wt.any():
+            return None
         from scipy.ndimage import gaussian_filter1d
-        coef = gaussian_filter1d(coef, 1.5, axis=0, mode="nearest")
-        coef[0] = 0.0
-        rr_c = np.clip(rr, 0, kmax)
-        ci = np.stack([np.interp(rr_c.ravel(), np.arange(kmax + 1), coef[:, j]).reshape(rr.shape) for j in range(4)])
-        N_ = ci[0] * np.cos(th) + ci[1] * np.sin(th) + ci[2] * np.cos(2 * th) + ci[3] * np.sin(2 * th)
-        w = np.clip((r_max + taper - rr) / taper, 0.0, 1.0)
-        # (inside r_in the frame's own kernel is measured at high SNR, its asymmetry included: the static part only fills
-        # the wings the frame's stack made radial - added in the core too it overcorrected, a dark arc on the far side)
-        wi = np.clip((rr - r_in) / (r_full - r_in), 0.0, 1.0)
-        N_ = N_ * (0.5 - 0.5 * np.cos(np.pi * w)) * (0.5 - 0.5 * np.cos(np.pi * wi)) * (rr <= r_max + taper)
-        a5 = (rr >= 5) & (rr <= 15)
-        zz = (A[a5] * np.exp(1j * th[a5])).sum()
-        dip = abs(zz) / max(np.abs(A[a5]).sum(), 1e-30)
-        return N_, used, dip, float(np.degrees(np.angle(zz)))
+        last = int(np.flatnonzero(wt).max())
+        # as a share of the ring's own light (change 43), and smoothed as one: absolute terms smoothed over 1.5 px on a profile that
+        # falls 2.5 x per px carried the bright inner rings' shape outward.  (weights capped: the core's rings are measured 1000 x
+        # better and would be the only ones left in the smoothing)
+        wt = np.minimum(wt, 400.0)
+        nv, dv = gaussian_filter1d(rel * wt[:, None], 0.7, axis=0, mode="nearest"), gaussian_filter1d(wt, 0.7, mode="nearest")
+        rel = np.where(dv[:, None] > 0, nv / np.maximum(dv, 1e-30)[:, None], 0.0)
+        rel[last + 1:] = rel[last]
+        rel[0] = 0.0
+        rr, th = np.hypot(yy, xx), np.arctan2(yy, xx)
+        ci = np.stack([np.interp(np.clip(rr, 0, kmax).ravel(), np.arange(kmax + 1), rel[:, j]).reshape(rr.shape) for j in range(2 * M_)])
+        N_ = sum(ci[2 * j - 2] * np.cos(j * th) + ci[2 * j - 1] * np.sin(j * th) for j in range(1, M_ + 1))
+        w = np.clip((min(float(r_max), float(last)) + taper - rr) / taper, 0.0, 1.0)
+        N_ = N_ * (0.5 - 0.5 * np.cos(np.pi * w))
+        # (change 50: no light below 0 on a lopsided star's dark side, and the ring's light unchanged by that - clipped only, Sh2-171's 7-8 px
+        # rings held 1.5-1.8 x the light its stars have there: an arc above every restored star)
+        N_ = np.maximum(1.0 + N_, 0.0)
+        N_ = N_ / np.maximum(ImageMMEngine._ring_mean(N_), 1e-6) - 1.0
+        lr = np.arange(5, min(last, 15) + 1)
+        z1 = ((rel[lr, 0] + 1j * rel[lr, 1]) * M0[lr] * lr).sum() / max((M0[lr] * lr).sum(), 1e-30) / 2.0 if lr.size else 0.0
+        return N_, len(use), float(abs(z1)), float(np.degrees(np.angle(z1))), M0[:last + 1]
 
     @staticmethod
     def _radial_wing_profile(ref: np.ndarray, catalog, R: int = 40, sky_w: int = 4, min_snr: float = 5.0, mask_r: float = 6.0,
-                             bloom: int = 0, r_norm: int = 8, fit_w: int = 5, flat: float = 0.005):
+                             bloom: int = 0, r_norm: int = 8, fit_w: int = 5, flat: float = 0.005, wing_snr: float = 3.0,
+                             ap_r: float = 6.0, fluxes: dict | None = None, share: float = 0.25):
         """(the PSF's mean light per pixel at radius r = 0..R, 1 at ``r_norm``; stars) from the frames' mean image ``ref``
         (NaN where a frame was saturated / missing): an extended PSF joined from stars of different brightness (Infante-
         Sainz, Trujillo & Roman 2020, MNRAS 491, 5317).  Per star (other catalogue stars masked) the median of each 1 px
@@ -1273,7 +1443,7 @@ class ImageMMEngine:
         skym = (rb >= R - sky_w) & (rb <= R)
         sky2 = (rb >= Rx - sky_w) & (rb <= Rx)
         ring_n = np.bincount(rb.ravel(), minlength=Rx + 1)[:R + 1]
-        uns, sats = [], []
+        uns, sats, uns_sat = [], [], []
         for (x, y) in catalog:
             ix, iy = int(round(x)), int(round(y))
             if not (Rx < ix < W - Rx - 1 and Rx < iy < H - Rx - 1):
@@ -1308,16 +1478,31 @@ class ImageMMEngine:
                     p[k] = np.median(v) - sky
                     se[k] = 1.2533 * sd / np.sqrt(v.size)
             if r_ex < 0:
-                if not np.isfinite(p[r_norm]) or p[r_norm] <= min_snr * se[r_norm] or abs(om[0]) > max(tol, flat * p[r_norm]):
+                # PIPELINE (change 41): normalised by the star's flux within ``ap_r`` px, not by its ring at ``r_norm``, and taken in by that
+                # flux's signal-to-noise: a faint star passes a cut on the 8 px ring when noise, a neighbour or nebula lifts it, and
+                # is then divided by too much there - 5 stars on Sh2-171 put 8 % of the kernel's light at 6-11 px where the stars
+                # hold 5 % (2026-12-24).  A sky that
+                # differs between the two outer rings is an error of the star's own profile
+                a_ = (rr <= ap_r) & np.isfinite(w)
+                F = float((w[a_] - sky).mean()) * int((rr <= ap_r).sum()) if a_.any() else 0.0
+                if F <= min_snr * 4.0 * sd * math.sqrt(float((rr <= ap_r).sum())) or not np.isfinite(p[r_norm]) or \
+                        abs(om[0]) > max(tol, flat * abs(p[r_norm])):
                     continue
-                uns.append((p / p[r_norm], se / p[r_norm]))
+                uns.append((p / F, np.sqrt(se ** 2 + om[0] ** 2) / F))
             else:
+                f_ = (fluxes or {}).get((x, y))                          # (change 47: its light within ``ap_r`` px, fitted)
+                if f_ is not None:
+                    if f_ > 0 and np.isfinite(p[r_norm + 2]) and abs(om[0]) <= max(tol, flat * abs(p[r_norm + 2])):
+                        uns_sat.append((p / f_, np.sqrt(se ** 2 + om[0] ** 2) / f_))
+                    continue
                 sats.append((p, se, r_ex, om, tol))
 
         def wmean(items):
             # the inverse-variance WEIGHTED MEDIAN per ring: far out one or two bright stars carry most of the weight, and a
             # weighted mean followed whichever of them had a neighbour or a sky lump (bumps of 1.5-2 x at 14-24 px)
+            # with its standard error: from the stars' sky noise, or from their scatter where that is larger
             out = np.full(R + 1, np.nan)
+            err = np.full(R + 1, np.nan)
             for k in range(R + 1):
                 v = np.array([q[k] for q, _ in items])
                 s_ = np.array([e[k] for _, e in items])
@@ -1325,14 +1510,42 @@ class ImageMMEngine:
                 if ok.sum() < 3:
                     continue
                 o_ = np.argsort(v[ok])
-                vv, wt = v[ok][o_], (1.0 / s_[ok] ** 2)[o_]
+                vv, ev = v[ok][o_], s_[ok][o_]
+                wt = 1.0 / ev ** 2
+                # (change 47: no star with more than ``share`` of the weight - C 31's brightest star outweighed all others beyond 18 px, and
+                # the nebula under it became a wing of 7 % of the 8 px ring out to 30 px: a wide dark ring round it)
+                for _ in range(20):
+                    wt = np.minimum(wt, max(share, 1.0 / len(wt)) * wt.sum())
                 cw = np.cumsum(wt) - 0.5 * wt
                 out[k] = float(np.interp(0.5 * wt.sum(), cw, vv))
-            return out
+                dev = np.abs(vv - out[k])
+                o2 = np.argsort(dev)
+                mad = float(np.interp(0.5 * wt.sum(), np.cumsum(wt[o2]) - 0.5 * wt[o2], dev[o2]))
+                n_eff = wt.sum() ** 2 / (wt ** 2).sum()
+                err[k] = 1.2533 * max(float(np.sqrt((wt ** 2 * ev ** 2).sum()) / wt.sum()), 1.4826 * mad / np.sqrt(n_eff))
+            return out, err
 
         if len(uns) < 5:
             return None
-        P = wmean(uns)
+        # (change 50) the saturated stars' fluxes and the profile together, over every ring they share (alternating least squares; the
+        # unsaturated stars hold the scale).  A star enters the profile at the first ring outside its hole: with its flux from the point
+        # fit alone (Sh2-171: a mean image of 3 stars) the profile stepped up there, 1.4-1.8 x at 7 px against 5 px
+        for _ in range(30 if uns_sat else 0):
+            P, E = wmean(uns + uns_sat)
+            moved = 0.0
+            for i_, (p, se) in enumerate(uns_sat):
+                k = np.flatnonzero(np.isfinite(p) & np.isfinite(P) & np.isfinite(E) & (P > 5.0 * E) & (np.arange(R + 1) <= 2 * r_norm))
+                if len(k) < 3:
+                    continue
+                w_ = 1.0 / (se[k] ** 2 + (0.05 * P[k]) ** 2)
+                a = float((w_ * p[k] * P[k]).sum() / (w_ * P[k] ** 2).sum())
+                if a > 0:
+                    uns_sat[i_] = (p / a, se / a)
+                    moved = max(moved, abs(a - 1.0))
+            if moved < 1e-3:
+                break
+        uns = uns + uns_sat
+        P, E = wmean(uns)
         joined = []
         for _ in range(3):
             joined = []
@@ -1344,16 +1557,48 @@ class ImageMMEngine:
                 if a <= 0 or abs(om[0]) > max(tol, flat * a):            # (the flat-sky test on the scaled star)
                     continue
                 joined.append((p / a, se / a))
-            P = wmean(uns + joined)
+            P, E = wmean(uns + joined)
+        # PIPELINE (change 40): the rings are used as far as the stars show the wing (a power law goes on from there): to the first radius beyond ``r_norm`` where three rings
+        # together are below ``wing_snr`` standard errors.  The rings are clipped at 0 below, so noise (or the nebula under a handful of
+        # stars) read as light all the way out: 5 stars on Sh2-171 gave a "wing" of 3-14 % of the 8 px ring out to 70 px and kernels
+        # with a second-moment width of 40 px for stars of 2.6 px (2026-12-24)
+        end = R - sky_w
+        for k in range(r_norm + 1, R - sky_w):
+            q = slice(k - 1, k + 2)
+            if not (np.isfinite(P[q]).all() and np.isfinite(E[q]).all() and P[q].sum() > wing_snr * E[q].sum()):
+                end = k
+                break
         P = np.where(np.isfinite(P), np.maximum(P, 0.0), 0.0)
-        P = P / max(P[r_norm], 1e-30)
+        if P[r_norm] <= 0.0:
+            return None
+        P0 = float(P[r_norm])
+        P = P / P0
         # beyond r_norm smoothed in log over 1.5 px (the wing is smooth; what is left is the stars' noise); the rings inside
         # are the smoothing's left edge only - smoothed with them, the normalising ring lost 25 % and every wing was 1.3 x
         from scipy.ndimage import gaussian_filter1d
         lo = max(0, r_norm - 4)
         sm = np.exp(gaussian_filter1d(np.log(np.maximum(P[lo:R - sky_w], 1e-6)), 1.5, mode="nearest"))
         P[r_norm + 1:R - sky_w] = sm[r_norm + 1 - lo:]
-        P[R - sky_w:] = 0.0                                             # (the sky ring itself)
+        if end < R - sky_w:                                             # (faded out: a step in the kernel is a ring round every star)
+            # (change 48) beyond it the wing goes on as the power law it is (Moffat 1969; King 1971; Racine 1996, PASP 108, 699), on the slope
+            # of its own measured rings less that slope's standard error, never flatter than the aureole's r^-2: faded out over the last
+            # measured rings instead, C 31's kernels held a tenth of the light its stars have at 12 px, and cut off just beyond them the
+            # rest of the wing stood round the brightest star as a ring of light.  Under 4 measured rings there is no slope: a fade over 4 px
+            q = np.arange(r_norm, end)
+            n_q = len(q)
+            if n_q >= 4:
+                lx, ly, lw = np.log(q), np.log(np.maximum(P[q], 1e-9)), np.maximum(P[q], 1e-9) / np.maximum(E[q] / P0, 1e-9)
+                x0 = float((lw ** 2 * lx).sum() / (lw ** 2).sum())
+                sxx = float((lw ** 2 * (lx - x0) ** 2).sum())
+                sl = min(float((lw ** 2 * (lx - x0) * ly).sum()) / sxx - 1.0 / math.sqrt(sxx), -2.0)
+                k_ = np.arange(end, R - sky_w)
+                P[k_] = P[end - 1] * (k_ / float(end - 1)) ** sl * np.clip((R - sky_w - k_) / 8.0, 0.0, 1.0)
+                end = R - sky_w
+            else:
+                k_ = np.arange(end, min(end + 4, R - sky_w))
+                P[k_] = P[end - 1] * np.exp(-0.5 * (k_ - end + 1)) * (0.5 + 0.5 * np.cos(np.pi * (k_ - end + 1) / 5.0))
+                end = int(min(end + 4, R - sky_w))
+        P[end:] = 0.0                                                   # (no light measured there, or the sky ring itself)
         return P, len(uns) + len(joined)
 
     @staticmethod
@@ -1653,14 +1898,31 @@ class ImageMMEngine:
         return torch.from_numpy(out.astype(np.float32)).to(t.device)
 
     @staticmethod
-    def _add_nonradial(t, N_: np.ndarray):
-        """The frame's stacked PSF ``t`` (torch (k, k)) plus the static non-radial part ``N_`` (same size), clipped at 0,
-        unit sum."""
+    def _add_nonradial(t, N_: np.ndarray, r_in: float = 2.5, r_full: float = 5.0):
+        """The frame's stacked PSF ``t`` (torch (k, k)) with the static non-radial part ``N_`` (same size, a share of each ring's
+        light) in place of its own from ``r_in`` to ``r_full`` px outward (raised cosine; change 43), clipped at 0, unit sum.  Inside
+        ``r_in`` the frame's own kernel is measured at high signal-to-noise, its asymmetry included.  (To 7 px until change 50: a frame's
+        stack has too few stars out there and its wing is made radial - Sh2-171's kernels had a dipole of 0.73 at 5 px, every star 1.0:
+        an arc above every restored star.)"""
         import torch
         tn = t.detach().cpu().numpy().astype(np.float64)
         if tn.shape != N_.shape:
             return t
-        out = np.maximum(tn + N_, 0.0)
+        c = tn.shape[0] // 2
+        yy, xx = np.mgrid[:tn.shape[0], :tn.shape[1]] - c
+        rr = np.hypot(yy, xx)
+        th = np.arctan2(yy, xx)
+        rb = np.rint(rr).astype(int)
+        own = np.zeros_like(tn)                                     # the frame's own m = 1 .. 4 terms where the static part comes in
+        for k in range(max(1, int(r_in)), int(r_full) + 3):
+            sel = rb == k
+            t_ = th[sel]
+            B = np.stack([np.ones(t_.size)] + [f(j * t_) for j in range(1, 5) for f in (np.cos, np.sin)], 1)
+            own[sel] = B[:, 1:] @ np.linalg.lstsq(B, tn[sel], rcond=None)[0][1:]
+        u = np.clip((rr - r_in) / (r_full - r_in), 0.0, 1.0)
+        u = 0.5 - 0.5 * np.cos(np.pi * u)
+        base = tn - own
+        out = np.maximum(tn - u * own + u * base * N_, 0.0)
         out /= out.sum()
         return torch.from_numpy(out.astype(np.float32)).to(t.device)
 
@@ -2238,12 +2500,288 @@ class ImageMMEngine:
                      "amplitudes": amps_report}
 
     @staticmethod
+    def _ring_mean(K: np.ndarray, centre=(0.0, 0.0)) -> np.ndarray:
+        """``K`` (n, n) with every pixel its 1 px ring's mean round ``centre`` (dy, dx from the middle): the light a kernel's error is a
+        share of.  (A lopsided kernel is ~0 on one side: an error relative to the pixel's own light is ~0 there as well.)"""
+        n = K.shape[-1]
+        yy, xx = np.mgrid[:n, :n] - n // 2
+        rr = np.hypot(yy - centre[0], xx - centre[1])
+        rb = np.rint(rr).astype(int)
+        cnt = np.maximum(np.bincount(rb.ravel()), 1)
+        return np.interp(rr.ravel(), np.arange(len(cnt)), np.bincount(rb.ravel(), weights=K.ravel()) / cnt).reshape(K.shape)
+
+    @staticmethod
+    def _fit_point(data, K, use, noise, start, r_fit: float, rel_err: float = 0.03, gate: float = 0.3, others=None):
+        """PIPELINE (change 45): a saturated star as the point source it is, by maximum likelihood on the pixels that hold data.
+
+        ``data`` (C, n, n) the frames' mean round the star, ``K`` (C, n, n) the star image of unit flux (mean kernel * g_sigma) on the
+        window's centre, ``use`` (C, n, n) bool the pixels measured in (nearly) all frames, ``noise`` the mean's pixel noise per channel,
+        ``start`` (dy, dx).  One position for the channels and per channel a flux and a sky plane (linear, solved for every position);
+        pixels weighted by their noise and ``rel_err`` of the light there (the kernel's own error; of the neighbours' light taken off before too,
+        ``others`` (C, n, n)), 5-sigma clipped.
+        ((dy, dx), [flux per channel], median relative misfit of the rings, [the kernel's error by radius, per channel],
+        [the star's light by radius, per channel], [the sky plane (level, slope x, slope y), per channel]) or None where a point does not describe the data to ``gate``."""
+        from scipy.ndimage import shift as _shift
+        from scipy.optimize import minimize
+        C, n = data.shape[0], data.shape[-1]
+        c0 = n // 2
+        h = min(c0, int(math.ceil(r_fit + max(abs(start[0]), abs(start[1])))) + 4)
+        sl = (slice(None), slice(c0 - h, c0 + h + 1), slice(c0 - h, c0 + h + 1))
+        D, Kw, U = data[sl], K[sl], use[sl]
+        yy, xx = np.mgrid[-h:h + 1, -h:h + 1].astype(np.float64)
+        U = U & (np.hypot(yy - start[0], xx - start[1]) <= r_fit) & np.isfinite(D)
+        chans = [c for c in range(C) if U[c].sum() >= 40]
+        if len(chans) < C:
+            return None
+        keep = U.copy()
+        O = np.zeros_like(D) if others is None or np.ndim(others) == 0 else np.clip(others[sl], 0, None)
+        wts = [1.0 / (noise[c] ** 2 + (rel_err * np.clip(np.nan_to_num(D[c]) - np.nanmedian(D[c]), 0, None)) ** 2 + (rel_err * O[c]) ** 2) for c in range(C)]
+
+        def solve(p):
+            q, sol, mod = 0.0, [], []
+            for c in chans:
+                T = _shift(Kw[c], (p[0], p[1]), order=3, mode="constant")
+                k = keep[c]
+                A = np.c_[T[k], np.ones(k.sum()), xx[k], yy[k]]
+                w = np.sqrt(wts[c][k])
+                co = np.linalg.lstsq(A * w[:, None], D[c][k] * w, rcond=None)[0]
+                q += float(((D[c][k] - A @ co) ** 2 * wts[c][k]).sum())
+                sol.append(co)
+                mod.append(T * co[0])
+            return q, sol, mod
+
+        p = np.array(start, float)
+        for _ in range(3):
+            g = [(solve(p + (a, b))[0], a, b) for a in (-1.0, 0.0, 1.0) for b in (-1.0, 0.0, 1.0)]
+            p = p + min(g)[1:]
+            p = minimize(lambda v: solve(v)[0], p, method="Nelder-Mead", options={"xatol": 0.01, "fatol": 1e-3, "maxiter": 60}).x
+            _, sol, mod = solve(p)
+            for j, c in enumerate(chans):
+                z = (D[c] - mod[j] - (sol[j][1] + sol[j][2] * xx + sol[j][3] * yy)) * np.sqrt(wts[c])
+                kp = U[c] & (np.abs(z) < 5.0)
+                if kp.sum() >= 40:
+                    keep[c] = kp
+        mis, err, light = [], [], []
+        for j, c in enumerate(chans):
+            if sol[j][0] <= 0:
+                return None
+            ring = ImageMMEngine._ring_mean(mod[j], p)
+            b = U[c] & (ring > 10.0 * noise[c])
+            if b.sum() < 20:
+                return None
+            res = D[c] - mod[j] - (sol[j][1] + sol[j][2] * xx + sol[j][3] * yy)
+            # (over the rings: the pixels' own noise, and the odd angular terms of the kernel's error, are not a misfit of the flux)
+            rk = np.rint(np.hypot(yy - p[0], xx - p[1])).astype(int)
+            # (the kernel's error at this star, ring by ring: the level 68 % of the ring's pixels are within, less the noise.  Not the rms:
+            # a companion star on the ring covers a small part of it and must not raise it.  Inside the measured rings: the same share
+            # of the light as on the innermost one)
+            ks = [k for k in range(1, int(r_fit) + 1) if (U[c] & (rk == k)).sum() >= max(6, 0.5 * (rk == k).sum())]
+            # Only what is above the sky's own level round the star (the outer rings', + 3 standard errors): a tolerance of noise size
+            # out to 40 px froze the sky into a smooth disc
+            if len(ks) < 2:
+                return None
+            q68 = np.array([float(np.quantile(np.abs(res[U[c] & (rk == k)]), 0.68)) for k in ks])
+            nk = np.array([int((U[c] & (rk == k)).sum()) for k in ks])
+            fl = max(float(np.median(q68[-8:])), noise[c])
+            lv = np.where(q68 > fl * (1.0 + 3.0 * 0.85 / np.sqrt(nk)), np.sqrt(np.maximum(q68 ** 2 - fl ** 2, 0.0)), 0.0)
+            gone = np.flatnonzero((lv[:-1] == 0) & (lv[1:] == 0)) if len(lv) > 1 else np.array([], int)
+            if len(gone):                                           # (outward of the first two rings without an error: none)
+                lv[gone[0]:] = 0.0
+            # (a centre between four pixels has no pixel in ring 0)
+            pr = np.array([float(ring[rk == k].mean()) if (rk == k).any() else float(ring.max()) for k in range(int(r_fit) + 1)])
+            # (as a share of the light it is a smooth function of the radius: ring by ring it went 0, 6, 7, 5, 0, 4 sigma, and the star's own
+            # image drew those steps as fine rings on M 42's nebula)
+            sh = np.interp(np.arange(len(pr)), ks, (lv / np.maximum(pr[ks], 1e-30)) ** 2)
+            err.append(np.sqrt(ImageMMEngine._smooth1(sh, 1.5)) * pr)
+            light.append(pr)
+            mis.append(float(np.median([abs(np.median(res[b & (rk == k)]) / np.median(ring[b & (rk == k)])) for k in np.unique(rk[b])])))
+        if max(mis) > gate:
+            return None
+        return (float(p[0]), float(p[1])), [float(v[0]) for v in sol], max(mis), err, light, [[float(a) for a in v[1:4]] for v in sol]
+
+    @staticmethod
+    def _smooth1(v, s: float):
+        from scipy.ndimage import gaussian_filter1d
+        return gaussian_filter1d(np.asarray(v, float), s, mode="nearest")
+
+    @staticmethod
+    def _fit_local(data, K, use, noise, start, r_max: float, others=None):
+        """``_fit_point`` with its sky plane next to the star: out to 8 px beyond the radius where a tenth of the star's light is under the sky's
+        noise (at least 8 px, at most ``r_max``).  On a nebula a plane over 40 px is not the background at the star."""
+        fit = ImageMMEngine._fit_point(data, K, use, noise, start, r_max, others=others)
+        if fit is None:
+            return None
+        r_e = 8
+        for c, pr in enumerate(fit[4]):
+            far = np.flatnonzero(np.asarray(pr) * 0.1 > noise[c])
+            r_e = max(r_e, int(far[-1]) + 1 if len(far) else 0)
+        if r_e + 8 <= r_max - 3:
+            near = ImageMMEngine._fit_point(data, K, use, noise, fit[0], float(r_e + 8), others=others)
+            fit = near if near is not None else fit
+        return fit
+
+    @staticmethod
+    def _is_point(data, K, use, noise, start, r_hole: float, misfit: float = 0.12, left: float = 0.16) -> bool:
+        """Whether a clipped patch is a star by its rings from the plateau's edge (``r_hole``) to 8 px beyond: the star image and a plane fitted there
+        leave less than ``left`` of the light in every channel, the rings under ``misfit``.  Measured 2026-12-24: stars, on a nebula or in a halo
+        too, 0.04 and 0.09-0.13; M 31's nucleus with plateaus of 3-10 px 0.26-2.7 and 0.24-0.60."""
+        from scipy.ndimage import shift as _shift
+        fit = ImageMMEngine._fit_point(data, K, use, noise, start, float(r_hole) + 8.0)
+        if fit is None or fit[2] > misfit:
+            return False
+        h = data.shape[-1] // 2
+        yy, xx = np.mgrid[-h:h + 1, -h:h + 1].astype(np.float64)
+        near = np.hypot(yy - fit[0][0], xx - fit[0][1]) <= r_hole + 8.0
+        for c in range(data.shape[0]):
+            T = fit[1][c] * _shift(K[c], fit[0], order=3, mode="constant")
+            m = near & use[c] & (T > 10.0 * noise[c])
+            d = data[c][m] - (fit[5][c][0] + fit[5][c][1] * xx + fit[5][c][2] * yy)[m]
+            if m.sum() < 20 or np.abs(d - T[m]).sum() > left * np.abs(d).sum():
+                return False
+        return True
+
+    @staticmethod
+    def _kernel_error(fits, noise, n: int = 64):
+        """(C, n): the kernel's error at each radius as a share of the star's light there, the flux-weighted median over the fitted stars (the
+        brightest tell it best: noise and nebula are the smallest share of theirs), of those with a tenth of their light there over the sky's noise.
+        Smoothed over 1.5 px; where fewer than three have that much, the last three measured shares go on (30 % was assumed there: a star on
+        M 42's nebula then took the nebula at 14-20 px for its own, a flat disc with a hard edge).  None with fewer than three stars."""
+        fits = [f for f in fits if f is not None]
+        if len(fits) < 3:
+            return None
+        C = len(fits[0][3])
+        out = np.zeros((C, n))
+        for c in range(C):
+            m = 0
+            for k in range(n):
+                v = [(f[3][c][k] / f[4][c][k], max(f[1][c], 0.0)) for f in fits if k < len(f[3][c]) and 0.1 * f[4][c][k] > noise[c]]
+                if len(v) < 3:
+                    break
+                v.sort()
+                w = np.cumsum([q[1] for q in v])
+                out[c, k] = v[int(np.searchsorted(w, 0.5 * w[-1]))][0]
+                m = k + 1
+            if m == 0:
+                return None
+            out[c, m:] = float(np.sqrt(np.mean(out[c, max(0, m - 3):m] ** 2)))
+            out[c] = np.sqrt(ImageMMEngine._smooth1(out[c] ** 2, 1.5))
+        return out
+
+    @staticmethod
+    def _blended_stars(xp, lp, vfp, keff, noise, n: int, R: int, hw: float, r_fit: float = 25.0, passes: int = 3) -> dict:
+        """{label: {other label: ([flux per channel], y, x)}} of the stars (labels of ``lp``, padded by ``R``) with others inside their fit's
+        radius, fitted together: each one's fit (``_fit_point``) on the image less the others', ``passes`` times (DAOPHOT's idea, Stetson 1987).
+        One after the other, the first took a part of the second's light and left a dark ring round it (a pair 7 px apart, C 34); with only the
+        stars within 5 half-widths (``hw``) together, a clipped star 11 px from a brighter one kept 57 % of its light (synthetic pair)."""
+        from scipy.ndimage import center_of_mass, shift as _shift
+        from scipy.spatial import cKDTree
+        if n < 2:
+            return {}
+        cen = np.array(center_of_mass(np.ones_like(lp, np.uint8), np.where(lp > 0, lp, 0), range(1, n + 1)), float).reshape(-1, 2)
+        cen[~np.isfinite(cen).all(1)] = -1e6
+        near = [[j for j in v if j != i] if cen[i, 0] > 0 else [] for i, v in enumerate(cKDTree(cen).query_ball_point(cen, max(r_fit, 5.0 * hw)))]
+        size = np.bincount(np.where(lp > 0, lp, 0).ravel(), minlength=n + 1)[1:]
+        todo = sorted((i for i in range(n) if near[i] and 0 < size[i] <= MAX_SAT_CORE_PX), key=lambda i: (-size[i], i))     # (the largest plateau first)
+        fit = {}
+
+        def window(j):
+            iy, ix = int(round(cen[j, 0])), int(round(cen[j, 1]))
+            return iy, ix, (slice(None), slice(iy - R, iy + R + 1), slice(ix - R, ix + R + 1))
+
+        for i_pass in range(passes):
+            for j in todo:
+                iy, ix, sl = window(j)
+                D = xp[sl]
+                if D.shape[1:] != (2 * R + 1, 2 * R + 1):
+                    continue
+                O = np.zeros_like(D)
+                for k in near[j]:
+                    if k in fit:
+                        f, y, x = fit[k]
+                        O += np.stack([f[c] * _shift(keff[c], (y - iy, x - ix), order=1 if i_pass == 0 else 3, mode="constant") for c in range(len(f))])
+                y0, x0 = fit[j][1:] if j in fit else cen[j]
+                got = ImageMMEngine._fit_point(D - O, keff, (vfp[sl] >= 0.95) & np.isfinite(D), [float(v) for v in noise], (y0 - iy, x0 - ix), r_fit,
+                                               gate=0.5, others=O)
+                if got is not None and math.hypot(iy + got[0][0] - cen[j, 0], ix + got[0][1] - cen[j, 1]) < max(hw, 1.0):
+                    fit[j] = (got[1], iy + got[0][0], ix + got[0][1])
+        return {j + 1: {k + 1: fit[k] for k in near[j] if k in fit} for j in todo if any(k in fit for k in near[j])}
+
+    @staticmethod
+    def _bright_stars(x: np.ndarray, kmean: np.ndarray, noise, sigma: float, snr: float = 40.0, like: float = 0.85):
+        """[(x, y)], brightest first: the local maxima of ``x`` (C, H, W) over ``snr`` sigma in a channel that look like the star image (the mean
+        kernel * g_sigma; correlation coefficient >= ``like`` out to 1.6 of its half-widths)."""
+        C = x.shape[0]
+        z = np.stack([(x[c] - np.median(x[c][::7, ::7])) / max(float(noise[c]), 1e-30) for c in range(C)])
+        out = np.zeros(x.shape[1:], np.float32)
+        for c in range(C):
+            K = cv2.GaussianBlur(kmean[c if kmean.shape[0] > 1 else 0].astype(np.float32), (0, 0), sigma)
+            c0 = K.shape[-1] // 2
+            h = min(c0, int(math.ceil(1.6 * max(1.5, float(np.sqrt((K > 0.5 * K.max()).sum() / np.pi))))))
+            T = K[c0 - h:c0 + h + 1, c0 - h:c0 + h + 1]
+            cc = np.full(x.shape[1:], -1.0, np.float32)
+            cc[h:-h, h:-h] = cv2.matchTemplate(z[c].astype(np.float32), T / T.max(), cv2.TM_CCOEFF_NORMED)
+            sm = cv2.GaussianBlur(z[c].astype(np.float32), (0, 0), 1.0)
+            top = (sm >= cv2.dilate(sm, np.ones((7, 7), np.uint8))) & (cv2.dilate(cc, np.ones((3, 3), np.uint8)) >= like) & (sm > snr)
+            out = np.maximum(out, np.where(top, sm, 0.0))
+        out = np.where(out >= cv2.dilate(out, np.ones((7, 7), np.uint8)), out, 0.0)     # (one per star over the channels)
+        ys, xs = np.nonzero(out)
+        o = np.argsort(-out[ys, xs])
+        return [(float(xs[i]), float(ys[i])) for i in o]
+
+    @staticmethod
+    def _neighbours(d, K, rs, tol, noise: float, like: float = 0.6):
+        """(n, n) bool: the pixels of other stars in what a fitted star leaves (``d``): local maxima over the kernel's error ``tol`` and 5
+        sigma that look like the star image ``K`` (correlation coefficient >= ``like`` over its core), out to twice its half-width."""
+        c0 = K.shape[-1] // 2
+        hw = max(1.5, float(np.sqrt((K > 0.5 * K.max()).sum() / np.pi)))
+        h = int(math.ceil(1.6 * hw))
+        T = K[c0 - h:c0 + h + 1, c0 - h:c0 + h + 1].astype(np.float32)
+        cc = np.full(d.shape, -1.0, np.float32)
+        cc[h:-h, h:-h] = cv2.matchTemplate((d / max(noise, 1e-30)).astype(np.float32), T / T.max(), cv2.TM_CCOEFF_NORMED)
+        sm = cv2.GaussianBlur(d, (0, 0), 1.0)
+        top = sm >= cv2.dilate(sm, np.ones((5, 5), np.uint8))
+        near = cv2.dilate(cc, np.ones((3, 3), np.uint8))
+        out = np.zeros(d.shape, bool)
+        yy, xx = np.mgrid[:d.shape[0], :d.shape[1]]
+        for y, x in zip(*np.nonzero(top & (near >= like) & (sm > np.maximum(tol, 5.0 * noise)) & (rs > 2.0 * hw))):
+            out |= np.hypot(yy - y, xx - x) <= 2.0 * hw + 1.0
+        return out
+
+    @staticmethod
+    def _along_rings(d, ok, rs, th, r_max: float, tol, s_r: float = 0.6, s_t: float = 3.0):
+        """``d`` smoothed along the rings (Gaussian of ``s_t`` px along, ``s_r`` px across, over the pixels ``ok``), clipped to +-``tol``: a
+        kernel's error follows the rings and is narrow across them; the sky's grain and a neighbour do not."""
+        out = np.zeros_like(d)
+        ys, xs = np.nonzero(ok & (rs <= r_max + 3.0 * s_r))
+        if len(ys) < 10:
+            return out
+        v, a, r_ = np.clip(d, -tol.max(), tol.max())[ys, xs], th[ys, xs], rs[ys, xs]
+        ty, tx = np.nonzero((rs <= r_max) & ok)
+        for lo_ in range(0, len(ty), 2000):
+            y, x = ty[lo_:lo_ + 2000], tx[lo_:lo_ + 2000]
+            da = np.abs((a[None] - th[y, x][:, None] + np.pi) % (2.0 * np.pi) - np.pi) * rs[y, x][:, None]
+            w = np.exp(-0.5 * ((r_[None] - rs[y, x][:, None]) / s_r) ** 2 - 0.5 * (da / s_t) ** 2)
+            out[y, x] = (w @ v) / np.maximum(w.sum(1), 1e-12)
+        return np.clip(out, -tol, tol)
+
+    @staticmethod
     def _point_initial(x, core, sigma: float, noise, grow: int = 2, R: int = 104, bg_ring: tuple = (90, 104), ext_max: float = 0.5, valid=None,
-                       kmean=None, valid_frac=None, fit_w: int = 30, kernel: bool = False, extended=None, move: bool = True):
+                       kmean=None, valid_frac=None, fit_w: int = 30, kernel: bool = False, extended=None, move: bool = True, points=None, bright=None, placed=None):
         """PIPELINE (change 30): each saturated star in the initial guess as the point it is.
 
     ``extended`` (change 35): an (H, W) bool array the cores left as they are - larger than ``MAX_SAT_CORE_PX`` or extended - are marked in
     (grown by ``grow``); ``move`` False only classifies, ``x`` is returned unchanged.
+
+    ``points`` (change 45): three (C, H, W) arrays the fitted stars' light (flux x g_sigma at the fitted position, ``_fit_point``) and what
+    their images have besides the kernel's (change 49) are added to, and
+    the kernel's error next to their plateaus is put in; the restoration keeps it as part of its lower bound and fits everything else round it.
+
+    ``bright`` (change 51): (x, y) of the bright stars with data in their cores (``_bright_stars``), brightest first.  They are point sources
+    too, and the kernel's error times their light is over the sky's noise as well (dark dashes above the bright stars of Sh2-171, green and magenta
+    pixels at the edges of C 31's): the same fit, taken where a point leaves under 0.4 of the core's light
+    and the rest is not on two opposite sides (a close double, ``DOUBLE_MOMENT``).
+
+    ``placed`` (change 52): a list each fitted star is added to, (y, x, [flux per channel]).
 
     ``kernel`` (change 34) decides the *shape* the star's measured light is deposited with: a 1 px Gaussian (the latent's resolution element, as
     change 30 shipped it) or ``keff`` shifted to the star's centre and renormalised to unit sum - the frames' own seeing convolved with that resolution element,
@@ -2275,7 +2813,8 @@ class ImageMMEngine:
         vp = np.pad(valid if valid is not None else np.ones_like(xc, bool), ((0, 0), (R, R), (R, R)), constant_values=False)
         yy, xx = np.mgrid[-R:R + 1, -R:R + 1].astype(np.float64)
         keff = None
-        vfp = np.pad(valid_frac, ((0, 0), (R, R), (R, R)), constant_values=0.0) if valid_frac is not None else None
+        # (outside the image is not a plateau: as one it moved the centre of a star at the edge 53 px)
+        vfp = np.pad(valid_frac, ((0, 0), (R, R), (R, R)), constant_values=1.0) if valid_frac is not None else None
         if kmean is not None and valid_frac is not None:
             # (each channel's star image: the mean kernel * g_sigma, centred in a window)
             kc = kmean.shape[-1] // 2
@@ -2287,14 +2826,51 @@ class ImageMMEngine:
                 keff[c] = cv2.sepFilter2D(keff[c], -1, g1, g1, borderType=cv2.BORDER_CONSTANT)
         info = []
         done = 0
+        n_core, n_bright = n, 0
+        pp = None
+        if points is not None and keff is not None:
+            pp = np.zeros_like(xp)                                                    # the light of the stars placed so far, off each next star's window
+            for bx, by in (bright if move and bright is not None else []):
+                j, i = int(round(bx)), int(round(by))
+                a = (slice(max(0, i - 2), i + 3), slice(max(0, j - 2), j + 3))
+                if (lab[a] == 0).all():
+                    n += 1
+                    lab[a] = n
+            lp = np.pad(lab, ((R, R), (R, R)), constant_values=-1)
+            mates = ImageMMEngine._blended_stars(xp, lp, vfp, keff, noise, n, R, float(np.sqrt((keff[g_] > 0.5 * keff[g_].max()).sum() / np.pi)))
+            tops = []                                                # (the field's kernel error, from up to 16 of the brightest stars)
+            cores_ = [(float(xs_.mean()) - R, float(ys_.mean()) - R) for ys_, xs_ in (np.nonzero(lp == q) for q in range(1, min(n_core, 12) + 1))
+                      if 0 < len(ys_) <= MAX_SAT_CORE_PX] if move else []
+            for bx, by in cores_ + (list(bright) if move and bright else [])[:16]:
+                j, i = int(round(bx)) + R, int(round(by)) + R
+                sl = (slice(None), slice(i - R, i + R + 1), slice(j - R, j + R + 1))
+                from scipy.ndimage import shift as _nd_shift         # (their neighbours' light off, as in the stars' own fits below)
+                O_ = np.zeros_like(xp[sl])
+                for f2, y2, x2 in mates.get(int(lp[i, j]), {}).values():
+                    O_ += np.stack([f2[c] * _nd_shift(keff[c], (y2 - i, x2 - j), order=3, mode="constant") for c in range(C)])
+                tops.append(ImageMMEngine._fit_local(xp[sl] - O_, keff, (vfp[sl] >= 0.95) & np.isfinite(xp[sl]), [float(v) for v in noise],
+                                                     (by + R - i, bx + R - j), 25.0, others=O_))
+            ker_err = ImageMMEngine._kernel_error(tops, [float(v) for v in noise])
+        else:
+            mates, ker_err = {}, None
         for q in range(1, n + 1):
             ys, xs = np.nonzero(lab == q)
-            if len(ys) > MAX_SAT_CORE_PX:
+            if not len(ys):
+                continue
+            unclipped = q > n_core
+            if len(ys) > MAX_SAT_CORE_PX and not unclipped:
                 if extended is not None:
                     extended[ys, xs] = True
                 continue
             iy, ix = int(round(float(ys.mean()))) + R, int(round(float(xs.mean()))) + R
             win = xp[:, iy - R:iy + R + 1, ix - R:ix + R + 1]
+            others = pp[:, iy - R:iy + R + 1, ix - R:ix + R + 1].copy() if pp is not None else 0.0
+            if q in mates:                                          # (stars too close to fit alone: the later ones' images off as well)
+                from scipy.ndimage import shift as _nd_shift
+                for q2, (f2, y2, x2) in mates[q].items():
+                    if q2 > q:
+                        others = others + np.stack([f2[c] * _nd_shift(keff[c], (y2 - iy, x2 - ix), order=3, mode="constant") for c in range(C)])
+            win = win - others
             lw = lp[iy - R:iy + R + 1, ix - R:ix + R + 1]
             reg = lw == q
             have = np.isfinite(win).all(0)
@@ -2360,7 +2936,12 @@ class ImageMMEngine:
                 taper_d = np.clip((r_out_d + 1.5 - ks) / 3.0, 0.0, 1.0)
                 L_ext_d = float((np.clip(prof_d, 0, None) * taper_d * area_d)[ks > r_in].sum())
                 ratio = max(ratio, L_ext_d / max(L_core[g_], 1e-30))
-            if L_core[g_] <= 0 or ratio > ext_max:
+            if unclipped and L_core[g_] <= 0:
+                continue
+            if not unclipped and L_core[g_] > 0 and ratio > ext_max and keff is not None and ImageMMEngine._is_point(
+                    win, keff, (vfp[:, iy - R:iy + R + 1, ix - R:ix + R + 1] >= 0.95) & have[None], [float(v) for v in noise], (ccy, ccx), r_in):
+                ratio = ext_max                                     # (a star in another one's halo or on a nebula: that light counted as its own)
+            if not unclipped and (L_core[g_] <= 0 or ratio > ext_max):
                 info.append((ix - R, iy - R, round(r_out, 1), round(ratio, 3)))
                 if extended is not None:
                     extended[ys, xs] = True
@@ -2407,23 +2988,165 @@ class ImageMMEngine:
                     if den > 0 and num > 0 and (num / den) * math.sqrt(den) >= SAT_WING_SNR * 1.2533 * float(noise[c]):
                         Fw[c] = num / den
             Fs = [max(Ltot[c], Fw[c]) if Fw[c] is not None else Ltot[c] for c in range(C)]
+            fit = None
+            if keff is not None and points is not None:
+                fit = ImageMMEngine._fit_local(win, keff, (vfp[:, iy - R:iy + R + 1, ix - R:ix + R + 1] >= 0.95) & (free | reg)[None],
+                                               [float(v) for v in noise], (ccy, ccx), min(r_f, 25.0 if unclipped else 40.0), others=others)
+                if unclipped:
+                    if fit is None or math.hypot(fit[0][0] - ccy, fit[0][1] - ccx) > 2.0:
+                        continue
+                    hw = max(2.0, float(np.sqrt((keff[g_] > 0.5 * keff[g_].max()).sum() / np.pi)))
+                    in_ = np.hypot(yy - fit[0][0], xx - fit[0][1]) <= hw
+                    # (above the sky at the star: against the level 90 px away M 42's nebula counted as light the point does not explain)
+                    near_ = [win[c] - (fit[5][c][0] + fit[5][c][1] * xx + fit[5][c][2] * yy) for c in range(C)]
+                    left_ = [float(np.abs(near_[c] - fit[1][c] * _nd_shift(keff[c], fit[0], order=3, mode="constant"))[in_].sum())
+                             / max(float(np.abs(near_[c][in_]).sum()), 1e-30) for c in range(C)]
+                    # (whatever the kernel's error is, and with room for a kernel that fits the field's stars less well: M 42's leave 0.18-0.39 in
+                    # green.  A limit inside that range sent some of them through the plain update, which left their cores in noisy columns
+                    # beside the clean fitted ones.  What the point leaves is still fitted by the update)
+                    if max(left_) > 0.4:
+                        continue
+                    # (a close double is not a point: light on two opposite sides in every channel - the second moment's cos 2a part, as a share of
+                    # the star's.  Six fields, 733 stars: median 0.02 and single channels higher, close doubles 0.09-0.2 in all three.
+                    # As one point their second star was lost; the update resolves them)
+                    r2_ = np.hypot(yy - fit[0][0], xx - fit[0][1])
+                    ap_ = r2_ <= 1.6 * hw
+                    m2_ = (r2_ ** 2 * np.exp(2j * np.arctan2(yy - fit[0][0], xx - fit[0][1])))[ap_]
+                    two_ = [float(np.abs(((near_[c] - fit[1][c] * _nd_shift(keff[c], fit[0], order=3, mode="constant"))[ap_] * m2_).sum()))
+                            / max(float((near_[c] * r2_ ** 2)[ap_].sum()), 1e-30) for c in range(C)]
+                    if min(two_) > DOUBLE_MOMENT:
+                        continue
+            if fit is not None:
+                (ccy, ccx), Fs = fit[0], fit[1]
+                S = np.exp(-((yy - ccy) ** 2 + (xx - ccx) ** 2) / (2.0 * sigma * sigma))
+                S /= S.sum()
             shapes = list(S for _ in range(C))
-            if kernel and keff is not None:                                          # change 34: the star's light through the PSF it was measured with
+            if fit is not None:
+                y0, x0 = iy - 2 * R, ix - 2 * R                      # (the window's corner in the image)
+                a0, a1, b0, b1 = max(0, -y0), min(2 * R + 1, H - y0), max(0, -x0), min(2 * R + 1, W - x0)
+                # (change 49) the star's own image where it differs from the frames' mean kernel: the broad part (1.2 px) of what the fit
+                # leaves, up to twice the kernel's error at that radius
+                rs = np.hypot(yy - ccy, xx - ccx)
+                # (down to the pixels a few frames measured: their mean, of the frames in which they were not clipped, lies low)
+                ok_ = (vfp[:, iy - R:iy + R + 1, ix - R:ix + R + 1] >= 0.02) & have[None]
+                T_ = np.stack([Fs[c] * _nd_shift(keff[c], (ccy, ccx), order=3, mode="constant") for c in range(C)])
+                B_, tl_ = np.zeros_like(T_), np.zeros_like(T_)
+                local = np.stack([fit[5][c][0] + fit[5][c][1] * xx + fit[5][c][2] * yy for c in range(C)])     # (the sky at the star, not at 90 px)
+                for c in range(C):
+                    # (never over what the field's bright stars show of the kernel: the rest of a ring's scatter is the nebula)
+                    e_k = np.asarray(fit[3][c])
+                    cap = (3.0 * ker_err[c][np.minimum(np.arange(len(e_k)), ker_err.shape[1] - 1)] if ker_err is not None else 0.5) * np.asarray(fit[4][c])
+                    tol = 2.0 * np.interp(rs, np.arange(len(e_k)), np.minimum(e_k, cap), right=0.0)
+                    m_ = ok_[c].astype(np.float64)
+                    d_ = np.where(ok_[c], win[c] - local[c] - T_[c], 0.0)
+                    rk_ = np.rint(rs).astype(int)
+                    # (its ring medians, the profile's error, as a share of the star's light there: the light falls steeply within a 1 px ring, and medians
+                    # of the difference itself left a sawtooth, fine rings.  Every half px, twice: the kernel's own ripples are 2 px wide)
+                    ring_ = np.zeros_like(d_)
+                    r_t = float(rs[tol > 0].max()) + 1.0 if (tol > 0).any() else 0.0
+                    if r_t > 0:
+                        near_r = ok_[c] & (rs <= r_t + 1.0)
+                        rv, tv = rs[near_r], np.maximum(T_[c][near_r], 1e-3 * float(noise[c]))
+                        dv, kn = d_[near_r], np.arange(0.0, r_t + 0.5, 0.5)
+                        pf = np.zeros(len(kn))
+                        for _ in range(2):
+                            left_r = (dv - np.interp(rv, kn, pf) * tv) / tv
+                            add = np.zeros(len(kn))
+                            for i_, k in enumerate(kn):
+                                q_ = np.abs(rv - k) <= 0.5
+                                if q_.sum() >= 6:
+                                    add[i_] = np.median(left_r[q_])
+                            pf += add
+                        ring_ = np.where(tol > 0, np.interp(rs, kn, pf) * np.maximum(T_[c], 0.0), 0.0)
+                    med_ = ring_
+                    nb = ImageMMEngine._neighbours(np.where(ok_[c], d_ - ring_, 0.0), keff[c], rs, tol, float(noise[c]))
+                    m_ = m_ * ~nb
+                    # (12 px beyond the star's error: the sky there; further out M 42's nebula is another one)
+                    t2_ = (0.5 * tol) ** 2
+                    far_ = np.flatnonzero(np.interp(np.arange(61), np.arange(len(e_k)), np.minimum(e_k, cap), right=0.0) > 0.5 * float(noise[c]))
+                    r_s = min(48.0, max(8.0, float(far_[-1]) + 1.0 if len(far_) else 8.0))
+                    q_ = ok_[c] & (rs > r_s) & (rs < r_s + 12.0) & ~nb
+                    out_ = [float(np.median(d_[q_ & (rk_ == k)])) for k in range(int(r_s) + 1, int(r_s) + 12) if (q_ & (rk_ == k)).sum() >= 20]
+                    wr_ = t2_ / np.maximum(t2_ + (np.mean(np.square(out_)) if out_ else float(noise[c]) ** 2), 1e-30)
+                    med_ = wr_ * np.clip(med_, -tol, tol)
+                    # the sky at the star: the plane and what the pixels measure above it, each with the weight its error leaves it (the noise and the
+                    # kernel's error there), over 5 px.  With the plane alone the sky changed from it to the measured nebula within 2 px, a rim
+                    v_ = m_ / (float(noise[c]) ** 2 + t2_)
+                    s_ = cv2.GaussianBlur(np.where(m_ > 0, d_ - med_, 0.0) * v_, (0, 0), 5.0) / np.maximum(cv2.GaussianBlur(v_, (0, 0), 5.0), 1e-12 / float(noise[c]) ** 2)
+                    s_ *= np.clip((r_s + 24.0 - rs) / 12.0, 0.0, 1.0)
+                    local[c] += s_
+                    d_ = np.where(ok_[c], d_ - s_, 0.0)
+                    ring_ = med_.copy()
+                    if (tol > 0).any():
+                        ring_ = ring_ + np.where(tol > 0, ImageMMEngine._along_rings(d_ - ring_, ok_[c] & ~nb, rs, np.arctan2(yy - ccy, xx - ccx),
+                                                                                     float(rs[tol > 0].max()), tol), 0.0)
+                        # (the Bayer drizzle samples a star's steep flank with a 2 px period: its three patterns, local amplitude over 2 px,
+                        # relative to the kernel's error, which falls steeply: the core's residual otherwise reached the pixels outside it)
+                        w_ = np.maximum(cv2.GaussianBlur(m_, (0, 0), 2.0), 1e-3)
+                        ev = np.maximum(tol, 2.0 * float(noise[c]))
+                        e_ = np.where(m_ > 0, np.clip((d_ - ring_) / ev, -1.0, 1.0), 0.0)
+                        pat = 0.0
+                        for sgn in ((-1.0) ** (yy + xx), (-1.0) ** xx, (-1.0) ** yy):
+                            pat = pat + sgn * cv2.GaussianBlur(e_ * sgn, (0, 0), 2.0) / w_
+                        ring_ = ring_ + np.where((tol > 0) & (m_ > 0), pat * ev, 0.0)
+                    lo = cv2.GaussianBlur(np.where(m_ > 0, d_ - ring_, 0.0), (0, 0), 1.2) / np.maximum(cv2.GaussianBlur(m_, (0, 0), 1.2), 1e-3)
+                    # (only what is above the smoothed sky's own noise: with it the sky's grain went into the star, a smooth zone round it)
+                    sl_ = 1.4826 * float(np.median(np.abs(lo[q_] - np.median(lo[q_])))) if q_.sum() > 100 else float(noise[c])
+                    # PIPELINE (change 54): what the star's place has besides the fitted point is the kernel's error and the sky's structure; the star
+                    # takes the share the two's expected sizes give it (Wiener): all of it next to the core, nothing where the nebula is the larger.
+                    # With all of it up to the tolerance a star on M 42 sat in a flat disc with a sharp rim
+                    # A ring's median holds much less of the sky than a pixel (the nebula is no ring round the star): its size is that of the
+                    # rings' medians out there
+                    wn_ = t2_ / np.maximum(t2_ + sl_ ** 2, 1e-30)
+                    lo = np.sign(lo) * np.maximum(np.abs(lo) - 2.0 * sl_, 0.0)
+                    ring_ = np.clip(ring_ - med_, -tol, tol)
+                    B_[c] = np.where(ok_[c], med_ + wn_ * (ring_ + np.where(nb, 0.0, np.clip(lo, -tol, tol))), 0.0)
+                    # (next to the plateau, where the error is over the sky's noise and structure: what is left there within it is not light.  It
+                    # fades out with the error: ending at 3 sigma it left a step round the star)
+                    tl_[c] = tol * t2_ / np.maximum(t2_ + sl_ ** 2 + (3.0 * float(noise[c])) ** 2, 1e-30)
+                    tl_[c] = np.where(tl_[c] > 0.1 * float(noise[c]), tl_[c], 0.0)
+                    if unclipped:                                   # (all its light is measured: its own image holds none on balance)
+                        dF = float(B_[c][rs <= r_f].sum())
+                        if Fs[c] > 0 and abs(dF) < 0.25 * Fs[c]:
+                            B_[c] -= dF / Fs[c] * T_[c]
+                            T_[c] *= 1.0 + dF / Fs[c]
+                            Fs[c] += dF
+                Fs = [float(v) for v in Fs]
+                if placed is not None:
+                    placed.append((iy - R + ccy, ix - R + ccx, Fs))
+                points[0][:, y0 + a0:y0 + a1, x0 + b0:x0 + b1] += np.asarray(Fs)[:, None, None] * S[None, a0:a1, b0:b1]
+                pp[:, iy - R:iy + R + 1, ix - R:ix + R + 1] += np.asarray(Fs)[:, None, None] * S[None]
+                points[1][:, y0 + a0:y0 + a1, x0 + b0:x0 + b1] += B_[:, a0:a1, b0:b1]
+                w2 = points[2][:, y0 + a0:y0 + a1, x0 + b0:x0 + b1]
+                np.maximum(w2, tl_[:, a0:a1, b0:b1], out=w2)
+            if kernel and fit is None and keff is not None:                                          # change 34: the star's light through the PSF it was measured with
                 for c in range(C):
                     if Kcs[c] is not None:
                         k = np.maximum(Kcs[c], 0.0)                                  # a spline shift rings slightly negative; a PSF is not negative
                         ksum = float(k.sum())
                         if ksum > 1e-9:                                              # unit sum again, so the light Fs stays exactly the light measured
                             shapes[c] = k / ksum
-            info.append((ix - R, iy - R, round(r_out, 1), round(ratio, 3), [round(Fs[c] / max(Ltot[c], 1e-30), 3) for c in range(C)],
-                         [round(float(shapes[c][rr <= 2.0].sum()), 3) for c in range(C)]))   # the shape's own core fraction: the defect's own metric
+            n_bright += int(unclipped)
+            if not unclipped:
+                info.append((ix - R, iy - R, round(r_out, 1), round(ratio, 3), [round(Fs[c] / max(Ltot[c], 1e-30), 3) for c in range(C)],
+                         [round(float(shapes[c][rr <= 2.0].sum()), 3) for c in range(C)], None if fit is None else round(fit[2], 3)))   # the shape's own core fraction: the defect's own metric
             for c in range(C):
                 rest = np.where(rr <= r_in, 0.0, above[c] - Mr[c])                    # (inside the censored region: no data)
+                if fit is not None:                                                  # (what the fitted star leaves)
+                    rest = np.where((rr > r_in) | (vfp[c, iy - R:iy + R + 1, ix - R:ix + R + 1] >= 0.95), above[c] - T_[c] - B_[c], 0.0)
+                    # (next to the plateau only what is over the kernel's error: the update is damped by the same amount there and left
+                    # the guess as it was - a thin arc above nearly every star of Sh2-171)
+                    off = local[c] - plane[c]
+                    rest = np.where(tl_[c] > 0, off + np.sign(rest - off) * np.maximum(np.abs(rest - off) - tl_[c], 0.0), rest)
+                    rest = np.where((rr > r_in) | (vfp[c, iy - R:iy + R + 1, ix - R:ix + R + 1] >= 0.95), rest, off)     # (no data: the sky at the star)
                 new = plane[c] + rest + Fs[c] * shapes[c]
-                win[c] = np.where(have & (rr <= r_out + 2), np.maximum(new, 1e-6), win[c])
-            done += 1
+                # (a fitted star's image comes off as far as it reaches: to the radius where its rings meet the sky's level, which M 42's slope put at
+                # 16 px, its halo stayed outside - a dark and a bright ring there)
+                win[c] = np.where(have & ((rr <= r_out + 2) | (fit is not None)), np.maximum(new, 1e-6), win[c])
+            xp[:, iy - R:iy + R + 1, ix - R:ix + R + 1] = win + others
+            done += int(not unclipped)
         xc = xp[:, R:R + H, R:R + W]
-        return torch.from_numpy(xc.astype(np.float32)).to(x.device)[None], {"cores": int(n), "points": done, "stars": info}
+        return torch.from_numpy(xc.astype(np.float32)).to(x.device)[None], {"cores": int(n_core), "points": done, "bright_stars": n_bright, "stars": info}
 
     @staticmethod
     def _saturated_point_sources(x, core, lb, sigma: float, r: int = 1, grow: int = 3, ring: int = 4):
@@ -2589,6 +3312,137 @@ class ImageMMEngine:
             out[ya:yb, xa:xb] |= (gy - iy) ** 2 + (gx - ix) ** 2 <= rad * rad
         return out
 
+    def _add_residual(self, x, sky, frames, kernels, conv, norm_factor, sat_norm, check, n: int, star_img=None, r: int = 1):
+        """PIPELINE (change 46): the light the restoration left in the frames, put back at their own resolution (the last step of CLEAN,
+        Hogbom 1974): the mean over the frames of y_t - k_t * x on the pixels that hold data.
+
+        On the lower bound the restored sky is one flat level: half the red and blue pixels at 4-11 px from a bright star, 15 % of the
+        open sky - a smooth, darker ring round every star (2026-12-24).  What was measured there is in the residual.  Next to a star
+        the residual is the kernel's error times the star's light, not sky.  Its fine part (the grain, under 1.5 px) is brought down
+        to the restored sky's level where it is stronger; its broad part (most of the kernel's error) is weighted by s^2 / (s^2 + (e S)^2), with S the
+        restored light above ``sky`` seen through the kernels' ring means, s the broad part's noise and e the kernels' relative error,
+        measured on the image's bright pixels.  ``star_img``: the fitted stars' own images (change 49), part of the stars.
+        Nothing is added where no frame has data."""
+        import torch
+        import torch.nn.functional as F
+        x_hr, x = x, self.downsample(x, r)                          # (measured and scaled at the frames' resolution)
+        acc, cnt, km = torch.zeros_like(x), torch.zeros_like(x), 0.0
+        x_hat = conv.rfft(x_hr)
+        s_hat = conv.rfft(torch.clamp(x_hr - sky, min=0.0)) if sky is not None else x_hat
+        for i, d, sat in frames:
+            check()
+            m, y = self._mask_and_norm(d, norm_factor, sat_norm, sat, i)
+            if star_img is not None:
+                y = y - star_img
+            kh = conv.kernel_hat(kernels[i])
+            acc += m * (y - self.downsample(conv.convolve(x_hat, kh), r))
+            km = km + kernels[i].cpu().numpy() / float(max(n, 1))
+            cnt += m
+            del m, y, d, sat
+        R = torch.where(cnt > 0, acc / torch.clamp(cnt, min=1.0), torch.zeros_like(acc))
+        S = torch.clamp(self.downsample(conv.convolve(s_hat, conv.kernel_hat(torch.from_numpy(np.stack([self._ring_mean(q) for q in km]).astype(np.float32)).to(x.device))), r), min=0.0)
+        a_ = torch.arange(-4, 5, dtype=x.dtype, device=x.device)
+        g1 = torch.exp(-a_ ** 2 / (2.0 * 1.5 ** 2))
+        g2 = (g1[:, None] * g1[None, :] / g1.sum() ** 2)[None, None]
+
+        def mad(v):
+            v = v[torch.randperm(v.numel(), device=v.device)[:1_000_000]]
+            return 1.4826 * torch.median(torch.abs(v - torch.median(v)))
+        info, broad = [], torch.zeros_like(R)
+        for c in range(x.shape[1]):
+            ok = cnt[0, c] >= 0.95 * n
+            if int(ok.sum()) < 1000:
+                R[0, c] = 0.0
+                info.append(None)
+                continue
+            low = F.conv2d(F.pad(R[:, c:c + 1], (4, 4, 4, 4), mode="reflect"), g2)[0, 0]
+            b = ok & (S[0, c] > 30.0 * mad(R[0, c][ok]))
+            rec = {}
+            fine = R[0, c] - low
+            s = mad(fine[ok])
+            # the grain, made of what was measured there, up to the level the restored sky has: next to a bright star the restoration
+            # itself has none (its pixels lie on the bound) and the residual holds all of it, over the kernel's error, which falls
+            # steeply outwards: the residual is first put on one scale (its noise and ``ef`` of the light there), then its local level is taken.
+            # Local levels from the mean of |r|^(1/2) over 7 px (0.822 sigma^(1/2) for noise), without the stars' own pixels and those
+            # without data: with them the level next to a star was the star's, and the sky there came out smooth
+            ef = 1.4826 * torch.median(torch.abs(fine[b]) / S[0, c][b]) if int(b.sum()) >= 50 else torch.zeros_like(s)
+            dat = (cnt[0, c] >= max(2.0, 0.02 * n)).to(x.dtype)
+            A = torch.sqrt(s ** 2 * n / torch.clamp(cnt[0, c], min=1.0) + (ef * S[0, c]) ** 2)     # (fewer frames: more noise)
+            z = R[0, c] / A
+            low = F.conv2d(F.pad((z * dat)[None, None], (4, 4, 4, 4), mode="reflect"), g2)[0, 0] / torch.clamp(
+                F.conv2d(F.pad(dat[None, None], (4, 4, 4, 4), mode="reflect"), g2)[0, 0], min=0.05)
+            z = (z - low) * dat                                     # (split on that scale and over measured pixels only: at a plateau's
+            low = low * A * dat                                     # edge the split of the residual itself was a dark crescent)
+            fine = z * A
+            fx = x[0, c] - F.conv2d(F.pad(x[:, c:c + 1], (4, 4, 4, 4), mode="reflect"), g2)[0, 0]
+            s_all = mad((fx + fine)[ok])
+            star = (F.max_pool2d((torch.abs(fx) > 6.0 * s_all).to(x.dtype)[None, None], 3, stride=1, padding=1)[0, 0] > 0)
+            pool7 = lambda v: F.avg_pool2d(F.pad(v[None, None], (3, 3, 3, 3), mode="reflect"), 7, stride=1)[0, 0]
+
+            def level(v, use):
+                u = use.to(v.dtype)
+                q = pool7(u)
+                return torch.where(q > 0.08, (pool7(torch.sqrt(torch.abs(v)) * u) / torch.clamp(q, min=1e-3) / 0.822) ** 2, torch.zeros_like(v))
+            free = (dat > 0) & ~star
+            want = torch.maximum(torch.sqrt(torch.clamp(s_all ** 2 - level(fx, free) ** 2, min=0.0)), s)
+            lz = level(z, free)
+            # (the restored sky's grain is the frames' noise raised by the deconvolution: s_all over s.  In the open sky what is
+            # left is added as it is; where the kernel's error is over the noise the restoration has no grain, and the frames' gets that same factor)
+            gain = 1.0 + (torch.clamp(s_all / s, min=1.0) - 1.0) * torch.clamp(ef * S[0, c] / s, max=1.0)
+            tot = torch.where(lz > 0, z * torch.minimum(want / torch.clamp(lz, min=1e-6), A * gain), torch.zeros_like(z))
+            tot = torch.where(A > 2.0 * s, torch.clamp(tot, -2.5 * s_all, 2.5 * s_all), tot)      # (an outlier of the kernel's error is not grain)
+            del fx, want, lz, z, A, star, free, dat, gain
+            rec["fine"] = [float(s) * norm_factor, float(s_all) * norm_factor]
+            s = mad(low[ok])
+            e = 1.4826 * torch.median(torch.abs(low[b]) / S[0, c][b]) if int(b.sum()) >= 50 else torch.zeros_like(s)
+            broad[0, c] = low * s ** 2 / (s ** 2 + (e * S[0, c]) ** 2) * (cnt[0, c] / float(n))
+            rec["broad"] = [float(s) * norm_factor, round(float(e), 4)]
+            R[0, c] = tot
+            info.append(rec)
+        self.last_run_info['residual'] = info
+        if r <= 1:
+            return x + R + broad
+        # (the grain on the fine grid as the restoration's own sky has it, which starts from repeated pixels: interpolated it had 0.6 x the
+        # strength and lay as a smooth patch round the bright stars)
+        return x_hr + F.interpolate(R, scale_factor=r, mode='nearest') + F.interpolate(broad, scale_factor=r, mode='bilinear', align_corners=False)
+
+    @staticmethod
+    def _native_kernel(kmean, r: int, sigma: float):
+        """(kernel, offset) of the fine grid's mean kernel (C, m, m) as the frames see it: blurred by the fine latent's resolution element (``sigma`` fine
+        px, Eq. 11), averaged over the r x r px of a pixel, on its light's centre; ``offset`` (dy, dx) is that centre from the array's, in fine px
+        (``sr_origin``).  The kernel itself, no offset, for r = 1."""
+        if r <= 1:
+            return kmean, (0.0, 0.0)
+        from scipy.ndimage import shift as _shift
+        K = np.stack([cv2.GaussianBlur(k.astype(np.float64), (0, 0), float(sigma)) for k in kmean])
+        m = K.shape[-1]
+        c = m // 2
+        off = ((r - 1) / 2.0 - sr_origin(r),) * 2                    # (the light's centre from the array's, ``solve_sr``)
+        n = m // r - (1 - (m // r) % 2)                              # (odd: a pixel on the centre)
+        a = (n * r - 1) / 2.0                                        # (the centre of the n x r fine px that are averaged)
+        out = []
+        for k in K:
+            q = _shift(k, (a - c - off[0], a - c - off[1]), order=3, mode="constant")[:n * r, :n * r]
+            out.append(q.reshape(n, r, n, r).sum((1, 3)))
+        return np.stack(out).astype(np.float32), off
+
+    @staticmethod
+    def _place_points(placed, C: int, H: int, W: int, r: int, off, sigma: float):
+        """(C, H r, W r): the fitted stars ``placed`` ((y, x, [flux per channel]) in the frames' pixels) as Gaussians of ``sigma`` fine px, at the
+        place from which the kernel (``off``, ``_native_kernel``) carries them to where the frames have them."""
+        out = np.zeros((C, H * r, W * r))
+        h = int(math.ceil(6.0 * sigma))
+        for y, x, f in placed:
+            qy, qx = r * y + (r - 1) / 2.0 - off[0], r * x + (r - 1) / 2.0 - off[1]
+            iy, ix = int(round(qy)), int(round(qx))
+            yy, xx = np.mgrid[iy - h:iy + h + 1, ix - h:ix + h + 1]
+            g = np.exp(-((yy - qy) ** 2 + (xx - qx) ** 2) / (2.0 * sigma * sigma))
+            g *= r * r / g.sum()                                     # (the frames' pixel is the mean of its r x r fine ones)
+            a0, a1, b0, b1 = max(0, iy - h), min(H * r, iy + h + 1), max(0, ix - h), min(W * r, ix + h + 1)
+            if a0 < a1 and b0 < b1:
+                out[:, a0:a1, b0:b1] += np.asarray(f, float)[:, None, None] * g[None, a0 - iy + h:a1 - iy + h, b0 - ix + h:b1 - ix + h]
+        return out
+
     def _variance(self, d_norm, var_floor, shot_noise_scale, read_noise):
         torch, _, _, _ = _torch()
         if self.formal_mode:
@@ -2708,7 +3562,7 @@ class ImageMMEngine:
     def run_imagemm(self, store: FrameStore, iterations=20, upscale_factor=1,
                     huber_delta=0.05, kappa=2.0, mu=0.1, stop_epsilon=1e-5,
                     shot_noise_scale=1.0, read_noise=0.0, saturation_level=None,
-                    psf_sigma=1.0, variance_from="model", per_channel_psf=True, latent_sigma=1.0, lower_bound="local", reference_psf=True, photometry=True, noise_model="ptc", huber_sigma=2.0, halo=False, saturated_points=False, saturated_photometry=True, psf_wings=False, psf_asymmetry=True, psf_radial_wings=True, bound_sigma=1.0, bloom_grow=4, point_init=True, point_kernel=True, censor_saturated=False, wing_correction=None, star_disc_bound=True, callback=None, cancel=None, log=print):
+                    psf_sigma=1.0, variance_from="model", per_channel_psf=True, latent_sigma=1.0, lower_bound="local", reference_psf=True, photometry=True, noise_model="ptc", huber_sigma=2.0, halo=False, saturated_points=False, saturated_photometry=False, psf_wings=False, psf_asymmetry=True, psf_radial_wings=True, bound_sigma=1.0, bloom_grow=0, point_init=True, point_kernel=True, censor_saturated=True, wing_correction=None, star_disc_bound=True, residual=True, callback=None, cancel=None, log=print):
         """The script's ``run_imagemm`` on a ``FrameStore`` (stars from ``store.stars``).  Returns the restored image
         (C, r H, r W) float32 in the frames' units; ``self.last_run_info`` says how it went."""
         torch, _, F, _ = _torch()
@@ -2816,12 +3670,29 @@ class ImageMMEngine:
         # channel - and no frame saturated it: a saturated core reads low in the mean)
         full = (cnt >= 0.5 * cnt.reshape(channels, -1).max(1)[:, None, None]) & (satc[None] == 0)
         ref_full = np.where(full, ref_all, np.nan).astype(np.float32)
+        hole_any = satc > 0
+        cover = cnt / np.maximum(cnt.reshape(channels, -1).max(1)[:, None, None], 1.0)
         del satc
         del acc, cnt
         sky_ref = np.median(sky_t, 0)
         catalog = self._reference_catalog(ref_img, store) if (reference_psf or photometry) else []
         self.last_run_info['reference_stars'] = len(catalog)
         self.last_run_info['reference_catalog'] = [(round(float(a), 2), round(float(b), 2)) for a, b in catalog]
+        # (change 47: with the saturated stars, for the wing and the shape only - the frames' transmission and cores are the catalogue's)
+        catalog_w, sat_s = list(catalog), {}
+        if reference_psf and len(catalog) >= 5 and hole_any.any():
+            nz_ = [max(float(1.4826 * np.nanmedian(np.abs(np.diff(ref_full[c][::2], axis=1)))) / math.sqrt(2.0), 1e-9) for c in range(channels)]
+            sat_s = self._saturated_stars(ref_all, cover, hole_any, catalog, nz_)
+            own = [q for q in catalog if all((q[0] - a) ** 2 + (q[1] - b) ** 2 > 9.0 for a, b in sat_s)]
+            catalog_w = own + list(sat_s)
+            # (a star clipped in some frames that findstar did report was centroided on its clipped core - 1.6 px off, Sh2-171's
+            # brightest - and stacked there in every frame that did not clip it)
+            if len(own) >= max(5, MIN_PSF_STARS):
+                catalog = own
+                self.last_run_info['reference_stars'] = len(catalog)
+                self.last_run_info['reference_catalog'] = [(round(float(a), 2), round(float(b), 2)) for a, b in catalog]
+            self.last_run_info['saturated_reference_stars'] = [(round(float(a), 2), round(float(b), 2)) for a, b in sat_s]
+        del hole_any, cover
         # PIPELINE (change 18): the optics' static halo.  IC 1805: 90-91 % of a star's light lies within 40 px, the rest
         # out to ~110 px (stack, 34 isolated stars).  A kernel ending at 40 px left that light to the latent, which grew a
         # halo just outside the kernel's reach - a moat round every bright star by contrast.  The halo is the same in
@@ -2858,11 +3729,12 @@ class ImageMMEngine:
         w_all = None
         chroma = None
         if psf_radial_wings and reference_psf and len(catalog) >= 5:
-            w_all = self._radial_wing_profile(ref_full.sum(0) if channels > 1 else ref_full[0], catalog, R=FAR_WING_R, bloom=int(bloom_grow))
-            chroma = self._wing_chroma(ref_full, catalog, R=FAR_WING_R, bloom=int(bloom_grow)) if channels > 1 else None
+            w_all = self._radial_wing_profile(ref_full.sum(0) if channels > 1 else ref_full[0], catalog_w, R=FAR_WING_R, bloom=int(bloom_grow),
+                                              fluxes={q: float(v[0].sum()) for q, v in sat_s.items()})
+            chroma = self._wing_chroma(ref_full, catalog_w, R=FAR_WING_R, bloom=int(bloom_grow)) if channels > 1 else None
             self.last_run_info['psf_wing_chroma'] = None if chroma is None else {int(c): [round(float(v), 3) for v in chroma[c][::5]] for c in range(channels)}
             for c in range(channels):
-                w_ = self._radial_wing_profile(ref_full[c], catalog, R=FAR_WING_R, bloom=int(bloom_grow))
+                w_ = self._radial_wing_profile(ref_full[c], catalog_w, R=FAR_WING_R, bloom=int(bloom_grow), fluxes={q: float(v[0][c]) for q, v in sat_s.items()})
                 if w_ is None:
                     w_ = w_all if (w_all is None or chroma is None) else (w_all[0] * chroma[c][:len(w_all[0])], w_all[1])
                 elif w_all is not None and channels > 1:
@@ -2893,18 +3765,32 @@ class ImageMMEngine:
         asym = {}
         if psf_asymmetry and reference_psf and len(catalog) >= 5:
             for c in range(channels):
-                a_ = self._nonradial_psf(ref_full[c], catalog)
+                a_ = self._nonradial_psf(ref_full[c], catalog_w, fluxes={q: float(v[1][c]) for q, v in sat_s.items()})
                 if a_ is not None:
                     asym[c] = a_
+        # (change 50) the wing is measured by ring medians, robust to neighbours far out; of a lopsided star's ring the median is not the mean
+        # the kernel needs.  Near the core the rings' fitted means are used, joined to the medians over the 4 px from ``r_norm``
+        for c in list(wings):
+            if c in asym and len(asym[c][4]) > 11:
+                M0, P_ = asym[c][4], wings[c][0].copy()
+                j0, j1 = 8, min(12, len(M0) - 1)
+                a_ = float(M0[j0:j1 + 1].sum()) / max(float(P_[j0:j1 + 1].sum()), 1e-30)
+                k = np.arange(1, j1 + 1)
+                t_ = np.clip((k - j0) / float(j1 - j0), 0.0, 1.0)
+                t_ = 0.5 - 0.5 * np.cos(np.pi * t_)
+                Q = a_ * P_
+                Q[k] = (1.0 - t_) * M0[k] + t_ * Q[k]
+                Q[0] = max(Q[0], Q[1])
+                wings[c] = (Q / max(float(Q[j0]), 1e-30), wings[c][1])
         self.last_run_info['psf_asymmetry'] = {int(c): {"stars": int(v[1]), "dipole": round(float(v[2]), 3), "angle_deg": round(float(v[3]), 1)}
                                                for c, v in asym.items()}
         far_asym = {}
         if psf_asymmetry and psf_radial_wings and reference_psf and len(catalog) >= 5:
             # (per channel: the lobe is not grey - M 31's brightest star, m1 0.13 / 0.15 / 0.22 in R / G / B at 26-40 px;
             # the channels' common lobe left a cyan glow on its bright side)
-            fa_all = self._far_nonradial(ref_full.sum(0) if channels > 1 else ref_full[0], catalog, R=FAR_WING_R, bloom=int(bloom_grow))
+            fa_all = self._far_nonradial(ref_full.sum(0) if channels > 1 else ref_full[0], catalog_w, R=FAR_WING_R, bloom=int(bloom_grow))
             for c in range(channels):
-                fa_c = self._far_nonradial(ref_full[c], catalog, R=FAR_WING_R, bloom=int(bloom_grow)) if channels > 1 else None
+                fa_c = self._far_nonradial(ref_full[c], catalog_w, R=FAR_WING_R, bloom=int(bloom_grow)) if channels > 1 else None
                 if fa_c is not None or fa_all is not None:
                     far_asym[c] = fa_c if fa_c is not None else fa_all
         self.last_run_info['psf_far_asymmetry'] = {int(c): {"stars": int(v[1]), "m1_max": round(v[2], 3), "angle_deg": round(v[3], 1), "rings": list(v[4])}
@@ -3033,7 +3919,16 @@ class ImageMMEngine:
                 hc = halos[c if c is not None else (1 if channels > 1 else 0)]
                 if hc is not None:
                     solved_k = self._attach_halo(solved_k, hc[0])
-                k_hr = self.psf_solver.solve_sr(solved_k, r, sigma=psf_sigma) if r > 1 else solved_k
+                k_hr = solved_k
+                if r > 1:
+                    # PIPELINE (change 53): fitted to the measured star image itself (Eq. 11), with the latent's whole resolution element.  The script
+                    # fits it to the native kernel, which has that element taken out already and is too sharp for a non-negative fine kernel at an even
+                    # factor: 8 % too low at the peak, 6 % too heavy at 3-10 px (x2, a Moffat star), and a clipped star got 0.83 x its light
+                    f_ = stacked[c].reshape(1, 1, *stacked[c].shape[-2:])
+                    if hc is not None:
+                        g_ = self.psf_solver.generate_gaussian_prior(latent_sigma)
+                        f_ = F.conv2d(solved_k, g_, padding=g_.shape[-1] // 2)
+                    k_hr = self.psf_solver.solve_sr(f_ / f_.sum(), r, sigma=math.hypot(float(psf_sigma), r * float(latent_sigma)))
                 if ca_w in wings and r == 1:
                     k_hr = self._attach_far_wing(k_hr[0, 0], wings[ca_w][0])[None, None]
                     if ca_w in far_asym:
@@ -3082,7 +3977,7 @@ class ImageMMEngine:
         if core_i.any():
             hp_ = x_lr - F.avg_pool2d(F.pad(x_lr, (1, 1, 1, 1), mode='replicate'), 3, stride=1)
             nz = [float(1.4826 * torch.median(torch.abs(hp_[0, c] - torch.median(hp_[0, c])))) / math.sqrt(8.0 / 9.0) for c in range(channels)]
-            km_i = torch.stack([kernel_list_hr[i] for i in active]).mean(0).cpu().numpy()
+            km_i, sr_off = self._native_kernel(torch.stack([kernel_list_hr[i] for i in active]).mean(0).cpu().numpy(), r, psf_sigma)
             # (change 35: the cores that are not stars, told apart before the stars are moved)
             self._point_initial(x_lr, core_i, latent_sigma, nz, valid=(m_sum[0] > 0).cpu().numpy(), kmean=km_i,
                                 valid_frac=(m_sum[0] / float(max(1, len(active)))).cpu().numpy(), extended=ext_core, move=False)
@@ -3117,7 +4012,7 @@ class ImageMMEngine:
                 say(idx + 1, n_imgs, f"frames next to the nucleus {idx + 1}/{n_imgs}")
             x_lr = torch.where(m_sum > 0, x_accum / torch.clamp(m_sum, min=1.0), all_accum / torch.clamp(all_sum, min=1.0))
             full = (n_sat > 0) & (n_sat >= all_sum)
-            if bool(full.any()) and not censor_saturated:
+            if bool(full.any()):
                 med = torch.from_numpy(np.nan_to_num(np.nanmedian(torch.stack(y_cens).numpy(), 0), nan=0.0)).to(dev, x_accum.dtype)
                 y_med = torch.zeros_like(x_accum).reshape(1, channels, -1)
                 y_med[0][:, e_idx] = med
@@ -3128,11 +4023,32 @@ class ImageMMEngine:
         mean_norm = torch.where(all_sum > 0, all_accum / torch.clamp(all_sum, min=1.0), torch.full_like(all_sum, float('nan')))[0].cpu().numpy() if saturated_photometry else None
         del all_accum, all_sum
         del x_accum
-        x = F.interpolate(x_lr, scale_factor=r, mode='nearest') if r > 1 else x_lr
-        if point_init and r == 1 and core_i.any():
-            x, pinfo = self._point_initial(x, core_i, latent_sigma, nz, valid=(m_sum[0] > 0).cpu().numpy(), kmean=km_i,
-                                           valid_frac=(m_sum[0] / float(max(1, len(active)))).cpu().numpy(), kernel=point_kernel)
+        star_pts = np.zeros((3, channels, height, width), np.float64) if censor_saturated else None
+        bright = None
+        if star_pts is not None and point_init:
+            if km_i is None:
+                hp_ = x_lr - F.avg_pool2d(F.pad(x_lr, (1, 1, 1, 1), mode='replicate'), 3, stride=1)
+                nz = [float(1.4826 * torch.median(torch.abs(hp_[0, c] - torch.median(hp_[0, c])))) / math.sqrt(8.0 / 9.0) for c in range(channels)]
+                km_i, sr_off = self._native_kernel(torch.stack([kernel_list_hr[i] for i in active]).mean(0).cpu().numpy(), r, psf_sigma)
+            bright = self._bright_stars(x_lr[0].cpu().numpy(), km_i, nz, latent_sigma)
+        x, placed = x_lr, []
+        if point_init and (star_pts is not None or r == 1) and (core_i.any() or bright):
+            x, pinfo = self._point_initial(x_lr, core_i, latent_sigma, nz, valid=(m_sum[0] > 0).cpu().numpy(), kmean=km_i,
+                                           valid_frac=(m_sum[0] / float(max(1, len(active)))).cpu().numpy(), kernel=point_kernel, points=star_pts, bright=bright, placed=placed)
             self.last_run_info['point_initial'] = pinfo
+        stars_hr = star_pts[0] if star_pts is not None else None
+        x_init = x
+        if r > 1:
+            # PIPELINE (change 52): the stars are fitted at the frames' resolution, with the fine grid's mean kernel as the frames see it, and
+            # placed on the fine grid as the point the model has there.  Without them a star clipped in every frame got 2.3 x its light (C 31, x2)
+            if placed:
+                x = torch.clamp(x - torch.from_numpy(star_pts[0].astype(np.float32)).to(dev)[None], min=0.0)
+            x = F.interpolate(x, scale_factor=r, mode='nearest')
+            if placed:
+                stars_hr = self._place_points(placed, channels, height, width, r, sr_off, math.hypot(float(psf_sigma), r * float(latent_sigma)))
+                x = x + torch.from_numpy(stars_hr.astype(np.float32)).to(dev)[None]
+            elif stars_hr is not None:
+                stars_hr = np.zeros((channels, 1, 1))
         ext_t = torch.from_numpy(ext_core).to(dev)[None, None] if (ext_core.any() and not censor_saturated) else None
         self.last_run_info['censored_extended_px'] = int(ext_core.sum())
         # PIPELINE (change 11, lower_bound): the Lower Bound Constraint Algorithm (Lanteri, Roche & Aime 2002; Roche
@@ -3177,6 +4093,14 @@ class ImageMMEngine:
                 # the sources: the reference stars and every core saturated in at least half its frames
                 from scipy.ndimage import label as _label, center_of_mass
                 core0 = ((sat_cnt >= 0.5 * torch.clamp(cov_cnt, min=1.0)) & (cov_cnt > 0)).cpu().numpy()
+                # (change 54: the fitted stars are off the image the background is measured on: no disc under them.  A plane over their disc lay above
+                # M 42's nebula in places, and the restoration could not go below it)
+                x_bg = x_lr
+                gone = np.zeros((0, 2))
+                if placed:
+                    x_bg = torch.clamp((x_init if r > 1 else x) - torch.from_numpy(star_pts[0].astype(np.float32)).to(dev)[None], min=0.0)
+                    gone = np.array([(q[1], q[0]) for q in placed], float)
+                left = lambda ps: [q for q in ps if not len(gone) or float(np.min(np.hypot(gone[:, 0] - q[0], gone[:, 1] - q[1]))) > 2.0]
                 pts = [(float(px), float(py)) for px, py in catalog]
                 if core0.any():
                     lab0, n0 = _label(core0)
@@ -3186,6 +4110,7 @@ class ImageMMEngine:
                     # (every star, not only the isolated catalogue: a faint star on the bulge that findstar or the isolation test left
                     # out kept the mesh under it and its moat - M 81 crop, -2.2 sigma)
                     pts += _detect_stars(x_lr[0, gch].detach().cpu().numpy(), s0[gch], pts)
+                pts = left(pts)
                 discs = []
                 prof = None
                 if star_disc_bound and kernel_list_hr is not None and len(active):
@@ -3194,7 +4119,7 @@ class ImageMMEngine:
                     ky_, kx_ = np.mgrid[:k_.shape[0], :k_.shape[1]]
                     kr_ = np.rint(np.hypot(ky_ - cy_, kx_ - cx_)).astype(int)
                     prof = np.array([k_[kr_ == j].mean() if (kr_ == j).any() else 0.0 for j in range(LOCAL_R_MAX + 2)]) / max(float(k_.max()), 1e-30)
-                src = self._source_mask(x_lr[0, gch].detach().cpu().numpy(), pts, s0[gch], radii=discs, psf_profile=prof) if pts else None
+                src = self._source_mask(x_bg[0, gch].detach().cpu().numpy(), pts, s0[gch], radii=discs, psf_profile=prof) if pts else None
                 if self._ext_core is not None:
                     # (a nucleus - the extended cores told apart from the stars - keeps the mesh, whatever its clipped peak says)
                     ec_ = self._ext_core
@@ -3202,7 +4127,7 @@ class ImageMMEngine:
                              for dx_, dy_, dr_, ext_ in discs]
                 self.last_run_info['bound_source_fraction'] = round(float(src.mean()), 4) if src is not None else 0.0
                 self.last_run_info['bound_star_discs'] = sum(1 for d_ in discs if not d_[3])
-                bg_map = self._local_background(x_lr, m_sum > 0, src, discs=discs if star_disc_bound else None)
+                bg_map = self._local_background(x_bg, m_sum > 0, src, discs=discs if star_disc_bound else None)
                 if r > 1:
                     bg_map = F.interpolate(bg_map, scale_factor=r, mode='bilinear', align_corners=False)
                 sig0 = torch.tensor(s0, device=dev, dtype=x.dtype)[None, :, None, None]
@@ -3223,6 +4148,15 @@ class ImageMMEngine:
         if cens_lb is not None:
             cens_lb = F.interpolate(cens_lb, scale_factor=r, mode='nearest') if r > 1 else cens_lb
             lb = torch.maximum(lb, cens_lb)
+        # PIPELINE (change 45): the saturated stars as point sources in the lower bound: x = b + stars + u, u >= 0 (a point-source and an
+        # extended component restored together: Hook & Lucy 1994; Magain, Courbin & Sohy 1998, ApJ 494, 472).  The core holds no data and
+        # the measured wings (C 31's brightest star: a point to 3 % from 7 to 11 px, in every channel) are explained as well by a point as by a
+        # smear over the whole plateau; the update chose the smear - half the star's green light, a green core and ripples round it.
+        # Nothing is painted: every measured pixel is still fitted, round the star and under its wings
+        stars_t = star_img = star_tol = None
+        if stars_hr is not None and stars_hr.any():
+            stars_t = torch.from_numpy(stars_hr.astype(np.float32)).to(dev)[None]
+            lb = lb + stars_t
         # Stop Criterion Mask: effective if present in > mu fraction of frames
         m_eff_lr = (m_sum / float(max(len(active), 1)) > float(mu)).to(x.dtype)
         vfrac = (m_sum[0] / float(max(1, len(active)))).cpu().numpy()
@@ -3234,6 +4168,15 @@ class ImageMMEngine:
 
         k_size = int(kernel_list_hr[active[0]].shape[-1])
         conv = FFTConv(height * r, width * r, k_size, 'constant' if self.formal_mode else 'reflect', dev)
+        if stars_t is not None:
+            # (change 49) a bright star's image is not the frames' mean kernel to better than 5-20 % of a ring's light (its place in the field,
+            # its colour), and the update fitted that: 1 % of C 31's brightest star became arcs at 7-10 px and a checkerboard of single pixels up to 380
+            # sigma of the sky.  Its measured difference (``_point_initial``) is part of the star, taken off the frames; damping the
+            # update there instead (White 1994) kept the sky round every such star a smooth disc.  Damped are only the rings next to the plateau, where
+            # the kernel's error is over 3 sigma of the sky
+            star_img = torch.from_numpy(star_pts[1].astype(np.float32)).to(dev)[None]
+            star_tol = torch.from_numpy(star_pts[2].astype(np.float32)).to(dev)[None] if star_pts[2].any() else None
+        del star_pts, stars_hr
         u_prev = None
         total_steps = iterations * len(active)
         chi2_t: dict = {}
@@ -3252,10 +4195,13 @@ class ImageMMEngine:
             x_hat = conv.rfft(x)
             num_hat = torch.zeros_like(x_hat[0])
             den_hat = torch.zeros_like(x_hat[0])
+            tol_hat = torch.zeros_like(x_hat[0]) if star_tol is not None else None
 
             for i, d, sat in frames(active):
                 check()
                 m_batch, y_batch = self._mask_and_norm(d, norm_factor, sat_norm, sat, i)
+                if star_img is not None:
+                    y_batch = y_batch - star_img
                 k_hat = conv.kernel_hat(kernel_list_hr[i])
 
                 # --- FORWARD MODEL ---
@@ -3265,12 +4211,12 @@ class ImageMMEngine:
                 # (pulling the core up) and carries no information above it.  With the script's plain mask a star
                 # saturated in every frame has no data in its core and the update drained it to the sky.
                 if censor_saturated:
-                    cens = sat & torch.isfinite(d) & (prediction_lr < y_batch)
+                    cens = self._clipped(d, sat) & (prediction_lr < y_batch)
                     m_batch = torch.maximum(m_batch, cens.to(m_batch.dtype))
                 elif ext_t is not None:
                     # (change 35) a saturated patch that is not a star - a galaxy nucleus - is censored data: as missing
                     # data the update drained it to the lower bound
-                    cens = sat & ext_t & torch.isfinite(d) & (prediction_lr < y_batch)
+                    cens = self._clipped(d, sat) & ext_t & (prediction_lr < y_batch)
                     m_batch = torch.maximum(m_batch, cens.to(m_batch.dtype))
                 v_src = torch.clamp(prediction_lr, min=0.0) if variance_from == "model" else y_batch
                 if ptc is not None:
@@ -3305,10 +4251,13 @@ class ImageMMEngine:
 
                 # --- BACKWARD (Adjoint) ---
                 # Term 1: F^T D^T (W * y);  Term 2: F^T D^T (W * D F x)
-                terms = torch.cat([self.upsample_adjoint(W_lr * y_batch, r), self.upsample_adjoint(W_lr * prediction_lr, r)], 0)
+                terms = torch.cat([self.upsample_adjoint(W_lr * y_batch, r), self.upsample_adjoint(W_lr * prediction_lr, r)]
+                                  + ([self.upsample_adjoint(W_lr * star_tol, r)] if star_tol is not None else []), 0)
                 spec = conv.correlate_hat(terms, k_hat)
                 num_hat += spec[0]
                 den_hat += spec[1]
+                if star_tol is not None:
+                    tol_hat += spec[2]
                 del spec, terms, W_lr, psi_lr, prediction_lr, m_batch, y_batch, v_batch, k_hat, d, sat
 
                 current_step += 1
@@ -3316,7 +4265,11 @@ class ImageMMEngine:
 
             numerator = conv.back(num_hat)[None]
             denominator = conv.back(den_hat)[None]
-            del num_hat, den_hat, x_hat
+            if star_tol is not None:                                # (on the frames' sum: one frame's noise is above the tolerance)
+                g_ = numerator - denominator
+                numerator = denominator + torch.sign(g_) * torch.clamp(torch.abs(g_) - conv.back(tol_hat)[None].clamp(min=0.0), min=0.0)
+                del g_
+            del num_hat, den_hat, tol_hat, x_hat
             if k == FRAME_REJECT_ITER - 1 and chi2_t:
                 # PIPELINE (change 22): frames the model cannot fit (patchy cloud, a sky changing across the frame:
                 # M 31 2026-10-21 frames at chi2 30-65 among frames at 0.5-1) leave the restoration from here on - the
@@ -3366,6 +4319,8 @@ class ImageMMEngine:
                 lb = torch.clamp(bg_map - float(bound_sigma) * sig_now, min=0.0)
                 if cens_lb is not None:
                     lb = torch.maximum(lb, cens_lb)
+                if stars_t is not None:
+                    lb = lb + stars_t
             # Apply
             x = lb + torch.clamp(x - lb, min=0.0) * ratio
             x = torch.nan_to_num(x, nan=EPSILON)
@@ -3377,10 +4332,12 @@ class ImageMMEngine:
                 torch.cuda.empty_cache()
             gc.collect()
 
-        pool.shutdown(wait=False)
         if not self.last_run_info['converged']:
             self.last_run_info['iters_done'] = iterations
 
+        if residual:
+            x = self._add_residual(x, bg_map if str(lower_bound) == "local" else None, frames(list(active)), kernel_list_hr, conv, norm_factor, sat_norm, check, len(active), star_img, r)
+        pool.shutdown(wait=False)
         # (the restoration as fitted, before the saturated cores are rewritten: what the wing calibration measures)
         self._x_fitted = (x[0].detach().cpu().numpy() * norm_factor).astype(np.float32)
         if saturated_photometry and sat_core.any() and r == 1:

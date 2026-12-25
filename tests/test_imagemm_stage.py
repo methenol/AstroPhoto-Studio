@@ -38,10 +38,10 @@ def test_the_measured_fixes_ship_in_the_position_they_were_measured_to():
     moved on the C 49 A/B (0.71 -> 0.82 of the stack's r0-12 star light kept), which is not a regression."""
     shipped = {"variance_from": "model", "per_channel_psf": True, "latent_sigma": 1.0, "lower_bound": "local",
                "reference_psf": True, "photometry": True, "noise_model": "ptc", "huber_sigma": 2.0, "bound_sigma": 1.0,
-               "bloom_grow": 4, "point_init": True, "point_kernel": True, "saturated_photometry": True,
+               "bloom_grow": 0, "point_init": True, "point_kernel": True, "saturated_photometry": False,
                "psf_asymmetry": True, "psf_radial_wings": True,
                # and the four the shipped configuration leaves off (change notes in veralux_imagemm's DEFAULTS say why)
-               "censor_saturated": False, "halo": False, "saturated_points": False, "psf_wings": False}
+               "censor_saturated": True, "residual": True, "halo": False, "saturated_points": False, "psf_wings": False}
     kw = S.map_params({})
     assert {k: kw[k] for k in shipped} == shipped, {k: (kw[k], v) for k, v in shipped.items() if kw.get(k) != v}
     assert S.map_params({"imagemm_delta": 2.0, "imagemm_max_iters": 2000, "imagemm_n2n": True}) == kw  # the 1.x keys are ignored

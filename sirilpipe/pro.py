@@ -51,7 +51,7 @@ import time
 import cv2
 import numpy as np
 
-from . import config, export as export_mod, finish, fitsio, gates, nbn, tools, workflow
+from . import config, export as export_mod, finish, fitsio, gates, haleak, nbn, tools, workflow
 from .siril import SirilError, SirilRunner
 from .tools import ToolError, ToolUnavailable
 from .util import Cancelled
@@ -502,7 +502,10 @@ class Finisher:
     chain records (nothing but the export's sidecar reads them)."""
 
     def __init__(self, work: str, header, p: dict, dual: bool, *, external: bool = True, progress=None, checkpoint=None, tick=None, device: str = "auto",
-                 steps=None, keep_pictures: bool = True, coverage: np.ndarray | None = None, memo: StepMemo | None = None, measure_steps: bool = True):
+                 steps=None, keep_pictures: bool = True, coverage: np.ndarray | None = None, memo: StepMemo | None = None, measure_steps: bool = True,
+                 ha_leak: dict | None = None):
+        self.ha_leak = ha_leak                                  # haleak.of_restore: the Ha in green and blue of this sensor and filter
+        self.leak_removed = False                               # taken out of the linear data by this run (``remove_ha_leak``)
         self.memo = memo if steps is None else None             # the export's _Steps log every step as it runs: never replayed
         self.measure_steps = measure_steps
         if self.memo is not None:
@@ -716,6 +719,28 @@ class Finisher:
 
     def stretch(self, base: np.ndarray) -> np.ndarray:
         return self.stretch_prepared(self.prepare_linear(base))
+
+    def leak_palette(self) -> bool:
+        """Whether the palette needs an OIII free of Ha: Ha and OIII in other colours than their own, by our own mapping (a Hubble formula chosen by name
+        and NBN are those scripts' own pictures, from the channels as they are)."""
+        pal = self.palette_name()
+        scripted = pal in HUBBLE_PALETTES and str(self.p.get("hubble_formula", "auto") or "auto") != "auto"
+        return self.dual and pal in REMAPPED_PALETTES and pal != "nbn" and not scripted
+
+    def leak_known(self) -> bool:
+        """The palette needs the leak out and the sensor's curves say how much it is: ``remove_ha_leak`` after ``prepare_linear``."""
+        return bool(self.leak_palette() and self.ha_leak and "g" in self.ha_leak)
+
+    def remove_ha_leak(self, base: np.ndarray) -> np.ndarray:
+        """The Ha that the sensor's green and blue filters let through, out of G and B while the data is linear (``haleak``): after the stretch the leak is no
+        longer a fixed fraction of the red."""
+        sm = finish._sky_mask(finish.luminance(base), edge=finish.EDGE_CROP)
+        sky = np.array([float(np.median(c[sm])) if sm.sum() > 100 else float(np.median(c)) for c in base], np.float32)
+        out = haleak.remove(base, self.ha_leak, sky)
+        self.record("Ha leak (linear)", "haleak (SPCC curves)", out, linear=True, params={k: self.ha_leak[k] for k in ("g", "b", "sensor", "filter", "white_ref")},
+                    commands=[f"G - {self.ha_leak['g']:g} (R - sky), B - {self.ha_leak['b']:g} (R - sky)"],
+                    source="Siril SPCC database: the sensor's G and B response to 656.28 nm over its R response, channels scaled to the white reference")
+        return out
 
     def prepare_linear(self, base: np.ndarray) -> np.ndarray:
         """The linear steps before the stretch: colour gradient, background neutralisation, banding (none of them reads a stretch setting)."""
@@ -1353,7 +1378,7 @@ class Finisher:
             # every other palette of the menu rendered as NBN - the preview "stuck" in NBN whatever palette was picked
             # a Hubble formula chosen by name is the script's own picture: nothing of ours before or after it
             scripted = pal in HUBBLE_PALETTES and str(p.get("hubble_formula", "auto") or "auto") != "auto"
-            if pal in REMAPPED_PALETTES and pal != "nbn" and not scripted:  # (NBN normalises itself)
+            if self.leak_palette():                              # (NBN normalises itself)
                 arr = self._normalise_oiii(arr, boost)
             if pal == "nbn":
                 out = self._palette_nbn(arr, boost)
@@ -1461,14 +1486,18 @@ class Finisher:
     def _normalise_oiii(self, arr: np.ndarray, boost: float) -> np.ndarray:
         """(Ha, OIII, OIII) with the OIII at the level of the Ha (``nbn.normalise_oiii``), for the palettes that give the two lines different colours."""
         t0 = time.time()
-        # the Ha that leaks through the green and blue filters is taken out first (Hubble_Palette_from_Dual-Band_OSC.py's Improved formula), about the
-        # sky's level so that the sky keeps it: raised to the level of Ha, the leak would be raised with the OIII and grey the whole nebula
+        # the Ha that leaks through the green and blue filters is taken out first: raised to the level of Ha, the leak would be raised with the OIII and
+        # grey the whole nebula.  Done on the linear data when the sensor's curves are known (``remove_ha_leak``); else here, with the 0.3 of
+        # Hubble_Palette_from_Dual-Band_OSC.py's Improved formula, about the sky's level so that the sky keeps it
         sky = float(np.median(arr[0]))
-        o = np.clip(0.5 * (arr[1] + arr[2] - 0.3 * (arr[0] - sky)), 0.0, 1.0)
+        leak = 0.0 if self.leak_removed else 0.3
+        o = np.clip(0.5 * (arr[1] + arr[2] - leak * (arr[0] - sky)), 0.0, 1.0)
         o = nbn.denoise_line(o, finish._sky_mask(finish.luminance(arr), edge=finish.EDGE_CROP))
         out = np.stack([arr[0], (n := nbn.normalise_oiii(arr[0], o, boost)), n]).astype(np.float32)
-        self.record("OIII normalisation", "NarrowbandNormalization.py (nbn.normalise_oiii)", out, commands=[f"nbn.normalise_oiii(Ha=R, OIII=(G+B-0.3*(R-{sky:.4f}))/2, starlet 8-128 px garrote 3 sigma, boost={boost:g})"], seconds=time.time() - t0,
-                    params={"oiii_boost": boost, "derived": nbn.info(np.stack([arr[0], o, o], -1), oiii_boost=boost)},
+        self.record("OIII normalisation", "NarrowbandNormalization.py (nbn.normalise_oiii)", out, commands=[f"nbn.normalise_oiii(Ha=R, OIII=(G+B-{leak:g}*(R-{sky:.4f}))/2, starlet 8-128 px garrote 3 sigma, boost={boost:g})"], seconds=time.time() - t0,
+                    params={"oiii_boost": boost, "ha_leak": "removed on the linear data" if self.leak_removed else
+                            f"0.3 of the stretched red (Improved formula): {(self.ha_leak or {}).get('why', 'sensor curves not given')}",
+                            "derived": nbn.info(np.stack([arr[0], o, o], -1), oiii_boost=boost)},
                     source="NarrowbandNormalization (Blanshan / Cranfield; Cuiv's script): OIII to the mean and average deviation of Ha before the palette maps them")
         return out
 
@@ -1822,6 +1851,9 @@ class Finisher:
                     note="shown through a linked autostretch")
         k = repr(("starless", self.dual)) if self.memo is not None else None
         s, k = self._step("linear", self.prepare_linear, base, k)
+        self.leak_removed = self.leak_known()
+        if self.leak_removed:                                    # (its own key: a palette change re-stretches only when this changes)
+            s, k = self._step("Ha leak", self.remove_ha_leak, s, None if k is None else repr((k, self.ha_leak["g"], self.ha_leak["b"])))
         s, k = self._step("stretch", self.stretch_prepared, s, k)
         s, k = self._step("highlights", self.highlights, s, k)
         pre = s

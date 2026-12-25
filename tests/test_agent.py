@@ -161,7 +161,8 @@ def test_task_runs_against_fake_omp_and_queues(env):
     assert 'restrictedFolders' in cfg and '"/app/sirilpipe"' in cfg and '"*/app/webui*", approval: deny' in cfg
     assert os.path.isfile(os.path.join(m.workspace, ".omp", "skills", "processing-workflow", "SKILL.md"))
     # the bridge starts, the kickoff prompt is sent, the fake turn streams into the chat
-    assert _wait(lambda: m.bridges.get(tid) and len([e for e in m.bridges[tid].chat.entries if e["kind"] == "tool"]) >= 1)
+    # (a finished call: its images and status come with the end of it, after the entry itself)
+    assert _wait(lambda: m.bridges.get(tid) and any(e["kind"] == "tool" and "captures" in e for e in m.bridges[tid].chat.entries))
     b = m.bridges[tid]
     kinds = [e["kind"] for e in b.chat.entries]
     assert "user" in kinds and "assistant" in kinds
@@ -613,7 +614,7 @@ def test_the_craft_tools_run_through_the_agents_own_interface(env):
         return c.post(f"/mcp/{tid}", json={"jsonrpc": "2.0", "id": 3, "method": method, "params": params}, headers=h).json()["result"]
     tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
     assert {"normalise_subs", "blend_exposures"} <= set(tools)
-    assert {"survey_bge", "hms", "palette", "own_colour"} <= set(tools["run_tool"]["inputSchema"]["properties"]["tool"]["enum"])
+    assert {"survey_bge", "hms", "ha_leak", "palette", "own_colour"} <= set(tools["run_tool"]["inputSchema"]["properties"]["tool"]["enum"])
     assert "linear" in tools["quality_report"]["inputSchema"]["properties"]
     work = m.ctx(tid).work_dir if hasattr(m, "ctx") else os.path.join(m.task_dir(tid), "work")
     os.makedirs(work, exist_ok=True)

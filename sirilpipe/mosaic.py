@@ -265,7 +265,7 @@ def stack_native(s, manifest: dict, sp: dict, progress) -> tuple[np.ndarray, fit
     if s.fs is None:
         s.scan(progress)
     units = s._make_units(True, False)
-    s._ensure_masters(units, progress)
+    s._ensure_masters(units, progress, dark_scaling=s._dark_scaling_param(sp) is not False)
     workflow.clean_process_dir(s.process)                               # (keeps what _ensure_masters just made)
     n = sum(len(u.frames) for u in units)
     runner = _runner(s, progress)

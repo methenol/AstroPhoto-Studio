@@ -388,12 +388,12 @@ def choose(fs: FrameSet, masters: list[Master], prefs: dict | None = None) -> di
                 how += f" ({best[0].temp:g} C vs lights {temp:.1f} C, delta {dt:.1f} C)"
                 if dt > 5.0:
                     notes.append(f"dark temperature differs by {dt:.1f} C from the lights (> 5 C); "
-                                 "hot-pixel correction (-cc=dark) copes, thermal signal is not scaled.")
+                                 "its pixel pattern is scaled to the lights (dark_scaling) and hot pixels are corrected (-cc=dark).")
             report["dark"] = _as_choice(best, how, dt)
             dark = best
         elif not pool and any(m.kind == "dark" for m in comp):
             notes.append(f"darks exist but none at exposure {f0.exptime:g} s / gain {f0.gain:g}; "
-                         "no dark used (darks are never scaled).")
+                         "no dark used (a dark is never scaled to another exposure or gain).")
     elif dark is not False:
         report["dark"] = _as_choice(dark, "chosen by hand")
         lv, light = _level(dark.path), _lights_level(fs)

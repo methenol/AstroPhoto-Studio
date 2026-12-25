@@ -244,6 +244,192 @@ def test_radial_wing_profile_joins_saturated_stars_and_skips_a_bulge():
     assert used >= 10
 
 
+def test_radial_wing_ends_where_the_stars_do_not_show_it():
+    """A few faint stars on noise and lumpy nebula: beyond the radius their light is lost in the noise the wing goes on as a falling power law, not
+    as the noise's positive half (Sh2-171 crop 2026-12-24: 3-14 % of the 8 px ring out to 70 px).  Many bright stars keep the wing they show."""
+    from scipy.ndimage import gaussian_filter
+    n, r = 700, np.arange(81)
+    cat = [(120 + 230 * (k % 3) + 0.3, 120 + 230 * (k // 3) + 0.6) for k in range(9)]
+    true = (1.0 + r ** 2 / 2.5 ** 2) ** (-2.2)
+    true /= true[8]
+    seen = 0
+    for seed in range(8):
+        for a in (0.7, 60.0):
+            rng = np.random.default_rng(seed)
+            lumps = gaussian_filter(rng.normal(0, 1, (n, n)), 6.0)
+            img = 0.1 + rng.normal(0, 0.002, (n, n)) + 0.0015 * lumps / lumps.std()
+            for cx, cy in cat:
+                img += _moffat(n, cx, cy, a)
+            got = V.ImageMMEngine._radial_wing_profile(img, cat, R=80, bloom=0)
+            if got is None:                                                    # (too few stars above the noise at 8 px)
+                continue
+            P, end = got[0], int(np.flatnonzero(got[0]).max())
+            if a < 1:
+                seen += 1
+                far = P[40:end]
+                assert (np.diff(far) <= 1e-12).all() and (P * r)[40:].sum() < 0.08 * (P * r).sum(), (seed, (P * r)[40:].sum() / (P * r).sum())
+            else:
+                assert end > 25 and all(abs(P[k] / true[k] - 1.0) < 0.15 for k in (9, 12, 16, 20)), (seed, end)
+    assert seen >= 4
+
+
+def _kernel_window(n=209, skew=0.0):
+    yy, xx = np.mgrid[:n, :n] - n // 2
+    k = (1.0 + (xx ** 2 + yy ** 2) / 2.5 ** 2) ** -2.5
+    k = k * (1.0 + skew * yy / np.maximum(np.hypot(xx, yy), 1.0))
+    return k / k.sum()
+
+
+@pytest.mark.parametrize("at", [(0.0, 0.0), (0.5, 0.5), (-0.37, 1.21)])
+def test_a_clipped_star_is_fitted_on_the_pixels_that_hold_data(at):
+    """Place to 0.05 px and flux to 2 % with the core clipped out, also for a centre between four pixels (its ring 0 has no pixel: NaN once)."""
+    from scipy.ndimage import shift
+    rng = np.random.default_rng(1)
+    K = np.stack([_kernel_window()] * 3)
+    flux = [900.0, 1500.0, 600.0]
+    D = np.stack([f * shift(K[0], at, order=3) + 0.1 for f in flux]) + rng.normal(0, 0.005, (3, 209, 209))
+    use = D < 0.35 * D.max()
+    fit = V.ImageMMEngine._fit_point(D, K, use, [0.005] * 3, (0.0, 0.0), 25.0)
+    assert fit is not None and np.hypot(fit[0][0] - at[0], fit[0][1] - at[1]) < 0.05
+    assert all(abs(a / b - 1.0) < 0.02 for a, b in zip(fit[1], flux)) and all(np.isfinite(e).all() for e in fit[3])
+
+
+def test_a_clipped_star_on_a_nebula_is_a_star_and_a_galaxy_nucleus_is_not():
+    yy, xx = np.mgrid[:209, :209] - 104.0
+    r = np.hypot(xx, yy)
+    rng = np.random.default_rng(2)
+    K = np.stack([_kernel_window()] * 3)
+    noise = rng.normal(0, 0.005, (3, 209, 209))
+    star = 2000.0 * K + 0.02 * xx + 5.0 + noise
+    bulge = np.stack([60.0 * np.exp(-(r / 6.0) ** 0.5)] * 3) + noise
+    for r_hole in (4.0, 7.0, 10.0):
+        use = np.stack([r > r_hole] * 3)
+        assert V.ImageMMEngine._is_point(star, K, use, [0.005] * 3, (0.0, 0.0), r_hole)
+        assert not V.ImageMMEngine._is_point(bulge, K, use, [0.005] * 3, (0.0, 0.0), r_hole)
+
+
+def test_a_neighbour_star_is_told_from_an_arc_of_kernel_error():
+    K = _kernel_window()
+    yy, xx = np.mgrid[:209, :209] - 104.0
+    r, th = np.hypot(xx, yy), np.arctan2(yy, xx)
+    tol = np.where(r < 14, 0.05, 0.0)
+    mate = np.roll(8.0 * K, (0, 9), (0, 1))
+    arc = 0.5 * np.exp(-0.5 * ((r - 9.0) / 0.7) ** 2) * (np.abs(th) < 1.2)
+    got = V.ImageMMEngine._neighbours(mate, K, r, tol, 0.005)
+    assert got[104, 113] and got.sum() < 400 and not V.ImageMMEngine._neighbours(arc, K, r, tol, 0.005).any()
+
+
+def test_the_kernel_error_is_told_by_the_stars_bright_enough_to_show_it():
+    """Faint stars read 0 where their error is under the noise: voting there, they left the brightest star its rings."""
+    def star(flux):
+        light = [flux * 0.5 ** k for k in range(20)]
+        return ((0, 0), [flux], 0.05, [np.array([0.1 * v if 0.1 * v > 1.0 else 0.0 for v in light])], [np.array(light)], [[0, 0, 0]])
+    e = V.ImageMMEngine._kernel_error([star(f) for f in (1e5, 9e4, 8e4) + (200.0,) * 12], [1.0])
+    assert np.allclose(e[0, :10], 0.1, atol=0.005) and 0.05 < e[0, 19] < 0.12       # (goes on at the last measured share)
+    assert V.ImageMMEngine._kernel_error([star(1e4)] * 2, [1.0]) is None
+
+
+def test_the_background_under_a_disc_stays_in_the_range_it_was_fitted_on():
+    """Free pixels on one side only, on a bright star's steep halo: the plane ran far below the sky across the disc (C 34, doubled grain)."""
+    yy, xx = np.mgrid[:120, :120].astype(np.float64)
+    img = (1.0 + 40.0 / (1.0 + ((xx - 95) ** 2 + (yy - 60) ** 2) / 40.0)).astype(np.float32)
+    img[:, :68] = np.nan
+    out = V._star_disc_background(np.ones((120, 120), np.float32), img, [(60.0, 60.0, 10.0, False)])
+    assert out.min() > 0.9
+
+
+@pytest.mark.parametrize("r", [2, 3])
+def test_the_fine_grids_kernel_gives_the_measured_star_image(r):
+    """Fitted to the native kernel instead of the star image it was 8 % too low at the peak and 6 % too heavy at 3-10 px (x2): a clipped star,
+    judged by its wings, then got 0.83 x its light."""
+    f = _moffat(81, 40, 40, 1.0)
+    f = f / f.sum()
+    e = V.ImageMMEngine("cpu")
+    s = math.hypot(1.0, r)                                             # (as run_imagemm: the latent's whole resolution element)
+    h = e.psf_solver.solve_sr(V._torch()[0].from_numpy(f.astype(np.float32))[None, None], r, sigma=s)[0].numpy()
+    km, off = e._native_kernel(h, r, s)
+    q = np.pad(km[0], (81 - km.shape[-1]) // 2)
+    yy, xx = np.mgrid[:81, :81] - 40.0
+    rr = np.hypot(yy, xx)
+    for a, b in ((0, 1), (1, 3), (3, 6), (6, 10), (10, 14)):
+        ring = (rr >= a) & (rr < b)
+        assert abs(q[ring].sum() / f[ring].sum() - 1.0) < 0.03, (a, b)
+    # a point placed on the fine grid arrives in the frames at its place, with its flux
+    x = e._place_points([(60.3, 58.6, [7.0])], 1, 120, 120, r, off, s)
+    conv = V.cv2.filter2D(x[0], -1, h[0][::-1, ::-1].astype(np.float64), borderType=V.cv2.BORDER_CONSTANT)
+    lo = conv.reshape(120, r, 120, r).mean((1, 3))
+    yy, xx = np.mgrid[:120, :120]
+    near = np.hypot(yy - 60.3, xx - 58.6) < 12
+    assert abs(lo.sum() - 7.0) < 0.05
+    assert abs((lo * near * yy).sum() / (lo * near).sum() - 60.3) < 0.08 and abs((lo * near * xx).sum() / (lo * near).sum() - 58.6) < 0.08
+
+
+@pytest.mark.parametrize("r", [1, 2])
+def test_bright_stars_come_out_as_points_on_the_skys_own_grain(tmp_path, r):
+    """Clipped and unclipped bright stars, a close pair among them, with an image that differs from the mean kernel: points with their light, and
+    round them the sky's level and grain - no disc, no dark ring, no arcs (the grey discs of 2026-12-24).  The second star of the pair,
+    beyond 5 half-widths but inside the first one's fit, kept 57 % of its light while they were fitted apart."""
+    rng = np.random.default_rng(5)
+    N = 280
+    base = [(50.2, 51.3, 42.0), (230.4, 52.1, 39.0), (51.1, 229.6, 36.0), (229.7, 230.2, 45.0), (140.3, 48.2, 39.0), (48.4, 140.1, 42.0), (231.2, 141.4, 36.0)]
+    bright = [(140.4, 140.7, 400.0), (151.6, 142.2, 90.0)]
+    img = np.zeros((N, N))
+    for x, y, a in base:
+        img += _moffat(N, x, y, a)
+    for x, y, a in bright:                                             # (2 % of the light one-sided: not in the mean kernel)
+        m = _moffat(N, x, y, a)
+        yy, xx = np.mgrid[:N, :N]
+        img += m * (1.0 + 0.1 * np.sin(2 * np.arctan2(yy - y, xx - x)))
+    T, sig, clip = 12, 0.02, 60.0
+    st = V.FrameStore(str(tmp_path / "f.npy"), (T, 1, N, N))
+    for t in range(T):
+        f = img + 0.5 + rng.normal(0, 1, (N, N)) * np.sqrt(sig ** 2 + 2e-4 * img)
+        st.sat[t] = f >= clip
+        st.data[t, 0] = np.minimum(f, clip)
+        st.stars[t] = [(x, y) for x, y, _ in base]
+    out = V.ImageMMEngine("cpu").run_imagemm(st, iterations=40, upscale_factor=r, log=lambda m: None)[0]
+    yy, xx = (np.mgrid[:N * r, :N * r] - V.sr_origin(r)) / r         # (in the frames' pixels)
+    rr = np.minimum(*[np.hypot(xx - x, yy - y) for x, y, _ in bright])
+    far = np.minimum.reduce([np.hypot(xx - x, yy - y) for x, y, _ in base + bright]) > 28
+    mad = lambda v: 1.4826 * np.median(np.abs(v - np.median(v)))
+    for a, b in ((6, 9), (9, 13), (13, 18)):
+        ring = (rr > a) & (rr <= b)
+        assert abs(np.median(out[ring]) - np.median(out[far])) < 1.5 * mad(out[far]), (a, b)
+        assert 0.4 < mad(out[ring]) / mad(out[far]) < 2.0, (a, b)
+        assert np.quantile(np.abs(out[ring] - np.median(out[far])), 0.98) < 8.0 * mad(out[far]), (a, b)
+    for x, y, a in bright:
+        near = np.hypot(xx - x, yy - y) <= 4.0
+        true = _moffat(N, x, y, a).sum()
+        assert abs((out[near] - np.median(out[far])).sum() / r ** 2 / true - 1.0) < 0.10, (x, y)
+
+
+def test_a_close_double_is_not_made_one_star():
+    """Two stars 2.6 px apart: as one point with an image of its own the second was lost (C 34).  A single star, also on nebula, is a point."""
+    import torch
+    rng = np.random.default_rng(3)
+    n, sig = 420, 0.005
+    k = np.stack([_kernel_window(81)] * 3).astype(np.float32)
+    seen = V.cv2.GaussianBlur(k[0], (0, 0), 1.0).astype(np.float64)    # (the image of a star: the kernel and the latent's element)
+    from scipy.ndimage import shift
+    x = np.zeros((3, n, n))
+    yy, xx = np.mgrid[:n, :n]
+    x += 0.3 + 0.0005 * xx
+    singles, double = [(120, 120), (120, 300), (300, 120)], (300, 300)
+    for cy, cx in singles:
+        x[:, cy - 40:cy + 41, cx - 40:cx + 41] += 60.0 * shift(seen, (0.3, -0.2), order=3)
+    cy, cx = double
+    for dx, f in ((-1.3, 34.0), (1.3, 26.0)):
+        x[:, cy - 40:cy + 41, cx - 40:cx + 41] += f * shift(seen, (0.0, dx), order=3)
+    x += rng.normal(0, sig, x.shape)
+    placed = []
+    V.ImageMMEngine._point_initial(torch.from_numpy(x.astype(np.float32))[None], np.zeros((n, n), bool), 1.0, [sig] * 3,
+                                   valid=np.ones((3, n, n), bool), valid_frac=np.ones((3, n, n)), kmean=k, kernel=True,
+                                   points=np.zeros((3, 3, n, n)), bright=[(300, 300)] + [(b, a) for a, b in singles], placed=placed)
+    got = sorted((round(p[0]), round(p[1])) for p in placed)
+    assert got == sorted(singles), got
+    assert all(abs(f / 60.0 - 1.0) < 0.02 for p in placed for f in p[2])
+
+
 def test_bloom_zone_next_to_a_saturated_core_is_missing_data(tmp_path):
     """Light spilled next to a full well (more than the PSF puts there) must not become a shell of light in the latent:
     the pixels within bloom_grow px of a frame's saturated pixels are left out of the fit."""

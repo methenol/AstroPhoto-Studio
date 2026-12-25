@@ -313,9 +313,13 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
         tuned[key] = new
         steps.append({"step": key, "from": p0.get(key), "to": new, "measured": measured, "before": before, "after": after, "target": target, "why": why})
 
+    leak_removed = False
+
     def F(extra: dict, external: bool = False):
-        return pro.Finisher(work, layers.header, {**p0, **tuned, **extra}, dual, external=external, checkpoint=checkpoint, keep_pictures=False,
-                            coverage=getattr(layers, "coverage", None))
+        f = pro.Finisher(work, layers.header, {**p0, **tuned, **extra}, dual, external=external, checkpoint=checkpoint, keep_pictures=False,
+                         coverage=getattr(layers, "coverage", None), ha_leak=getattr(layers, "ha_leak", None))
+        f.leak_removed = leak_removed
+        return f
 
     base = layers.base
     lum_lin = finish.luminance(base)
@@ -368,10 +372,12 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
     # ---- 1. stretch tool and strength ------------------------------------------------------------------------------------------------
     tick("stretch tools")
     prepared = F({}).prepare_linear(base)                      # colour gradient / neutralisation / banding: no stretch setting reads them
+    if F({}).leak_known():                                     # as Finisher.run does for this palette (palette auto: decided with the palette)
+        prepared, leak_removed = F({}).remove_ha_leak(prepared), True
 
-    def render_stretch(extra: dict) -> np.ndarray:
+    def render_stretch(extra: dict, src: np.ndarray | None = None) -> np.ndarray:
         f = F({"hdr": 0.0, **extra})
-        return f.highlights(f.stretch_prepared(prepared))
+        return f.highlights(f.stretch_prepared(prepared if src is None else src))
 
     cands: list[dict] = []
     grid = [("statstretch", {"stretch_boost": v}) for v in STAT_BOOSTS] + [("ghs2", {"ghs_d2": v}) for v in GHS_D2S] + \
@@ -499,11 +505,17 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
         user_pal = str(p0.get("palette", "auto"))
         if user_pal in ("", "auto"):
             pc = []
+            unleaked: dict = {}                                # {"linear", "s0"}: the starless without the Ha leak, for the palettes that take it out
             for pal in AUTO_PALETTES:
                 for boost in (NBN_BOOSTS if pal == "nbn" else (1.0,)):
                     prm = {"palette": pal, "oiii_boost": boost, "scnr": 0.0, "synthetic_luminance": 0.0, "oiii_unmix": False}
                     try:
-                        col_c = F(prm).colour(s0)
+                        fp = F(prm)
+                        if fp.leak_known() and not unleaked:
+                            unleaked["linear"] = fp.remove_ha_leak(prepared)
+                            unleaked["s0"] = render_stretch({**prm, "stretch_method": method, **s_extra, "hdr": hdr_value}, unleaked["linear"])
+                        fp.leak_removed = fp.leak_known()
+                        col_c = fp.colour(unleaked["s0"] if fp.leak_removed else s0)
                     except Exception as e:                             # noqa: BLE001
                         from .util import Cancelled
                         if isinstance(e, Cancelled):
@@ -529,6 +541,9 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
                    f"(Hasler & Suesstrunk 2003, M = {wp['score']:.1f}) with the sky inside the sky_chroma gates")
             decide("oiii_boost", float(wp["boost"]), "colourfulness", wp["score"], None, "NBN's OIII boost (with NBN only)" if wp["palette"] == "nbn" else "used by the normalised palettes only")
             decide("hubble_formula", "auto", None, None, None, "the palette script's preset for the chosen palette")
+            if F({}).leak_known():                             # the steps from here on work on what the delivery will
+                prepared, s0, leak_removed = unleaked["linear"], unleaked["s0"], True
+            unleaked = {}
             decide("oiii_unmix", False, None, None, None, "the Ha-leak removal is the hoo_improved palette, chosen above when it won")
         else:
             decide("palette", user_pal, "settings", None, None, f"the palette {user_pal} was picked by the user and is kept")

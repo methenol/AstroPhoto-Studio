@@ -51,7 +51,11 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   transparency, sky brightness and exposure time.
 - `defect_map` (default on): warm / cold pixels found on the lights (persistent over their same-colour neighbours where
   the sky moved across them), corrected by Siril seqcosme_cfa before the registration is applied (state.json `defect_map`).
-  `dark_optimisation` (default off): Siril calibrate -opt, refused when the bias is above the dark (recorded why).
+- `dark_scaling` (default on): the master dark's pixel pattern scaled to what the raw subs hold of it (factor and check per
+  exposure group in state.json / stack_meta `calibration.dark_scaling`); a dark warmer than the lights otherwise adds noise.
+  `channel_alignment` (default on): red and blue shifted onto green per sub in the registration's resampling (atmospheric
+  dispersion; stack_meta `channel_alignment` has the shifts, or why nothing was done).
+  `dark_optimisation` (default off): Siril calibrate -opt, wins over `dark_scaling`, refused when the bias is above the dark (recorded why).
 - `exposure_combine` (several exposure times / gains of one target - join the nights with ':' - every group is used,
   each calibrated with its own darks): `blend` (default) stacks exposures within 2x of each other together and
   HDR-blends tiers 2x apart or more (inverse variance in radiance, clipped cores from the short subs); `joint` = one

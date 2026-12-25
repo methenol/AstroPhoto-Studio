@@ -416,6 +416,8 @@ class StackTask(Task):
         {"name": "scale", "label": "Drizzle scale", "type": "categorical", "choices": [1.0, 1.5, 2.0], "default": 1.0, "tune": False, "pipeline": "scale"},
         {"name": "pattern_correction", "label": "Row banding correction (sky row offsets)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "pattern_correction"},
         {"name": "defect_map", "label": "Warm / cold pixels from the lights (seqcosme_cfa)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "defect_map"},
+        {"name": "dark_scaling", "label": "Scale the dark's pattern to the subs", "type": "bool", "default": True, "tune": False, "hypertune": False, "pipeline": "dark_scaling"},
+        {"name": "channel_alignment", "label": "Align the colour channels (atmospheric dispersion)", "type": "bool", "default": True, "tune": False, "hypertune": False, "pipeline": "channel_alignment"},
         {"name": "dark_optimisation", "label": "Dark optimisation (calibrate -opt; needs a bias)", "type": "bool", "default": False, "tune": False, "hypertune": False, "pipeline": "dark_optimisation"},
         {"name": "local_norm", "label": "Per-frame background (seqsubsky)", "type": "bool", "default": True, "tune": False, "hypertune": True, "pipeline": "local_norm"},
         {"name": "crop_threshold", "label": "Crop: minimum frame coverage", "type": "float", "low": 0.1, "high": 1.0, "default": 1.0, "tune": False, "hypertune": False,
@@ -525,7 +527,7 @@ class StackTask(Task):
         s, ds = ctx["session"], ctx["ds"]
         sp = {**(ctx["opts"].get("stack_params") or {}),
               **{k: p[k] for k in ("rejection", "sigma_low", "sigma_high", "stack_weighting", "exposure_combine", "normalisation", "sensitivity", "mode", "drizzle_pixfrac", "drizzle_kernel",
-                                   "scale", "pattern_correction", "local_norm", "crop_threshold", "defect_map", "dark_optimisation") if k in p}}
+                                   "scale", "pattern_correction", "local_norm", "crop_threshold", "defect_map", "dark_scaling", "channel_alignment", "dark_optimisation") if k in p}}
         apply_calibration(s, {**(ctx["opts"].get("stack_params") or {}), **p})
         t = time.time()
         from .. import post
@@ -936,13 +938,14 @@ IMAGEMM_PARAMS = [
     _imm("imagemm_bound_sigma", "lower bound's margin (latent sigma; unset = 3 for the objects only, 1 for its stars)", "float", None, low=0.0, high=3.0),
     _imm("imagemm_halo", "halo", "bool", False),
     _imm("imagemm_saturated_points", "saturated cores as points", "bool", False),
-    _imm("imagemm_saturated_photometry", "saturated cores' colour from their wings", "bool", True),
+    _imm("imagemm_saturated_photometry", "modelled star written over each saturated core", "bool", False),
     _imm("imagemm_psf_wings", "PSF wings", "bool", False),
     _imm("imagemm_psf_asymmetry", "PSF asymmetry", "bool", True),
     _imm("imagemm_psf_radial_wings", "PSF radial wings", "bool", True),
-    _imm("imagemm_bloom_grow", "bloom growth (px)", "int", 4, low=0, high=16),
+    _imm("imagemm_bloom_grow", "bloom growth (px)", "int", 0, low=0, high=16),
     _imm("imagemm_point_init", "saturated stars start as points", "bool", True),
-    _imm("imagemm_censor_saturated", "saturated pixels as censored data", "bool", False),
+    _imm("imagemm_censor_saturated", "saturated pixels as censored data, bright stars as points", "bool", True),
+    _imm("imagemm_residual", "frames' residual added back", "bool", True),
     _imm("imagemm_reference_psf", "reference PSF", "bool", True),
     _imm("imagemm_photometry", "photometry", "bool", True),
     _imm("imagemm_noise_model", "noise model", "categorical", "ptc", choices=["ptc", "script"]),
@@ -1539,7 +1542,8 @@ class FinishTask(Task):
             raise RuntimeError("cancelled")
         t = time.time()
         fin = pro.Finisher(ctx["work"], ctx["header"], prm, ctx["dual"], external=bool(int(ctx["opts"].get("external", 0))), device=str(ctx["device"]),
-                           checkpoint=_checkpoint(cancel), keep_pictures=False, coverage=getattr(layers, "coverage", None))
+                           checkpoint=_checkpoint(cancel), keep_pictures=False, coverage=getattr(layers, "coverage", None),
+                           ha_leak=getattr(layers, "ha_leak", None))
         img, info = fin.run(layers.base, layers.stars)
         dt = time.time() - t
         sm = layers.starnet.get("stars") or {}

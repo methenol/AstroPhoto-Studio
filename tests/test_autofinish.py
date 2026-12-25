@@ -44,7 +44,7 @@ def test_run_writes_report_with_a_measurement_per_decision(session):
     assert set(p) >= set(post.DEFAULTS)
     assert p["stretch_method"] in ("statstretch", "ghs2", "autoghs", "modasinh", "autostretch", "hms")
     assert p["stretch"] == 0.10 and p["hdr"] in af.HDR_LEVELS and 0.0 <= p["black_point"] < 0.1
-    assert p["sky_levelling"] is True and p["sky_level"] == 0.10 and p["stretch_boost"] in af.STAT_BOOSTS
+    assert p["sky_levelling"] is True and 0.0 < p["sky_level"] <= 0.10 and p["stretch_boost"] in af.STAT_BOOSTS
     assert 1.0 <= p["saturation"] <= 4.0 and p["star_reduction"] in (0.2, 0.3, 0.4, 0.5, 0.6) and p["scnr"] in (0.0, 0.6)
     assert p["local_contrast"] in af.LC_LEVELS and p["sharpen"] in af.SHARPEN_LEVELS and p["grade_contrast"] in af.GRADE_CONTRASTS
     assert p["chroma_denoise"] == 0.95 and p["grade_temperature"] == 0
@@ -118,3 +118,20 @@ def test_a_dark_sky_is_not_cut_and_lifted_back():
     bright = np.clip(img + 0.15, 0, 1)
     d = af.apply_levels(bright, af.levels_for(bright, af.black_point(bright)[0]))
     assert abs(float(np.median(d)) - 0.10) < 0.01
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("palette", ["auto", "sho"])
+def test_a_recoloured_palette_is_judged_on_the_data_it_is_delivered_from(session, monkeypatch, palette):
+    """foraxx is a candidate of palette auto and takes the Ha leak out of the linear data: the trial, the steps after it and the export must all
+    work on that data, not on a stretch that still holds the leak."""
+    if not stretch.siril_available():
+        pytest.skip("no siril-cli")
+    from sirilpipe import haleak, pro
+    leak = {"g": 0.24, "b": 0.15, "sensor": "Cam", "filter": "f", "white_ref": "w"}
+    monkeypatch.setattr(haleak, "of_restore", lambda rm: leak)
+    monkeypatch.setattr(af, "AUTO_PALETTES", ("foraxx",))
+    seen, orig = [], pro.Finisher._normalise_oiii
+    monkeypatch.setattr(pro.Finisher, "_normalise_oiii", lambda self, a, b: (seen.append(self.leak_removed), orig(self, a, b))[1])
+    out = af.run(session, {"object": "NGC 1", "filter": "Duo-Band"}, {"palette": palette}, None, None)
+    assert out["params"]["palette"] == ("foraxx" if palette == "auto" else "sho") and seen and all(seen)
