@@ -1,16 +1,19 @@
-"""Dark pattern scaling: the master dark's pixel pattern scaled to what the lights hold of it.
+"""Dark pattern scaling: the master dark's thermal signal scaled to what the lights hold of it.
 
-A master dark is a smooth level (offset, mean dark current, glow) plus a pixel pattern (every pixel's own dark
+A master dark is a level (offset, mean dark current) plus the sensor's glow (smooth) and a pixel pattern (every pixel's own dark
 current).  The pattern follows the sensor's temperature, so a master taken warmer than the lights subtracts more of
 it than the lights hold: its surplus is added to every sub as fixed noise, which no number of subs averages out
 while the field does not move.  The lights say how much of the pattern they hold: the least-squares factor k of the
 dark's pattern in the mean pattern of the raw subs.
 
-    scaled dark = smooth level + k x pattern
+    scaled dark = level + k x (dark - level)          level = the median of each Bayer plane
 
-It needs no bias master (Siril's ``calibrate -opt`` does, and takes the bias's own level for the offset).  The smooth
-level is not touched: it has the sky's own shape in the lights, so the lights cannot tell it, and the background steps
-take what is left of it.
+It needs no bias master (Siril's ``calibrate -opt`` does, and takes the bias's own level for the offset).  k is fitted on
+the pixel pattern alone: the glow has the sky's own scale in the lights, so they cannot tell the two apart.  The glow is
+thermal like the pattern and takes the pattern's k.  Left at its full strength (until 2026-12-26) a 39 C master printed its
+glow as a negative into 16 C lights, the same dark and bright patches in every target.  Smooth structure left in the mean
+sub, rms ADU full / x k: Sh2-223 (16 C) 0.172 / 0.116, SNR G180.0-01.7 (27 C) 0.162 / 0.098, LBN 791 (21 C) 0.251 / 0.251,
+Sh2-134 (38 C, matched) 0.190 / 0.200.
 
 k is cross-validated: fitted on every second sub, it must leave less of the other subs' pattern than the master as it
 is does, both ways round.  Otherwise the master is used unchanged.  Every number is recorded.
@@ -24,7 +27,7 @@ import numpy as np
 
 from .util import read_json, write_json
 
-VERSION = 2                      # in the cache key: a change of the method measures again
+VERSION = 3                      # in the cache key: a change of the method measures again
 SUBS = 16                        # raw subs measured, spread over the unit
 MIN_SUBS = 4                     # two for each half of the cross-validation
 STAR_SIGMA = 30.0                # pattern pixels brighter than this are stars or defects (Siril's -cc=dark mends those): not fitted
@@ -52,6 +55,17 @@ def smooth(a: np.ndarray) -> np.ndarray:
     for y in (0, 1):
         for x in (0, 1):
             out[y::2, x::2] = cv2.medianBlur(np.ascontiguousarray(a[y::2, x::2], np.float32), 5)
+    return out
+
+
+def scale(dark: np.ndarray, k: float) -> np.ndarray:
+    """``dark`` with everything but its level (the median of each of the 2 x 2 Bayer planes) scaled by ``k``."""
+    out = np.empty_like(dark, dtype=np.float32)
+    for y in (0, 1):
+        for x in (0, 1):
+            p = dark[y::2, x::2]
+            level = float(np.median(p))
+            out[y::2, x::2] = level + k * (p - level)
     return out
 
 
@@ -117,14 +131,13 @@ def scaled_master(dark: str, subs: list[str], out_dir: str, checkpoint=None, nam
     rep = {"dark": os.path.basename(dark), **measure(d, subs, checkpoint)}
     os.makedirs(out_dir, exist_ok=True)
     if rep["applied"]:
-        low = smooth(d)
         with fits.open(dark, memmap=False) as h:
             hdr = next(x for x in h if x.data is not None).header.copy()
         for c in ("BZERO", "BSCALE", "BLANK", "DATAMIN", "DATAMAX", "CHECKSUM", "DATASUM", "EXTEND", "XTENSION", "PCOUNT", "GCOUNT"):
             hdr.remove(c, ignore_missing=True, remove_all=True)
-        hdr["DARKSCAL"] = (rep["k"], "pixel pattern scaled to the lights")
+        hdr["DARKSCAL"] = (rep["k"], "glow and pixel pattern scaled to the lights")
         # float 0..1, Siril's own 32-bit scale: 16-bit integers would round a scaled pattern of a few ADU
-        fits.PrimaryHDU(((low + rep["k"] * (d - low)) / 65535.0).astype(np.float32), hdr).writeto(target + ".tmp", overwrite=True)
+        fits.PrimaryHDU((scale(d, rep["k"]) / 65535.0).astype(np.float32), hdr).writeto(target + ".tmp", overwrite=True)
         os.replace(target + ".tmp", target)
         os.utime(target, (st.st_atime, int(st.st_mtime)))     # the registration's signature holds the master's time: made again, it is the same master
     write_json(rep_path, rep)

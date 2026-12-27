@@ -79,7 +79,7 @@ def normalise_manifest(m: dict) -> dict:
 
 def finishing_params(sp: dict) -> dict:
     """The stack parameters for the chain after the assembly.  ImageMM restores from the registered subs of one stack, which a mosaic does not have."""
-    out = {k: v for k, v in sp.items() if k not in ("mosaic", "roi_crop_percent", "hypertune")}
+    out = {k: v for k, v in sp.items() if k not in ("mosaic", "roi_crop_percent", "roi_crop_arcmin", "hypertune")}
     for k in ("deconv_method", "deconv_stars_method"):
         if out.get(k) == "imagemm":
             out[k] = "auto"

@@ -45,6 +45,24 @@ def test_dark_scaling_finds_the_lights_share_of_the_pattern(tmp_path):
     assert os.stat(path).st_mtime_ns == t.st_mtime_ns and int(t.st_mtime) == int(os.stat(dark).st_mtime)
 
 
+def test_dark_scaling_scales_the_glow_with_the_pattern(tmp_path):
+    """2026-12-26: the glow of a 39 C master, subtracted whole from 16 C lights, left its negative in every stack."""
+    rng = np.random.default_rng(5)
+    shape = (240, 320)
+    yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
+    glow = 60.0 * np.exp(-((xx - 250) ** 2 + (yy - 60) ** 2) / (2 * 30.0 ** 2))
+    pat = rng.gamma(0.6, 12.0, shape)
+    fits.writeto(tmp_path / "dark.fits", np.round(500 + glow + pat).astype(np.uint16))
+    subs = []
+    for i in range(12):
+        subs.append(str(tmp_path / f"l{i:03d}.fits"))
+        fits.writeto(subs[-1], np.round(900 + 0.3 * (glow + pat) + rng.normal(0, 15, shape)).astype(np.uint16))
+    path, rep = darkscale.scaled_master(str(tmp_path / "dark.fits"), subs, str(tmp_path / "calib"))
+    left = np.mean([fits.getdata(p).astype(float) for p in subs], 0) - fits.getdata(path) * 65535.0
+    on, off = np.median(left[50:70, 240:260]), np.median(left[150:230, 20:120])
+    assert rep["k"] == pytest.approx(0.3, abs=0.04) and abs(on - off) < 3.0       # (60 ADU of glow: 42 too much with it whole)
+
+
 def test_dark_scaling_leaves_a_dark_that_cannot_be_judged(tmp_path):
     dark, subs = _dark_case(tmp_path, 1.0, n=3)
     path, rep = darkscale.scaled_master(dark, subs, str(tmp_path / "calib"))

@@ -233,6 +233,35 @@ def test_roi_is_centred_on_the_plate_solved_target(tmp_path):
     assert abs(float(tx) - (w - 1) / 2) <= 0.5 and abs(float(ty) - (h - 1) / 2) <= 0.5
 
 
+def test_roi_given_as_a_sky_size_does_not_depend_on_the_trimmed_frame(tmp_path):
+    """The stack is trimmed by its coverage: a share of the sensor's frame is not a share of it (C 65, 2026-12-25)."""
+    s, _, _ = target_session(tmp_path)                                                   # 1200 x 2000 px at 2.25"/px: 45' across
+    info = s._apply_roi({"roi_crop_arcmin": 15, "roi_crop_percent": 80})
+    assert min(info["box"][2:]) == pytest.approx(15 * 60 / 2.25, abs=2) and info["arcmin"] == 15
+    assert info["center"]["on"] == "target" and info["center"]["fit"] == "centred"
+    assert info["percent"] == pytest.approx(100 / 3, abs=0.1)
+
+
+def test_roi_sky_size_near_an_edge_keeps_its_size(tmp_path):
+    s, _, _ = target_session(tmp_path, dx=-400)                                          # 200 px from the left edge
+    info = s._apply_roi({"roi_crop_arcmin": 22.5})
+    assert info["center"]["fit"] == "shifted" and info["box"][0] == 0 and info["box"][2] == pytest.approx(600, abs=2)
+
+
+def test_roi_sky_size_wider_than_the_image_keeps_the_whole_image(tmp_path):
+    s, arr, _ = target_session(tmp_path)
+    assert s._apply_roi({"roi_crop_arcmin": 90})["box"] == [0, 0, 1200, 2000]
+    assert np.array_equal(fitsio.read_rgb(s._p("linear.fits"))[0], arr)
+
+
+def test_roi_sky_size_without_a_solution_uses_the_nominal_scale_then_the_percentage(tmp_path):
+    for name, scale, want in (("a", 2.25, 400), ("b", None, 600)):
+        (tmp_path / name).mkdir()
+        s, _, _ = target_session(tmp_path / name, solved=False)
+        (tmp_path / name / "stack_meta.json").write_text(json.dumps({"object": "M 76", "pixel_scale": scale}))
+        assert s._apply_roi({"roi_crop_arcmin": 15, "roi_crop_percent": 50})["box"][2] == pytest.approx(want, abs=2)
+
+
 def test_roi_frame_mode_keeps_the_frame_centre(tmp_path):
     s, _, _ = target_session(tmp_path)
     s._apply_roi({"roi_crop_percent": 20, "roi_center": "frame"})

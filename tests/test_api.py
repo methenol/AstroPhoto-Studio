@@ -1127,6 +1127,19 @@ def test_roi_crop_percent_reaches_the_job(env):
     wait_state(env.client, j["id"])
 
 
+def test_roi_crop_arcmin_reaches_the_job(env):
+    j = submit(env, roi_crop_percent=40, roi_crop_arcmin=81.3)
+    sp = server.JOBS[j["id"]]["stack_params"]
+    assert sp["roi_crop_arcmin"] == 81.3 and sp["roi_crop_percent"] == 40
+    wait_state(env.client, j["id"])
+
+
+@pytest.mark.parametrize("bad", [-5, "lots", "nan"])
+def test_bad_roi_crop_arcmin_is_refused(env, bad):
+    r = env.client.post("/api/v1/jobs", json={"path": "M 42/night1", "roi_crop_arcmin": bad})
+    assert r.status_code == 400 and "roi_crop_arcmin" in r.json()["detail"]
+
+
 def test_no_roi_is_the_default(env):
     j = submit(env)
     assert "roi_crop_percent" not in server.JOBS[j["id"]]["stack_params"]

@@ -49,11 +49,12 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
 2. **Calibrate** — DWARF darks from `CALI_FRAME` (exact exposure and gain, nearest temperature), flats
    when the filter code is unambiguous, bias only for flats; generic `darks/flats/bias` folders or
    master files; raw calibration frames are stacked by Siril. `-cfa -equalize_cfa -cc=dark`.
-   **Dark pattern scaling** (`dark_scaling`, on; `sirilpipe/darkscale.py`): a master dark is a smooth level plus each pixel's
-   own dark current, and the second follows the sensor's temperature.  The factor k of that pattern in the mean pattern of up
+   **Dark pattern scaling** (`dark_scaling`, on; `sirilpipe/darkscale.py`): a master dark is a level plus the sensor's glow
+   and each pixel's own dark current, and the last two follow the sensor's temperature.  The factor k of that pattern in the mean pattern of up
    to 16 raw subs is fitted by least squares; it is used only when, fitted on every second sub, it leaves less pattern in the
    others than the master as it is, both ways round.  The scaled master is a file of the session (`calib/dark_scaled_*`), the
-   original is never written, and the smooth level is not touched.  Pattern left in held-out raw subs (rms ADU; no dark / dark
+   original is never written.  The glow is scaled by the same k about each Bayer plane's median (since 2026-12-26: subtracted
+   whole, a 39 °C master's glow was printed as a negative into 16 °C lights).  Pattern left in held-out raw subs (rms ADU; no dark / dark
    as it is / scaled): C 31 30 s, dark 13 °C too warm: 44.8 / 84.9 / 29.4; C 34 90 s, 8 °C: 79.4 / 94.7 / 38.2; Sh2-134 60 s,
    1 °C: 19.5 / 8.6 / 8.1.  `dark_optimisation`, when it runs, wins.
 3. **Register** — 2-pass homography registration; per-frame FWHM, roundness, background and star

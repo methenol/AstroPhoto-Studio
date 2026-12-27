@@ -16,6 +16,7 @@ import contextlib
 import glob
 import hashlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -610,7 +611,7 @@ class Session:
                 for u in units if u.masters.get("dark") and u.frames]
         if not reps:
             return {"applied": False, "why": "no dark master"}
-        return {"applied": any(r["applied"] for r in reps), "method": "pixel pattern of the master scaled to the raw subs' (sirilpipe.darkscale)", "units": reps}
+        return {"applied": any(r["applied"] for r in reps), "method": "glow and pixel pattern of the master scaled to the raw subs' (sirilpipe.darkscale)", "units": reps}
 
     def _dark_opt_coefficients(self) -> dict | None:
         """{min, median, max} of the dark coefficients Siril's ``calibrate -opt`` logged ("Dark optimization of image N: k0=..."),
@@ -1586,7 +1587,9 @@ class Session:
             return out
 
     def _apply_roi(self, sp: dict, progress=None) -> dict | None:
-        """The region of interest: ``roi_crop_percent`` of the frame's width and height, cut from the restored ``linear.fits`` around the
+        """The region of interest: ``roi_crop_percent`` of the frame's width and height, or ``roi_crop_arcmin`` = the size on the sky of the
+        crop's short side (the frame's proportions kept; it wins over the percentage, which then only serves an image without a known
+        pixel scale: ``_roi_percent_of``), cut from the restored ``linear.fits`` around the
         target (``roi_center`` "target", the default: the plate solution places the target's catalogue position - the dataset's object,
         or ``roi_target`` - and the crop is centred there, so a goto that landed a little off is undone; ``_roi_target_centre``) or around
         the frame's centre (``roi_center`` "frame", and whenever the target cannot be placed: the reason is in ``roi.center``).  After the restoration on purpose: the gradient model and the colour calibration need the sky and the stars of
@@ -1597,7 +1600,13 @@ class Session:
             pct = float(sp.get("roi_crop_percent") or 0.0)
         except (TypeError, ValueError):
             pct = 0.0
-        if not 0 < pct < 100:
+        try:
+            arcmin = float(sp.get("roi_crop_arcmin") or 0.0)
+        except (TypeError, ValueError):
+            arcmin = 0.0
+        if not (math.isfinite(arcmin) and arcmin > 0):
+            arcmin = 0.0
+        if not 0 < pct < 100 and not arcmin:
             if meta.pop("roi", None) is not None:
                 write_json(self._p("stack_meta.json"), meta)
             return None
@@ -1606,10 +1615,21 @@ class Session:
         path = self._p("linear.fits")
         arr, hdr = fitsio.read_rgb(path)
         H, W = arr.shape[1:]
+        by_size = _roi_percent_of(arcmin, hdr, W, H, meta.get("pixel_scale")) if arcmin else None
+        if by_size is not None:
+            pct = by_size
+        elif not 0 < pct < 100:
+            log.warning("ROI crop of %g' left out: the image has no pixel scale", arcmin)
+            if meta.pop("roi", None) is not None:
+                write_json(self._p("stack_meta.json"), meta)
+            return None
         x, y, w, h = stackpost.roi_box(W, H, pct)
-        info = {"percent": pct, "box": [x, y, w, h], "frame": [W, H]}
+        info = {"percent": round(pct, 2), "box": [x, y, w, h], "frame": [W, H]}
+        if by_size is not None:
+            info["arcmin"] = arcmin
         if str(sp.get("roi_center") or "target").lower() == "target":
-            centre = _roi_target_centre(hdr, W, H, pct, str(sp.get("roi_target") or "").strip() or str(meta.get("object") or ""))
+            centre = _roi_target_centre(hdr, W, H, pct, str(sp.get("roi_target") or "").strip() or str(meta.get("object") or ""),
+                                        keep_size=by_size is not None)
             info["center"] = centre
             if centre.get("box"):
                 x, y, w, h = centre.pop("box")
@@ -1961,7 +1981,21 @@ def _autostretch(img: np.ndarray, target: float = 0.2) -> np.ndarray:
     return np.clip(((mid - 1) * x) / (((2 * mid - 1) * x) - mid), 0, 1).astype(np.float32)
 
 
-def _roi_target_centre(hdr, width: int, height: int, percent: float, target: str) -> dict:
+def _roi_percent_of(arcmin: float, hdr, width: int, height: int, nominal_scale) -> float | None:
+    """The share of this image (percent of each side, at most 100) whose short side spans ``arcmin`` on the sky.  Taken from the image
+    itself, not from the camera's frame: the stack is trimmed to the area every sub covers, so it is smaller than the sensor (C 65,
+    2026-12-25: 1504 of 2160 px, and 43 % of it held 24' of a 27' galaxy).  The scale is the plate solution's, else ``nominal_scale``
+    (arcsec / px, from the optics); None without either."""
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    from sirilpipe.mosaic import solved_wcs
+    wcs = solved_wcs(hdr)
+    scale = float(np.mean(proj_plane_pixel_scales(wcs))) * 3600.0 if wcs is not None else float(nominal_scale or 0.0)
+    if not (math.isfinite(scale) and scale > 0):
+        return None
+    return min(100.0, 100.0 * (arcmin * 60.0 / scale) / min(width, height))
+
+
+def _roi_target_centre(hdr, width: int, height: int, percent: float, target: str, keep_size: bool = False) -> dict:
     """Where the target-centred ROI goes: the plate solution of ``linear.fits`` (``hdr``, the solve of stack.fits carried through the
     restoration) maps the target's catalogue position (sirilpipe.catalog: the dataset's object name, or ``roi_target`` = a name or
     "ra,dec" in degrees) to a pixel, and the box is centred there (stackpost.roi_box_at) - a goto that landed a little off is
@@ -1980,7 +2014,7 @@ def _roi_target_centre(hdr, width: int, height: int, percent: float, target: str
     try:
         px, py = wcs.all_world2pix(pos["ra"], pos["dec"], 0) if wcs.sip is not None else wcs.wcs_world2pix(pos["ra"], pos["dec"], 0)
         px, py = float(px), float(py)
-        box, fit = stackpost.roi_box_at(width, height, percent, px, py)
+        box, fit = stackpost.roi_box_at(width, height, percent, px, py, keep_size)
     except Exception as e:
         return {"on": "frame", "target": target, "ra": pos["ra"], "dec": pos["dec"], "reason": f"target not placed in the frame: {e}"}
     return {"on": "target", "target": target, "catalog_id": pos.get("id"), "ra": round(pos["ra"], 6), "dec": round(pos["dec"], 6),

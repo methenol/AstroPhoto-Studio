@@ -34,6 +34,7 @@ taken as they are.
 from __future__ import annotations
 
 import glob
+import math
 import os
 import time
 
@@ -151,6 +152,20 @@ def _roi_percent(body: dict) -> float | None:
     if not 0 < pct < 100:
         raise HTTPException(400, f"roi_crop_percent must be between 0 and 100 (the percentage of the frame kept), not {pct:g}")
     return pct
+
+
+def _roi_arcmin(body: dict) -> float | None:
+    """A request's ``roi_crop_arcmin``: the arcminutes the crop's short side spans; absent or 0: not used."""
+    v = body.get("roi_crop_arcmin")
+    if v in (None, 0, 0.0):
+        return None
+    try:
+        size = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"roi_crop_arcmin must be a number, not {v!r}")
+    if not (math.isfinite(size) and size > 0):
+        raise HTTPException(400, f"roi_crop_arcmin must be a positive number of arcminutes, not {size:g}")
+    return size
 
 
 def _roi_centring(body: dict) -> dict:
@@ -321,7 +336,8 @@ def submit(body: dict = Body(...)):
     trials each, and each stage with its best trial: hours), profile (a name from /profiles), stack_params / params (override the
     profile and the defaults), preset (a processing preset of the web UI), export (quality,
     upscale, tiff), roi_crop_percent (keep this percentage of the frame's width and height, cut after the
-    restoration; omitted or 0: the whole frame), roi_center (target, the default: centred on the plate-solved position of the
+    restoration; omitted or 0: the whole frame), roi_crop_arcmin (the same crop as a size on the sky, the arcminutes across its
+    short side; wins over the percentage, which is then the fallback for an image without a pixel scale), roi_center (target, the default: centred on the plate-solved position of the
     dataset's object | frame: the frame's centre), roi_target (the target when not the dataset's object: a catalogue name or
     "ra,dec" in degrees), client_ref (the client's id for this job: submitting it again returns the job
     already queued or done instead of a second one), label (shown in the Jobs panel)."""
@@ -351,10 +367,11 @@ def submit(body: dict = Body(...)):
     if not seen["n_fits"]:
         raise HTTPException(422, f"no FITS subs in {', '.join(folders)}")
     prof = PROFILES[profile]
-    roi = _roi_percent(body)
+    roi, roi_size = _roi_percent(body), _roi_arcmin(body)
     job = srv.start_job({
         "kind": kind, "folder": os.pathsep.join(folders),
-        "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), **({"roi_crop_percent": roi} if roi else {}), **_roi_centring(body)},
+        "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), **({"roi_crop_percent": roi} if roi else {}),
+                         **({"roi_crop_arcmin": roi_size} if roi_size else {}), **_roi_centring(body)},
         "params": {**srv.PRESETS.get(preset or "", {}), **prof.get("params", {}), **(body.get("params") or {})},
         "export": {**prof.get("export", {}), **(body.get("export") or {})},
         "origin": body.get("origin") or "api", "profile": profile, "client_ref": ref,

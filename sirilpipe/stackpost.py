@@ -5,10 +5,13 @@ No synthetic light anywhere: the crop only removes rows/columns, the HDR blend o
 """
 from __future__ import annotations
 
+import logging
 import math
 
 import cv2
 import numpy as np
+
+log = logging.getLogger("sirilpipe")
 
 
 # ======================================================================= region of interest
@@ -26,12 +29,13 @@ def roi_box(width: int, height: int, percent: float) -> tuple[int, int, int, int
     return (width - w) // 2, (height - h) // 2, w, h
 
 
-def roi_box_at(width: int, height: int, percent: float, cx: float, cy: float) -> tuple[tuple[int, int, int, int], str]:
+def roi_box_at(width: int, height: int, percent: float, cx: float, cy: float, keep_size: bool = False) -> tuple[tuple[int, int, int, int], str]:
     """The ``roi_box`` crop centred on the pixel position (cx, cy) (0-based, e.g. the plate-solved target) instead of the frame's
     centre: ``(box, fit)``.  The box keeps (cx, cy) at its centre (to the nearest pixel): ``fit`` "centred" at the requested size,
     "reduced" when a side had to shrink so the box stays inside the frame and still centred (never below ``ROI_MIN_SIDE``), or
     "clamped" when even that is too small - the requested box then pushed inside the frame, the target as near its centre as the
-    frame allows.  ValueError when (cx, cy) is outside the frame."""
+    frame allows.  ``keep_size``: the box never shrinks, it is moved inside the frame instead (``fit`` "shifted"): for a crop asked
+    for as the size the target needs, where a smaller box would cut the target.  ValueError when (cx, cy) is outside the frame."""
     if not (-0.5 <= cx < width - 0.5 and -0.5 <= cy < height - 0.5):
         raise ValueError(f"({cx:.1f}, {cy:.1f}) is outside the {width} x {height} frame")
     _, _, w0, h0 = roi_box(width, height, percent)
@@ -41,6 +45,8 @@ def roi_box_at(width: int, height: int, percent: float, cx: float, cy: float) ->
         room = 2 * int(math.floor(min(c + 0.5, full - 0.5 - c)))            # the widest even box centred on c inside [0, full)
         if want <= room:
             n, how = want, "centred"
+        elif keep_size:
+            n, how = want, "shifted"
         elif room >= min(ROI_MIN_SIDE, full):
             n, how = room, "reduced"
         else:
@@ -50,7 +56,7 @@ def roi_box_at(width: int, height: int, percent: float, cx: float, cy: float) ->
 
     x, w, fx = axis(width, w0, cx)
     y, h, fy = axis(height, h0, cy)
-    for how in ("clamped", "reduced"):
+    for how in ("clamped", "reduced", "shifted"):
         if how in (fx, fy):
             fit = how
             break
@@ -182,6 +188,14 @@ def valid_mask(stack: np.ndarray) -> np.ndarray:
     return (stack > 0).all(axis=0) & np.isfinite(stack).all(axis=0)
 
 
+def fill_rejected(valid: np.ndarray) -> np.ndarray:
+    """``valid`` with the pixels most of whose 5 x 5 neighbourhood holds data: single pixels every frame of a group rejected lie inside
+    the area the frames cover, they are not its border.  Taken as border, one hole per row or column is enough for ``crop_box`` to shrink
+    to nothing and fall back to the whole canvas (IC 1805, 2026-12-26: the ragged, half-empty rim stayed in and ruined the background,
+    the stretch and the palette)."""
+    return valid | (cv2.medianBlur(valid.astype(np.uint8), 5) > 0)
+
+
 def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tuple[int, int], scale: float,
               threshold: float, group_hmats: list[list[list[float]]] | None = None,
               footprint: np.ndarray | None = None,
@@ -197,7 +211,8 @@ def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tupl
     H, W = valid.shape
     geo_valid = valid
     if footprint is not None and footprint.shape == valid.shape:
-        valid = valid & footprint
+        valid = valid & fill_rejected(footprint)
+    valid = fill_rejected(valid)
     info: dict = {"method": "data mask"}
     cov = None
     if hmats:
@@ -236,6 +251,9 @@ def auto_crop(stack: np.ndarray, hmats: list[list[float]] | None, sub_size: tupl
         cov = frac * n_ref
         info["groups_all_cover"] = True
     box = crop_box(valid, cov, threshold, n_ref)
+    if box == (0, 0, W, H) and not valid.all():
+        info["note"] = "no common area found: the whole canvas is kept, with the rim only some frames cover"
+        log.warning("crop: %s", info["note"])
     return box, info
 
 

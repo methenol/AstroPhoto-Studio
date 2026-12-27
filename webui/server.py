@@ -78,7 +78,7 @@ STACK_DEFAULTS = {
     "sensitivity": 1.0,      # frame-rejection aggressiveness
     "pattern_correction": True,
     "defect_map": True,      # warm / cold pixels found on the lights (persistent over same-colour neighbours where the sky moved), Siril seqcosme_cfa (sirilpipe.defects)
-    "dark_scaling": True,    # the dark's pixel pattern scaled to what the raw subs hold of it (sirilpipe.darkscale; needs no bias)
+    "dark_scaling": True,    # the dark's glow and pixel pattern scaled to what the raw subs hold of it (sirilpipe.darkscale; needs no bias)
     "channel_alignment": True,  # red and blue put on the green of every sub in the registration's resampling: atmospheric dispersion (sirilpipe.chanalign)
     "dark_optimisation": False,  # Siril calibrate -opt (needs a bias of the lights' offset; refused and recorded otherwise); not validated on a dataset yet
     "denoise_iters": 2000,
@@ -89,6 +89,7 @@ STACK_DEFAULTS = {
     "denoise_method": "auto",  # linear noise reduction: auto = NXT when licensed, else GraXpert / Siril; nxt | graxpert | siril (that tool only); none.  CC Denoise: cc_denoise
     "rejection": "auto",       # stack rejection: auto = compare_warp (MAD for drizzle > 1x); compare_warp | winsorized | sigma | mad | linear | median | none
     "roi_crop_percent": 0.0,   # region of interest: keep this percentage of the frame's width and height, cut after the restoration; 0 = the whole frame
+    "roi_crop_arcmin": 0.0,    # the same crop as a size on the sky: arcminutes across its short side, through the plate solution; wins over the percentage; 0 = not used
     "roi_center": "target",    # where the ROI crop is centred: target = the plate-solved position of the dataset's object (sirilpipe.catalog), undoing a goto
                                # that landed a little off; frame = the frame's centre.  A target that cannot be placed: the frame's centre, the reason in meta roi.center
     "roi_target": "",          # the ROI's target when not the dataset's object name: a catalogue name ("M 76", "C 20", "Sh2-157") or "ra,dec" in degrees

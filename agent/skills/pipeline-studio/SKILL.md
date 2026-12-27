@@ -51,7 +51,7 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   transparency, sky brightness and exposure time.
 - `defect_map` (default on): warm / cold pixels found on the lights (persistent over their same-colour neighbours where
   the sky moved across them), corrected by Siril seqcosme_cfa before the registration is applied (state.json `defect_map`).
-- `dark_scaling` (default on): the master dark's pixel pattern scaled to what the raw subs hold of it (factor and check per
+- `dark_scaling` (default on): the master dark's glow and pixel pattern scaled to what the raw subs hold of it (factor and check per
   exposure group in state.json / stack_meta `calibration.dark_scaling`); a dark warmer than the lights otherwise adds noise.
   `channel_alignment` (default on): red and blue shifted onto green per sub in the registration's resampling (atmospheric
   dispersion; stack_meta `channel_alignment` has the shifts, or why nothing was done).
@@ -72,7 +72,7 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   bxt | graxpert | rl | imagemm (multi-frame, slow, needs torch) | none. An explicit choice runs alone; failures recorded.
 - `denoise_method`: auto (NXT, else GraXpert, else Siril) | nxt | graxpert | siril | none.
 - `satellite_removal` (Cosmic Clarity on the stack), `graxpert_psfsize` (0 = measured FWHM),
-  `roi_crop_percent` (keep this % of the frame, after restoration; centred on the plate-solved target by default: `roi_center` target | frame, `roi_target` = a catalogue name or "ra,dec" when the object name is not the target), `star_remover` (run starnet in all).
+  `roi_crop_percent` (keep this % of the frame, after restoration; `roi_crop_arcmin` = the short side's size on the sky instead, wins over the %; centred on the plate-solved target by default: `roi_center` target | frame, `roi_target` = a catalogue name or "ra,dec" when the object name is not the target), `star_remover` (run starnet in all).
 - `autofinish` / `hypertune`: never - the pipeline's auto-finish is broken and is forced off for agent jobs; you do the finishing.
 
 The defaults `pipeline_options` shows may be the user's own (set in the web UI): they apply to whatever you leave out.

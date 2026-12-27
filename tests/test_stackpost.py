@@ -394,3 +394,20 @@ def test_a_wrong_placement_is_found_from_the_stars():
     assert sp.place(ref, stack(1.6, shift=(-1, 2)))[:2] == (1, -2)
     dx, dy, info = sp.place(ref, np.full_like(ref, 5.0) + rng.normal(0, 0.3, ref.shape).astype(np.float32))      # no stars to go by: the prediction stands
     assert max(abs(dx), abs(dy)) <= 3 and "corrected" not in info
+
+
+def test_rejection_holes_in_a_group_do_not_undo_the_crop():
+    """IC 1805 2026-12-26: single pixels rejected in every frame of one exposure group left holes in the common footprint, one in every
+    row and column; the crop shrank past all of them to nothing and kept the whole canvas, ragged rim included."""
+    hm = _shifted_frames()
+    W, H = 458, 329
+    valid = np.zeros((H, W), bool)
+    for h in hm:
+        valid[int(h[5]):int(h[5]) + 300, int(h[2]):int(h[2]) + 400] = True
+    stack = np.where(valid, 0.5, 0.0).astype(np.float32)[None].repeat(3, 0)
+    clean, _ = sp.auto_crop(stack, hm, (400, 300), 1.0, 1.0, [hm[:15], hm[15:]], valid)
+    foot = valid.copy()
+    foot.ravel()[np.random.default_rng(0).integers(0, foot.size, 3000)] = False
+    assert sp.crop_box(foot, None, 1.0, 1) == (0, 0, W, H)                      # what it did
+    box, info = sp.auto_crop(stack, hm, (400, 300), 1.0, 1.0, [hm[:15], hm[15:]], foot)
+    assert max(abs(a - b) for a, b in zip(box, clean)) <= 4 and box[2] < 400 and "note" not in info
