@@ -50,7 +50,8 @@ iterate here, then `export` the chosen params. Rendering needs `linear.fits` (an
   90 %). noise = Zackay & Ofek's F^2 / sigma^2 on the normalised subs (star S/N +13 % on IC 1805 vs wfwhm); wfwhm ignores
   transparency, sky brightness and exposure time.
 - `defect_map` (default on): warm / cold pixels found on the lights (persistent over their same-colour neighbours where
-  the sky moved across them), corrected by Siril seqcosme_cfa before the registration is applied (state.json `defect_map`).
+  the sky moved across them), corrected by Siril seqcosme_cfa before the registration is applied, every session
+  judged and corrected on its own (state.json `defect_map`, `units`).
 - `dark_scaling` (default on): the master dark's glow and pixel pattern scaled to what the raw subs hold of it (factor and check per
   exposure group in state.json / stack_meta `calibration.dark_scaling`); a dark warmer than the lights otherwise adds noise.
   `channel_alignment` (default on): red and blue shifted onto green per sub in the registration's resampling (atmospheric
@@ -84,11 +85,13 @@ Linear: `background` on, `bg_method` auto | reference (NSNS survey model, plate 
 `linear_denoise_auto` + `linear_denoise_strength`, `nxt_iterations`.
 Stretch: `stretch_method` hms (VeraLux HyperMetric, the default: keeps the colour of bright cores) | statstretch (Seti
 Statistical Stretch) | ghs2 (GHS two-pass) | autoghs | modasinh | autostretch; `stretch` = target background 0.04-0.35 (0.08-0.12 typical); `stretch_boost`;
+with hms: `hms_color_grip` 0-1 (1 = channel ratios kept, 0 = each channel by itself: softer colour, like statstretch),
+`hms_shadow_convergence` 0-3 (less tint in the dark parts), `hms_convergence` 1-10 (lower = bright parts go pale sooner);
 `hdr` 0-1.5 (bright cores); `contrast` (GHS b, 3-5); `auto_stretch`; `color_preservation`.
 Colour: `palette` auto | natural | hoo | hoo_improved | sho | hso | osh | ohs | hos | foraxx | hoo_warm | nbn,
 (for a Hubble look: foraxx = gold / red fronts, teal cavities; sho = gold and blue; both raise OIII to the level of Ha,
-`oiii_boost` > 1 = more teal), `hubble_formula` (auto = normalised), `synthetic_luminance`, `oiii_unmix`, `saturation` 1-4 (with hms relative to the
-data: 1 = the subject's own linear colour; otherwise x the picture's mean saturation), `chroma_denoise`, `scnr` (green removal).
+`oiii_boost` > 1 = more teal), `hubble_formula` (auto = normalised), `sii_stack` (synthetic = SII derived from Ha; or the output folder name of a UV/IR-cut stack of the same field from the SAME telescope: SII measured from the two filters where significant, in proportion to Ha elsewhere; it is refused with a reason on shallow, faint or hazy data, and the palette step then leaves the picture unchanged; look at the result for coloured patches; choices: GET /api/sii_stacks?folder=), `synthetic_luminance`, `oiii_unmix`, `saturation` 0-4 (with hms, and with the Hubble-like
+palettes after any stretch, relative to the data: 1 = the subject's own linear colour; otherwise x the picture's mean saturation; below 1 = less colour, 0 = grey), `chroma_denoise`, `scnr` (green removal).
 Stars: `star_separation`, `star_removal` auto | sxt | starnet | darkstar | none, `star_reduction` 0-1 (1 = starless),
 `star_intensity` 0-1.5, `star_saturation` 0-2.5, `star_color_preservation`, `halo_suppress`.
 Detail: `luminance_denoise`, `cc_sharpen` off | both | stellar | nonstellar (+ amounts), `cc_denoise`, `local_contrast`

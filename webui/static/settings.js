@@ -6,7 +6,7 @@ const SettingsProfiles = (() => {
 
   // the settings of a profile (or the defaults) onto the page; the rotation and the ROI target stay the dataset's
   function apply(set) {
-    S.params = { ...currentDefaults(), ...set.params, rotation: S.params.rotation ?? 0 };
+    S.params = { ...currentDefaults(), ...set.params, rotation: S.params.rotation ?? 0, sii_stack: S.params.sii_stack ?? "synthetic" };
     applyParamsToUI(); saveParams();
     setStackParams({ ...S.system.stack_defaults, ...set.stack_params, roi_target: $("#sp-roi_target").value });
     setExportOpts({ ...S.system.export_defaults, ...set.export });

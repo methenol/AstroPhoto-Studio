@@ -65,7 +65,11 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    can do it - is corrected in every sub by Siril's `seqcosme_cfa` with that pixel list before the registration is
    applied.  It catches what the dark left: IC 1805 (DWARF 3, lights 42-45 °C, the nearest dark 39 °C) had 0.43 % of its
    pixels persistently warm, invisible to `-cc=dark 3 3`, and the linear stack's sky noise came out 4-6 % lower without
-   them.  `dark_optimisation` (off) adds Siril's `calibrate -bias -dark -opt`; it is refused, with the reason in
+   them.  Every session (night folder x exposure x gain) is judged and corrected on its own, because sensors change: IC 1805
+   (12 sessions) had 542 pixels > 25σ out in every sub since November and normal in October, 54 % of the subs, so judged over
+   all subs together none was persistent, and two of them drew clusters of coloured dots.  A session of under 8 subs, or whose
+   sky stood still, corrects what is persistent in it and proven a defect by another session or by all of them together.
+   `dark_optimisation` (off) adds Siril's `calibrate -bias -dark -opt`; it is refused, with the reason in
    `state.json`, when the bias master's level is above the dark's (DWARF 3's only bias is its flats').
    **Channel alignment** (`channel_alignment`, on; `sirilpipe/chanalign.py`): the atmosphere refracts blue more than red, so one
    transform per sub leaves the colours apart.  Red and blue are measured against green on the stars of up to 48 calibrated
@@ -208,8 +212,9 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    Its black point lies where the sky's own colour unevenness is at most `HMS_SKY_COLOUR` of the sky's height (never nearer than the histogram toe); its
    white point (`hms_white_point`) is solved so that the subject's bright end is shown at `HMS_SUBJECT_AIM` and its largest channel under
    `HMS_CHANNEL_ROOM` - below the data's 1 for a faint nebula, above it for a subject that fills the range (M 42) - and `hdr` is its *Protect highlights b*
-   (0.5 = the script's 6). After it `saturation` is relative to the data: 1 = the colour of the subject's linear light over the sky (`gates.own_colour`, noise
-   removed; nothing is raised when the data hold no significant colour). Or **Statistical Stretch** (Seti Astro, `pyscript Statistical_Stretch.py`, median 0.10 for a small subject / 0.25 frame-filling); or the **GHS two-pass stretch** by `ght` (pass 1 SP at the histogram's left half-maximum, b 10, D raised until the background reaches 0.10; `linstretch -BP` at the histogram toe;
+   (0.5 = the script's 6). The script's colour controls are settings too: `hms_color_grip` (1; 0 = the curve on each channel by itself, softer and nearer to Statistical
+   Stretch), `hms_shadow_convergence` (0) and `hms_convergence` (3.5). After it `saturation` is relative to the data: 1 = the colour of the subject's linear light over the sky (`gates.own_colour`, noise
+   removed; nothing is raised when the data hold no significant colour); below 1 it asks for less, down to grey at 0). Or **Statistical Stretch** (Seti Astro, `pyscript Statistical_Stretch.py`, median 0.10 for a small subject / 0.25 frame-filling); or the **GHS two-pass stretch** by `ght` (pass 1 SP at the histogram's left half-maximum, b 10, D raised until the background reaches 0.10; `linstretch -BP` at the histogram toe;
    pass 2 SP on the nebula mask's median, b 4, D 1, LP = background, HP < 1 when `hdr` is on) — alternatives `statstretch` (`pyscript Statistical_Stretch.py -median 0.10|0.25 -sigma 5 -linked`),
    `autoghs`, `modasinh`, `autostretch` (each after `linstretch -BP` at the histogram toe, its one parameter raised until the background is 0.10); highlights (GHS HP / Statistical Stretch `-hdr` / Wavescale HDR); NoiseXTerminator on the stretched starless
    (`--di --dn`, `--dc 0.95`; once more on the finished starless, `final_denoise`; GraXpert fallback; Cosmic Clarity Denoise instead with `cc_denoise`) — the amount is a floor, not a ceiling: the sky
@@ -224,7 +229,18 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    (`_neutral_sky`).  The Ha that the sensor's green and blue filters let through is taken out of G and B on the **linear** starless
    (`sirilpipe/haleak.py`, chain step "Ha leak (linear)"): its share of the red comes from the SPCC database's curves for the sensor, filter and white
    reference SPCC ran with (IMX678 dual-band 0.24 G + 0.15 B, IMX585 with the Seestar LP filter 0.20 + 0.12); no SPCC or no curve: 0.3 of the stretched red,
-   as before, and the chain says why.  A formula chosen by name, `hoo_improved` and `nbn` stay their scripts' own.  Further: before the raise the OIII plane's 8-128 px noise is shrunk by a 3-sigma starlet garrote (`nbn.denoise_line`): unnormalised, OIII is several times fainter than Ha and every mapping came out in one colour (IC 1848 2026-12-23: SHO green, foraxx orange); foraxx / hoo_warm by `pm`; NBN port as the palette `nbn` (its OIII boost `oiii_boost`); broadband `rmgreen 3`; local contrast by `clahe`
+   as before, and the chain says why.  A formula chosen by name (`hubble_formula`) derives and maps the lines with the palette script itself, and OIII and SII are then brought to the level of Ha the same way: left at their own levels, one channel outshone the others and the whole nebula had one hue (IC 1805: SHO classic 100 % yellow-green, improved 99 % green). `hoo_improved` and `nbn` stay their scripts' own.
+   *Measured SII* (`sii_stack`, `sirilpipe/sii.py`; default `synthetic`): a dual-band filter blocks [SII], a UV/IR-cut stack of the same field and telescope records it in red.  Ha (with its H-beta), SII, OIII
+   and white-to-blue starlight are solved from the six channels with the curves of Siril's SPCC database; the stars of both stacks give the scale between them.  It reads `stack.fits` (the background removal takes part of the SII
+   for sky) in 20" cells away from stars and their halos.  SII = the field's SII / Ha x Ha + the departures from it that stand above the noise.
+   Broad departures (an OIII cavity poor in SII) are kept where the sky's gradient, a quadratic fitted together with the ratio, is known better than the SII (`broad`, `sky_error` < 1 in the chain); else only those smaller than about
+   an eighth of the frame, and broader differences follow Ha.  Until 2026-12-29 they always followed Ha: IC 1848's cavity got the field's mean SII and turned purple (error against the NSNS map 0.37 -> 0.23, C 49 0.38 -> 0.34, M 1 0.33 -> 0.29, IC 5070 0.51 -> 0.40).
+   Cells under bright stars are filled from around, guided by the picture's own Ha and OIII (`_bridge`).
+   Refused with a reason (picture unchanged) when the ratio is below 3 x its error or the two filters pass SII alike.  No survey is involved in the measurement.
+   Checked against the NSNS [SII] map (2026-12-27; correlation overall / beyond what Ha explains, Ha^1.4 in brackets): M 42 0.95 / 0.43 (0.92 / 0.07), C 49 0.90 / 0.42 (0.86 / -0.19), M 1 0.90 / 0.69 (0.83 / 0.32), IC 1848
+   0.86 / 0.41 (0.84 / 0.09, the night without haze), IC 5070 0.62 / 0.32 (0.58 / -0.04); no gain on Sh2-177; refused on seven shallow, faint or hazy pairs.  Haze matters more than hours: two dewy LP nights
+   on IC 1848 put a glow as strong as the Ha into the stack.  Time: about 2 h of UV/IR-cut per hour of dual-band is within 5 % of the lowest SII noise.
+   Further: before the raise the OIII plane's 8-128 px noise is shrunk by a 3-sigma starlet garrote (`nbn.denoise_line`): unnormalised, OIII is several times fainter than Ha and every mapping came out in one colour (IC 1848 2026-12-23: SHO green, foraxx orange); foraxx / hoo_warm by `pm`; NBN port as the palette `nbn` (its OIII boost `oiii_boost`); broadband `rmgreen 3`; local contrast by `clahe`
    under a mask (150 and 40 px) whose sky floor is the frame's own for one tile in from each edge, where that band is sky rather than the subject (`edge_sky_floor`); the GHS saturation stretch (`ght -sat`, D fitted so the subject's mean saturation reaches its target, under the range mask; `hold_gamut` keeps any channel from being driven to its ceiling); stars by the Seti Star Stretch (`mtf 0 0.004098 1`), magenta fix, DSA star reduction and a screen recombination
    (`pm "~(~$starless$*~$stars$)"`); black point at the toe and `icc_convert_to sRGB relative`; sRGB JPEG + 16-bit TIFF + the JSON sidecar.  The exporter computes and prints the
    **gates** of research/FINISH-SPEC.md (`gates.py`) and stores them in the sidecar; the dataset card (`status.export_gates`) and the exports list

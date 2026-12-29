@@ -15,7 +15,7 @@ import threading
 import time
 
 GROUPS = ("params", "stack_params", "export")
-PER_DATASET = {"params": ("rotation",), "stack_params": ("roi_target", "mosaic"), "export": ()}
+PER_DATASET = {"params": ("rotation", "sii_stack"), "stack_params": ("roi_target", "mosaic"), "export": ()}
 EXPORT_STOCK = {"quality": 95, "upscale": 1.0, "tiff": True}
 NAME_MAX = 60
 _LOCK = threading.RLock()

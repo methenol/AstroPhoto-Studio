@@ -47,9 +47,9 @@ def _curves(folder: str, key: str) -> dict[str, dict[str, np.ndarray]]:
     return out
 
 
-def predict(spcc_args: list[str], database: str | None = None) -> dict:
-    """{"g", "b": the leak into green and blue as a fraction of red, "sensor", "filter", "white_ref"} for the arguments Siril's ``spcc`` ran
-    with; ``ValueError`` (with the reason) when the database lacks a curve."""
+def _system(spcc_args: list[str], database: str | None = None) -> dict:
+    """The recording system of the arguments Siril's ``spcc`` ran with, on GRID: {"q": the sensor's curve per colour, "f": the filter, "white": what
+    the white reference records in each colour, "sensor", "filter", "white_ref"}; ``ValueError`` (with the reason) when the database lacks a curve."""
     a = {k.lstrip("-"): v for k, _, v in (str(x).partition("=") for x in spcc_args)}
     db = database or database_dir()
     sensor, white = a.get("oscsensor"), a.get("whiteref") or "Average Spiral Galaxy"
@@ -71,14 +71,35 @@ def predict(spcc_args: list[str], database: str | None = None) -> dict:
             raise ValueError(f"no curve of the filter {name!r} in the SPCC database")
         f = next(iter(fl.values()))
     photons = next(iter(w.values())) * GRID                       # (the references are energy per wavelength; a sensor counts photons)
-    i = int(np.argmin(np.abs(GRID - HA_NM)))
-    r = {}
-    for c in "RGB":
-        white_c = float((photons * q[c] * f).sum())
-        r[c] = float(q[c][i] * f[i]) / white_c if white_c > 0 else 0.0
-    if r["R"] <= 0:
-        raise ValueError(f"the filter {name!r} passes no Ha")
-    return {"g": round(r["G"] / r["R"], 4), "b": round(r["B"] / r["R"], 4), "sensor": sensor, "filter": name, "white_ref": white}
+    return {"q": q, "f": f, "white": {c: float((photons * q[c] * f).sum()) for c in "RGB"}, "sensor": sensor, "filter": name, "white_ref": white}
+
+
+def response(spcc_args: list[str], lines: dict[float, float], database: str | None = None) -> np.ndarray:
+    """What R, G and B record of an emission feature of unit flux, ``lines`` = {nm: its share of the flux}, in units in which the white reference
+    records 1 in every channel (as SPCC leaves the channels).  Two filters' numbers compare once their stars are on one scale."""
+    s = _system(spcc_args, database)
+    out = np.zeros(3)
+    for nm, share in lines.items():
+        i = int(np.argmin(np.abs(GRID - nm)))
+        out += [share * float(s["q"][c][i] * s["f"][i]) / s["white"][c] if s["white"][c] > 0 else 0.0 for c in "RGB"]
+    return out
+
+
+def continuum(spcc_args: list[str], kelvin: float, database: str | None = None) -> np.ndarray:
+    """What R, G and B record of a black body's light, over what they record of the white reference (which is 1 in every channel)."""
+    s = _system(spcc_args, database)
+    photons = GRID ** -4.0 / np.expm1(1.4388e7 / (GRID * kelvin))
+    return np.array([float((photons * s["q"][c] * s["f"]).sum()) / s["white"][c] if s["white"][c] > 0 else 0.0 for c in "RGB"])
+
+
+def predict(spcc_args: list[str], database: str | None = None) -> dict:
+    """{"g", "b": the leak into green and blue as a fraction of red, "sensor", "filter", "white_ref"} for the arguments Siril's ``spcc`` ran
+    with; ``ValueError`` (with the reason) when the database lacks a curve."""
+    r, g, b = response(spcc_args, {HA_NM: 1.0}, database)
+    s = _system(spcc_args, database)
+    if r <= 0:
+        raise ValueError(f"the filter {s['filter']!r} passes no Ha")
+    return {"g": round(g / r, 4), "b": round(b / r, 4), **{k: s[k] for k in ("sensor", "filter", "white_ref")}}
 
 
 def of_restore(restore_meta: dict | None) -> dict:

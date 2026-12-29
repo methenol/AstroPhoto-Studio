@@ -1499,6 +1499,16 @@ def autofinish_result(folder: str):
     return JSONResponse(clean_json({"result": res}))
 
 
+@app.get("/api/sii_stacks")
+def sii_stacks(folder: str):
+    """The broadband stacks a dual-band dataset can take its SII from (setting ``sii_stack``): same telescope, same field, linear stage done."""
+    from sirilpipe import sii
+    from sirilpipe.dataset import is_dualband
+    s = get_session(folder)
+    dual = is_dualband(str((_read_json(os.path.join(s.dir, "stack_meta.json")) or {}).get("filter") or ""))
+    return clean_json({"stacks": sii.candidates(s.dir) if dual else []})
+
+
 @app.get("/api/linear_info")
 def linear_info(folder: str):
     """What the linear stage did (restore_meta.json: each tool, its parameters and seconds)."""

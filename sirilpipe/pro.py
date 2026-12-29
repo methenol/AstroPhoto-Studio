@@ -51,7 +51,7 @@ import time
 import cv2
 import numpy as np
 
-from . import config, export as export_mod, finish, fitsio, gates, haleak, nbn, tools, workflow
+from . import config, export as export_mod, finish, fitsio, gates, haleak, nbn, sii as sii_mod, tools, workflow
 from .siril import SirilError, SirilRunner
 from .tools import ToolError, ToolUnavailable
 from .util import Cancelled
@@ -93,6 +93,9 @@ MASK_SIGMA = 8.0                   # px, smoothing of the lightness the nebula /
 BANDING_MASK_GROW = 8              # px the subject and bright-pixel mask is grown by before the sky rows are measured (their wings stay out)
 MASK_K = 3.0                       # the subject = more than 3 sigma of the smoothed sky scatter above the sky (finish.object_coverage)
 ALT_METHODS = ("autoghs", "modasinh", "autostretch", "hms")
+# HyperMetric Stretch's own colour controls: (setting, the script's default, its GUI range).  Grip 1 = each pixel's channel ratios kept, 0 = the same curve on
+# each channel by itself, as the other stretches do; shadow convergence releases the grip in the shadows only; convergence = how late bright parts go to white.
+HMS_CONTROLS = (("hms_color_grip", 1.0, 0.0, 1.0), ("hms_shadow_convergence", 0.0, 0.0, 3.0), ("hms_convergence", 3.5, 1.0, 10.0))
 # Hubble_Palette_from_Dual-Band_OSC.py (siril-scripts processing/, Carlo Mollicone - AstroBOH, v2.0.4 read): the dual-band palette step runs the script itself
 # (hubble_palette_worker.py); its palettes (rgbcomp R G B of Ha / synthetic SII / OIII) and formula presets (Ha, OIII and SII from the OSC's R, G, B by pm)
 HUBBLE_SCRIPT = "processing/Hubble_Palette_from_Dual-Band_OSC.py"
@@ -503,7 +506,8 @@ class Finisher:
 
     def __init__(self, work: str, header, p: dict, dual: bool, *, external: bool = True, progress=None, checkpoint=None, tick=None, device: str = "auto",
                  steps=None, keep_pictures: bool = True, coverage: np.ndarray | None = None, memo: StepMemo | None = None, measure_steps: bool = True,
-                 ha_leak: dict | None = None):
+                 ha_leak: dict | None = None, sii: sii_mod.Source | None = None):
+        self.sii = sii                                          # sii.Source: the SII measured from a broadband stack (``sii_stack``)
         self.ha_leak = ha_leak                                  # haleak.of_restore: the Ha in green and blue of this sensor and filter
         self.leak_removed = False                               # taken out of the linear data by this run (``remove_ha_leak``)
         self.memo = memo if steps is None else None             # the export's _Steps log every step as it runs: never replayed
@@ -721,11 +725,66 @@ class Finisher:
         return self.stretch_prepared(self.prepare_linear(base))
 
     def leak_palette(self) -> bool:
-        """Whether the palette needs an OIII free of Ha: Ha and OIII in other colours than their own, by our own mapping (a Hubble formula chosen by name
-        and NBN are those scripts' own pictures, from the channels as they are)."""
+        """Whether the palette needs an OIII free of Ha: Ha and OIII in other colours than their own.  NBN is that script's own picture, from the
+        channels as they are; the Improved and Advanced Hubble formulas take the leak out themselves (- 0.3 R): never twice."""
         pal = self.palette_name()
-        scripted = pal in HUBBLE_PALETTES and str(self.p.get("hubble_formula", "auto") or "auto") != "auto"
-        return self.dual and pal in REMAPPED_PALETTES and pal != "nbn" and not scripted
+        cleans = self.named_formula(pal) and "0.3 * R" in HUBBLE_FORMULAS[self.hubble_preset(pal)]["OIII"]
+        return self.dual and pal in REMAPPED_PALETTES and pal != "nbn" and not cleans
+
+    def named_formula(self, pal: str) -> bool:
+        """A Hubble palette with a formula of the palette script chosen by name (``hubble_formula`` other than auto)."""
+        return pal in HUBBLE_PALETTES and str(self.p.get("hubble_formula", "auto") or "auto") != "auto"
+
+    def wants_sii(self, pal: str) -> bool:
+        """A palette with SII in it, and a broadband stack chosen to measure it from (``sii_stack``)."""
+        return self.dual and pal in HUBBLE_PALETTES and pal in REMAPPED_PALETTES and str(self.p.get("sii_stack") or sii_mod.SYNTHETIC) != sii_mod.SYNTHETIC
+
+    def measured_sii(self, ha: np.ndarray) -> np.ndarray | None:
+        """The SII measured from the chosen broadband stack (``sii.measure``) as a plane stretched like ``ha``, the stretched Ha of this picture; None,
+        with the reason recorded, when it cannot be measured.  It is noisier than Ha: its noise is shrunk while linear (``nbn.denoise_line``, every
+        scale).  Then it is brought to the level of Ha by one factor and takes Ha's own tone curve, linear -> stretched, read off the
+        two versions of the red: where SII is as strong as Ha (after the factor) it is as bright as Ha, whatever tool did the stretch."""
+        name, t0 = str(self.p.get("sii_stack")), time.time()
+        src = ("Curves of Siril's SPCC database and the stars both stacks show (sirilpipe/sii.py): Ha, SII, OIII, H-beta and starlight solved from the six channels of the two "
+               "filters.  Weighted towards SII, not a narrowband exposure")
+        self._say("Measuring SII")
+        try:
+            if self.sii is None:
+                raise sii_mod.SiiError("only a stacked dataset can take its SII from another stack")
+            m = self.sii.get(name)
+        except (sii_mod.SiiError, OSError) as e:
+            self.record("SII (measured)", "sii (SPCC curves, two filters)", None, status="failed", params={"sii_stack": name}, note=str(e)[:300], source=src)
+            return None
+        s2, red, cov = m["sii"], m["ha"], m["covered"]
+        if s2.shape != ha.shape:
+            size = (ha.shape[1], ha.shape[0])
+            s2, red = (cv2.resize(a, size, interpolation=cv2.INTER_AREA) for a in (s2, red))
+            cov = cv2.resize(cov.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+        sky = finish._sky_mask(red, edge=finish.EDGE_CROP) & cov
+        subject = nebula_mask(ha, _hist_stats(ha)["mode"])[0] & cov
+        total = float(s2[subject].sum()) if subject.any() else 0.0
+        if total <= 0:
+            self.record("SII (measured)", "sii (SPCC curves, two filters)", None, status="failed", params=m["info"], note="no SII above the sky on the subject", source=src)
+            return None
+        f = float(red[subject].sum()) / total
+        # denoise_line works on [0, 1]: a pedestal keeps the noise below the sky, and is taken off again
+        span = 2.0 * float(max(np.abs(s2).max() * f, red.max(), 1e-6))
+        s2 = (nbn.denoise_line((s2 * f / span + 0.5).astype(np.float32), sky, first=0) - 0.5) * span
+        if not cov.all():                                       # beyond the broadband stack: the picture's mean SII / Ha (the factor above makes it 1), joined smoothly
+            d = np.clip(cv2.distanceTransform(cov.astype(np.uint8), cv2.DIST_L2, 5) / 64.0, 0.0, 1.0)
+            s2 = d * s2 + (1.0 - d) * red
+        edges = np.unique(np.quantile(finish.sample(red), np.concatenate([np.linspace(0, 0.99, 200), 1 - np.geomspace(1e-2, 1e-6, 60)])))
+        i = np.clip(np.searchsorted(edges, red.ravel(), side="right") - 1, 0, len(edges) - 1)
+        n = np.maximum(np.bincount(i, minlength=len(edges)), 1)
+        x, y = np.bincount(i, red.ravel(), len(edges)) / n, np.bincount(i, ha.ravel(), len(edges)) / n
+        have = np.bincount(i, minlength=len(edges)) > 0
+        x, y = x[have], np.maximum.accumulate(y[have])
+        out = np.clip(np.interp(s2, x, y), 0.0, 1.0).astype(np.float32)
+        self.record("SII (measured)", "sii (SPCC curves, two filters)", np.stack([out] * 3), seconds=time.time() - t0,
+                    params={**m["info"], "sii_over_ha": round(m["ha_in_red"] / f, 3)},
+                    commands=["SII = " + " ".join(f"{w:+g} {c}_{b}" for b, ws in zip(("broad", "dual"), m["info"]["weights"].values()) for c, w in zip("RGB", ws))],
+                    note="" if cov.all() else f"{100 * (1 - m['info']['covered']):.1f} % of the picture lies outside the broadband stack: mean SII / Ha there", source=src)
+        return out
 
     def leak_known(self) -> bool:
         """The palette needs the leak out and the sensor's curves say how much it is: ``remove_ha_leak`` after ``prepare_linear``."""
@@ -886,6 +945,7 @@ class Finisher:
         lum = finish.luminance(base)
         h = _hist_stats(lum)
         white = shown = None
+        grip, shadow, conv = (float(np.clip(self.p.get(k, v), lo, hi)) for k, v, lo, hi in HMS_CONTROLS)
         if method == "hms":
             mask, _mi = nebula_mask(lum, h["mode"])
             step = max(1, int(mask.sum()) // 200000)
@@ -897,18 +957,21 @@ class Finisher:
             peak = np.maximum(base.max(0)[mask][::step], lum[mask][::step] * np.minimum(own.max(0)[mask][::step] / np.maximum(own_l[mask][::step], 1e-9), 1.0 / 0.2126))
             white, shown = stretch_mod.hms_white_point(h["mode"], lum[mask][::step], peak,
                                                        float(np.percentile(finish.sample(base.max(0)), stretch_mod.HMS_WHITE_PERCENTILE)),
-                                                       stretch_mod.SirilStretcher.hms_protect(float(self.p.get("hdr", 0.5))), float(self.p.get("stretch", SKY_TARGET)))
+                                                       stretch_mod.SirilStretcher.hms_protect(float(self.p.get("hdr", 0.5))), float(self.p.get("stretch", SKY_TARGET)),
+                                                       convergence=conv)
             if abs(white - 1.0) > 1e-9:
                 base = np.clip(base / white, 0.0, 1.0).astype(np.float32)
                 lum = finish.luminance(base)
                 h = _hist_stats(lum)
         st = stretch_mod.SirilStretcher(os.path.join(self.work, "stretch"), self.steps)
         st.protect_b = st.hms_protect(float(self.p.get("hdr", 0.5)))
+        st.color_grip, st.shadow_convergence, st.convergence = grip, shadow, conv
         planes, rec = st.stretch_to_sky([base[0], base[1], base[2]], {"lum": lum, "sky": h["mode"], "noise": max(h["sigma"], 1e-6), "sky_aim": float(self.p.get("stretch", SKY_TARGET))}, method)
         out = np.stack(planes)
         self.record(f"stretch ({method})", rec["tool"], out, commands=[f"linstretch -BP={bp:.6f}"] + ([f"fmul {1.0 / white:.6f}"] if white and abs(white - 1.0) > 1e-9 else []) + list(rec["commands"]), seconds=time.time() - t0,
                     params={"value": rec["value"], "trial_fit": rec["trial_fit"], "target_background": float(self.p.get("stretch", SKY_TARGET)), "black_point": round(bp, 6),
-                            **({"white_point": round(white, 6), "subject_shown": shown, "protect_b": st.protect_b} if white else {}),
+                            **({"white_point": round(white, 6), "subject_shown": shown, "protect_b": st.protect_b,
+                                "color_grip": grip, "shadow_convergence": shadow, "color_convergence": conv} if white else {}),
                             "sky_after_black_point": round(float(h["mode"]), 6)},
                     source="linstretch -BP at the histogram toe (the pedestal of the linear stack), then the tool's published command with its one free parameter raised until the background reaches 0.10")
         self.info["stretch"] = {"method": method, "value": rec["value"]}
@@ -1376,19 +1439,24 @@ class Finisher:
             ha, before = arr[0].copy(), arr
             # the palette chosen decides; the OIII boost is NBN's own setting.  It used to switch NBN on by itself (boost != 1), so with a boost set
             # every other palette of the menu rendered as NBN - the preview "stuck" in NBN whatever palette was picked
-            # a Hubble formula chosen by name is the script's own picture: nothing of ours before or after it
-            scripted = pal in HUBBLE_PALETTES and str(p.get("hubble_formula", "auto") or "auto") != "auto"
-            if self.leak_palette():                              # (NBN normalises itself)
+            # a Hubble formula chosen by name: the script derives and maps the lines, which are then balanced (``_palette_formula``)
+            scripted = self.named_formula(pal)
+            if self.leak_palette() and not scripted:             # (NBN normalises itself)
                 arr = self._normalise_oiii(arr, boost)
             if pal == "nbn":
                 out = self._palette_nbn(arr, boost)
             elif pal in REMAPPED_PALETTES and pal in HUBBLE_PALETTES and not scripted:
-                return self.ha_luminance(self._neutral_sky(self._palette_normalised(arr, pal), before), ha)
+                out = self._palette_normalised(arr, pal)
+                return self.ha_luminance(before if out is None else self._neutral_sky(out, before), ha)
+            elif pal in REMAPPED_PALETTES and scripted:
+                out = self._palette_formula(arr, pal, boost)
+                if out is None:                                  # the script could not run (recorded): the image keeps its colours
+                    return self.ha_luminance(arr, ha)
             elif pal in HUBBLE_PALETTES:
                 out = self._palette_hubble(arr, pal)
             else:
                 out = self._palette_pm(arr, pal)
-            if pal in REMAPPED_PALETTES and not scripted:
+            if pal in REMAPPED_PALETTES:
                 out = self._neutral_sky(out, before)
             scnr = float(np.clip(p.get("scnr", 0.0), 0.0, 1.0))
             if pal in HA_GREEN_PALETTES and scnr > 0:
@@ -1514,23 +1582,63 @@ class Finisher:
                     source="PixInsight BackgroundNeutralization: offsets so that the sky has equal levels (no gains)")
         return out
 
-    def _palette_normalised(self, arr: np.ndarray, pal: str) -> np.ndarray:
+    def _palette_normalised(self, arr: np.ndarray, pal: str) -> np.ndarray | None:
         """SHO / HSO / OSH / OHS / HOS of a dual-band picture as NarrowbandNormalization composes them: every line at the level of Ha.  ``arr`` holds Ha and
-        the normalised OIII.  There is no SII in the data; the synthetic one is the script's non-linear formula (Ha ^ 1.4: SII follows the bright
+        the normalised OIII.  There is no SII in the data: it comes from a broadband stack when one is chosen (``sii_stack``); the synthetic one is the script's non-linear formula (Ha ^ 1.4: SII follows the bright
         fronts), normalised as well - its (Ha + OIII) / 2 is half OIII and turns the cavities purple, its 0.3 Ha leaves SHO green.  With Ha in the
         green, average-neutral SCNR takes the green excess down to the mean of the other two, as every SHO recipe does: gold fronts, blue cavities.
-        A formula chosen by name (``hubble_formula``) runs Hubble_Palette_from_Dual-Band_OSC.py itself instead."""
+        A formula chosen by name (``hubble_formula``) takes its lines from Hubble_Palette_from_Dual-Band_OSC.py instead (``_palette_formula``)."""
         t0 = time.time()
         ha, o = arr[0], arr[1]
-        s2 = nbn.normalise_oiii(ha, np.power(np.clip(ha, 0.0, 1.0), 1.4))
+        real = self.wants_sii(pal)
+        s2 = self.measured_sii(ha) if real else np.power(np.clip(ha, 0.0, 1.0), 1.4)
+        if s2 is None:                                           # (recorded) the SII chosen cannot be had: nothing else is put in its place
+            return None
+        if not real:                                             # (the measured one is at the level of Ha already: the normalisation's knee at the median would only cut edges into it)
+            s2 = nbn.normalise_oiii(ha, s2)
         lines = {"Ha": ha, "Oiii": o, "S2_synt": s2}
         letters = HUBBLE_PALETTES[pal]
         out = np.stack([lines[k] for k in HUBBLE_MAPPING[letters]]).astype(np.float32)
         if pal in HA_GREEN_PALETTES:
             out[1] = np.minimum(out[1], 0.5 * (out[0] + out[2]))
         self.record(f"palette ({pal})", "NarrowbandNormalization (nbn)", out, commands=[f"rgbcomp {' '.join(HUBBLE_MAPPING[letters])}"] + (["SCNR average neutral"] if pal in HA_GREEN_PALETTES else []),
-                    seconds=time.time() - t0, params={"palette": letters, "SII (synthetic)": "Ha ^ 1.4, normalised to Ha", "rgb": " / ".join(HUBBLE_MAPPING[letters])},
+                    seconds=time.time() - t0, params={"palette": letters, **({"SII": "measured, at the level and on the tone curve of Ha"} if real else {"SII (synthetic)": "Ha ^ 1.4, normalised to Ha"}), "rgb": " / ".join(HUBBLE_MAPPING[letters])},
                     source="NarrowbandNormalization (Blanshan / Cranfield; Cuiv's script): lines normalised to Ha, then mapped; SCNR on the Ha-in-green palettes")
+        return out
+
+    def _palette_formula(self, arr: np.ndarray, pal: str, boost: float) -> np.ndarray | None:
+        """SHO / HSO / OSH / OHS / HOS with a formula of the palette script chosen by name.  Hubble_Palette_from_Dual-Band_OSC.py derives Ha, OIII and the
+        synthetic SII with its preset and maps them; then every line is brought to the level of Ha, as in ``_palette_normalised``.  The script leaves that
+        to the user: its lines keep their own levels, and as OIII is several times fainter than Ha and SII is 0.3 Ha, one channel outshone the
+        others everywhere and the whole nebula had one hue (IC 1805 2026-12-27, SHO: classic 100 % yellow-green, improved and advanced 99 % green)."""
+        if not self.leak_removed and self.leak_palette():        # the sensor's curves are not known: the 0.3 of the Improved formula, as for auto
+            leak = 0.15 * (arr[0] - float(np.median(arr[0])))
+            arr = np.clip(np.stack([arr[0], arr[1] - leak, arr[2] - leak]), 0.0, 1.0).astype(np.float32)
+        mapped = self._palette_hubble(arr, pal)
+        if self.records[-1].get("status") == "failed":
+            return None
+        t0 = time.time()
+        order = HUBBLE_MAPPING[HUBBLE_PALETTES[pal]]
+        lines = {k: np.clip(np.nan_to_num(mapped[i]), 0.0, 1.0) for i, k in enumerate(order)}
+        ha, sky = lines["Ha"], finish._sky_mask(finish.luminance(arr), edge=finish.EDGE_CROP)
+        if self.wants_sii(pal):                                  # the script's Ha and OIII, with the measured SII in place of its synthetic one
+            lines["S2_synt"] = self.measured_sii(ha)
+            if lines["S2_synt"] is None:
+                return None
+        lines["Oiii"] = nbn.normalise_oiii(ha, nbn.denoise_line(lines["Oiii"], sky), boost)
+        if not self.wants_sii(pal):
+            lines["S2_synt"] = nbn.normalise_oiii(ha, lines["S2_synt"])
+        if sky.sum() > 100:                                      # one sky level before the SCNR compares the lines (levelled after it, classic's faint Ha stayed green)
+            level = float(np.median(ha[sky]))
+            for k in ("Oiii", "S2_synt"):
+                lines[k] = np.clip(lines[k] + level - float(np.median(lines[k][sky])), 0.0, 1.0)
+        out = np.stack([lines[k] for k in order]).astype(np.float32)
+        if pal in HA_GREEN_PALETTES:
+            out[1] = np.minimum(out[1], 0.5 * (out[0] + out[2]))
+        self.record("line normalisation", "NarrowbandNormalization.py (nbn.normalise_oiii)", out,
+                    commands=[f"OIII (starlet 8-128 px garrote 3 sigma, boost={boost:g}) and SII to the level of Ha"] + (["SCNR average neutral"] if pal in HA_GREEN_PALETTES else []),
+                    seconds=time.time() - t0, params={"oiii_boost": boost, "rgb": " / ".join(order)},
+                    source="NarrowbandNormalization (Blanshan / Cranfield; Cuiv's script): the formula's lines to the mean and average deviation of Ha")
         return out
 
     def _palette_nbn(self, arr: np.ndarray, boost: float) -> np.ndarray:
@@ -1607,7 +1715,7 @@ class Finisher:
         linear and gated at median + sigma, so on a faint subject (C 33 2026-10-15) +45 % came out as +17 % and the filaments stayed grey."""
         lum = finish.luminance(arr)
         bright = None
-        k = float(np.clip(self.p.get("saturation", 1.0), 1.0, SAT_FACTOR_MAX))
+        k = float(np.clip(self.p.get("saturation", 1.0), 0.0, SAT_FACTOR_MAX))
         own, shown = self.info.get("own_saturation"), None
         if own and own >= 0.02:
             # after a stretch that keeps the channel ratios the setting is relative to the data: 1 = the subject as colourful as its linear light over the
@@ -1616,10 +1724,19 @@ class Finisher:
             softc = np.stack([cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), scale) for c in arr])
             soft = finish.luminance(softc)
             shown = self._subject_saturation(softc, soft)
-            k = float(np.clip(k * own / max(shown, 1e-3), 1.0, SAT_FACTOR_MAX))
+            k = k * own / max(shown, 1e-3)
+            # at 1 and above the step only adds colour (a subject shown fuller than its data keeps it); below 1 the user asks for less, down to grey at 0
+            k = float(np.clip(k, 1.0 if float(self.p.get("saturation", 1.0)) >= 1.0 else 0.0, SAT_FACTOR_MAX))
             # D is fitted where it is judged: fitted over the whole subject, its faint outskirts (hardly touched by the range mask) drove D until the
             # bright part had twice its own colour (NGC 2264)
             bright = soft >= np.percentile(finish.sample(soft, valid_only=False), 99.0)
+        if k <= 1.0 - 1e-3:
+            # less colour than the picture has: HSL saturation x k at the same lightness, on the whole picture (a mask would leave the faint haze coloured)
+            light = 0.5 * (arr.max(0) + arr.min(0))
+            out = (light + k * (arr - light)).astype(np.float32)
+            self.record("saturation", "HSL saturation x factor (lightness kept)", out, commands=[f"S = {k:.4f} * S"],
+                        params={"factor": round(k, 4), "setting": self.p.get("saturation"), "own_saturation": own, "shown_saturation": shown})
+            return out
         if k - 1.0 < 1e-3:
             self.record("saturation", "none", None, status="skipped", note="saturation=1")
             return arr
@@ -1859,6 +1976,8 @@ class Finisher:
         pre = s
         s, k = self._step("denoise", self.denoise, s, k)
         s, k = self._step("banding", lambda a: self.banding(a, "stretched starless", False, noise_from=pre), s, k)
+        if k is not None and self.sii is not None and self.wants_sii(self.palette_name()):
+            k = repr((k, self.sii.stamp(str(self.p.get("sii_stack")))))      # (a broadband stack made again is measured again)
         s, k = self._step("colour", self.colour, s, k)
         self._pre_local_contrast = s
         s, k = self._step("local contrast", self.local_contrast, s, k)

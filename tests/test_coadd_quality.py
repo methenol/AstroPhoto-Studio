@@ -99,6 +99,54 @@ def test_defect_map_judges_nothing_where_the_sky_never_moved(tmp_path):
     assert not m.any() and rep["unjudged_fraction"] == 1.0           # a star could sit on one pixel all night
 
 
+def _add(paths, y, x, v):
+    for p in paths:
+        a = fits.getdata(p).copy()
+        a[y, x] += v
+        fits.writeto(p, a, overwrite=True)
+
+
+def _sessions(tmp_path, *spec):
+    """Sessions of (frames, moving sky): (paths, Hs, unit of each frame, paths per session)."""
+    P, H, U, per = [], [], [], []
+    for k, (n, move) in enumerate(spec):
+        d = tmp_path / f"s{k}"
+        d.mkdir()
+        p, h, _ = _cfa_frames(d, move=move, n=n, seed=5 + k)
+        P += p
+        H += h
+        U += [k] * n
+        per.append(p)
+    return P, H, U, per
+
+
+def test_defect_map_finds_pixels_that_went_warm_after_the_first_sessions(tmp_path):
+    # IC 1805, 2026-12-27: pixels normal in 451 of 837 subs and hot in every later one were never warm in half of all subs
+    P, H, U, per = _sessions(tmp_path, (20, True), (12, True))
+    _add(per[1], 12, 50, 0.1)
+    m, rep = defects.find_units(P, H, 2.6, U)
+    assert m[1][12, 50] == 1 and m[0][12, 50] == 0                    # corrected since it is a defect, its light kept before that
+    assert m[0][10, 13] == m[1][10, 13] == 1
+    assert [r["hot"] for r in rep["units"]] == [3, 4] and rep["hot"] == 4
+
+
+def test_defect_map_short_or_still_sessions_need_a_defect_proven_elsewhere(tmp_path):
+    P, H, U, per = _sessions(tmp_path, (12, True), (12, False), (2, True))
+    _add(per[1] + per[2], 20, 52, 0.1)                                # only in sessions that cannot tell it from a star
+    m, rep = defects.find_units(P, H, 2.6, U)
+    for k in range(3):
+        assert m[k][10, 13] == 1 and m[k][20, 52] == 0
+    assert not m[1][28:33, 28:33].any()                               # the star that stood still
+    assert [r["unjudged_fraction"] for r in rep["units"]] == [0.0, 1.0, 1.0]
+
+
+def test_defect_map_many_short_sessions_are_judged_together(tmp_path):
+    P, H, U, per = _sessions(tmp_path, *[(16, True)])
+    U = [i // 4 for i in range(16)]
+    m, rep = defects.find_units(P, H, 2.6, U)
+    assert all(m[k][y, x] == 1 for k in range(4) for y, x in [(10, 13), (40, 41), (50, 22)])
+
+
 def test_imagemm_cosmetic_method_mapping():
     f = imagemm_stage.cosmetic_method
     assert f(None) == f(True) == f("compare_warp") == "compare_warp"

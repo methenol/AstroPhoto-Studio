@@ -1442,7 +1442,7 @@ class FinishTask(Task):
                       "still passes - gate by gate, so that no gate is traded for another; a gate the baseline fails is free, and fixing it lowers the score.  The gates bound what H alone would reward: "
                       "the sky's noise stretched into view, clipping, a sky off its level.")
     params = _processing_params(
-        ["stretch_method", "stretch", "stretch_boost", "auto_stretch", "contrast", "hdr", "hdr_method", "color_preservation", "luminance_denoise", "chroma_denoise",
+        ["stretch_method", "stretch", "stretch_boost", "hms_color_grip", "hms_shadow_convergence", "hms_convergence", "auto_stretch", "contrast", "hdr", "hdr_method", "color_preservation", "luminance_denoise", "chroma_denoise",
          "cc_denoise", "cc_denoise_model", "cc_sharpen", "cc_stellar_amount", "cc_nonstellar_amount", "palette", "hubble_formula", "oiii_boost", "oiii_unmix",
          "synthetic_luminance", "saturation", "local_contrast", "sharpen", "star_reduction", "star_intensity", "star_saturation", "star_color_preservation",
          "halo_suppress", "scnr", "black_point", "brightness", "sky_levelling", "sky_level",
@@ -1455,10 +1455,12 @@ class FinishTask(Task):
                    "palette": True, "hubble_formula": True, "oiii_boost": True, "oiii_unmix": "dual", "synthetic_luminance": "dual",
                    **{k: True for k in ("grade_amount", "grade_temperature", "grade_tint", "grade_warm_hue", "grade_warm_sat", "grade_cool_hue", "grade_cool_sat",
                                         "grade_contrast")}},
-        when={"stretch_boost": {"stretch_method": ["statstretch"]}, "contrast": {"stretch_method": _GHS}, "color_preservation": {"stretch_method": _GHS},
+        when={"stretch_boost": {"stretch_method": ["statstretch"]}, **{k: {"stretch_method": ["hms"]} for k in ("hms_color_grip", "hms_shadow_convergence", "hms_convergence")}, "contrast": {"stretch_method": _GHS}, "color_preservation": {"stretch_method": _GHS},
               "cc_denoise_model": {"cc_denoise": [True]}, "cc_stellar_amount": {"cc_sharpen": ["both", "stellar"]},
               "cc_nonstellar_amount": {"cc_sharpen": ["both", "nonstellar"]}, "hubble_formula": {"palette": _HUBBLE}, "oiii_boost": {"palette": ["nbn", "foraxx", *_HUBBLE]},
               "brightness": {"sky_levelling": [False]}, "sky_level": {"sky_levelling": [True]}})
+    # a saturation below 1 takes colour out: a matter of taste, and nothing in the score (structure in the lightness) would hold the search back from grey
+    next(p for p in params if p["name"] == "saturation")["low"] = 1
     # every setting is searched over its whole range: what is feasible is the objective's to decide (the finishing gates are its constraints),
     # not a narrowed search space
     params.append({"name": "ghs_d2", "label": "GHS pass 2 D (ghs2)", "type": "float", "low": 0.3, "high": 6.0, "default": 2.5, "tune": True, "hypertune": True,
@@ -1543,7 +1545,7 @@ class FinishTask(Task):
         t = time.time()
         fin = pro.Finisher(ctx["work"], ctx["header"], prm, ctx["dual"], external=bool(int(ctx["opts"].get("external", 0))), device=str(ctx["device"]),
                            checkpoint=_checkpoint(cancel), keep_pictures=False, coverage=getattr(layers, "coverage", None),
-                           ha_leak=getattr(layers, "ha_leak", None))
+                           ha_leak=getattr(layers, "ha_leak", None), sii=getattr(layers, "sii", None))
         img, info = fin.run(layers.base, layers.stars)
         dt = time.time() - t
         sm = layers.starnet.get("stars") or {}

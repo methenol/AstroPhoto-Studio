@@ -67,7 +67,7 @@ def hms_curve(x, d: float, b: float):
 
 
 def hms_white_point(sky: float, lum: np.ndarray, peak: np.ndarray, floor: float, b: float, sky_aim: float,
-                    aim: float = HMS_SUBJECT_AIM, room: float = HMS_CHANNEL_ROOM) -> tuple[float, dict]:
+                    aim: float = HMS_SUBJECT_AIM, room: float = HMS_CHANNEL_ROOM, convergence: float = HMS_CONVERGENCE) -> tuple[float, dict]:
     """(white point, what it shows) for HMS on black-pointed data: the linear level that becomes 1 before the stretch.
 
     HMS spreads its curve up to 1.0, and a nebula whose brightest part sits at 0.006 over the black point (NGC 281) then uses a third of the
@@ -85,7 +85,7 @@ def hms_white_point(sky: float, lum: np.ndarray, peak: np.ndarray, floor: float,
             m = 0.5 * (lo + hi)
             lo, hi = (m, hi) if hms_curve(x0, 10.0 ** m, b) < sky_aim else (lo, m)
         l = hms_curve(np.minimum(lum / w, 1.0), 10.0 ** lo, b)
-        k = l ** HMS_CONVERGENCE                                    # its colour convergence: the ratios go to 1 as the lightness does
+        k = l ** convergence                                    # its colour convergence: the ratios go to 1 as the lightness does
         return float(np.percentile(l, 99.5)), float(np.percentile(l * (ratio * (1.0 - k) + k), 99.9))
 
     fits = lambda v: v[0] <= aim and v[1] <= room                   # noqa: E731
@@ -250,6 +250,7 @@ class SirilStretcher:
         return outs
 
     protect_b = HMS_B
+    convergence, color_grip, shadow_convergence = HMS_CONVERGENCE, 1.0, 0.0      # the script's GUI defaults; set from the hms_* settings (pro.Finisher._stretch_alt)
 
     @staticmethod
     def hms_protect(hdr: float) -> float:
@@ -260,8 +261,8 @@ class SirilStretcher:
         # The adaptive anchor (the histogram's 6 % rise) is off: it moves the black point back to 1 - 3 sigma below the sky, and the colour ratios
         # this stretch keeps are (channel - anchor) / (lightness - anchor) - the closer the anchor, the larger the sky's colour noise.  The black
         # point is set before the call (pro.Finisher._hms_black_point).
-        return {"log_D": float(log_d), "protect_b": float(self.protect_b), "convergence_power": HMS_CONVERGENCE, "working_space": HMS_PROFILE,
-                "processing_mode": "scientific", "color_grip": 1.0, "shadow_convergence": 0.0, "linear_expansion": 0.0, "use_adaptive_anchor": False}
+        return {"log_D": float(log_d), "protect_b": float(self.protect_b), "convergence_power": float(self.convergence), "working_space": HMS_PROFILE,
+                "processing_mode": "scientific", "color_grip": float(self.color_grip), "shadow_convergence": float(self.shadow_convergence), "linear_expansion": 0.0, "use_adaptive_anchor": False}
 
     # ------------------------------------------------------------------ levels of a stretched copy
     @staticmethod
@@ -280,7 +281,7 @@ class SirilStretcher:
         """The Siril script lines of ``method`` at the trial / fitted ``value`` of its free parameter."""
         if method == "hms":
             return [f"# VeraLux HyperMetric Stretch ({HMS_SCRIPT}, v1.5.2), GUI settings: processing mode Scientific, sensor profile {HMS_PROFILE}, Log D {value:.3f}, Protect highlights b {self.protect_b:g}, "
-                    f"Color convergence {HMS_CONVERGENCE:g}, Color grip 1, Shadow convergence 0, Linear expansion 0, Adaptive anchor off; called headless as "
+                    f"Color convergence {self.convergence:g}, Color grip {self.color_grip:g}, Shadow convergence {self.shadow_convergence:g}, Linear expansion 0, Adaptive anchor off; called headless as "
                     f"community_worker.py --entry {HMS_ENTRY} --kwargs '{json.dumps(self.hms_kwargs(value))}'"]
         if method == "autoghs":
             # autoghs's stretchamount is a linear D of at most 10: one pass lifts a black-pointed deep-sky stack by ~11x at best (IC 1805 2026-10-16: sky 0.005 at D 10),

@@ -283,11 +283,30 @@ function buildParamUI() {
   });
 }
 
+/* The setting whose choices belong to the dataset: the broadband stacks its SII can be measured from. */
+async function loadSiiStacks() {
+  const sel = $('[data-key="sii_stack"]'), folder = S.folder;
+  if (!sel || !folder) return;
+  let stacks = [];
+  try { stacks = (await api(`/api/sii_stacks?folder=${encodeURIComponent(folder)}`)).stacks; } catch { }
+  if (S.folder !== folder) return;                                      // another dataset was opened meanwhile
+  sel.innerHTML = `<option value="synthetic">synthetic (from Ha)</option>` + stacks.map(s =>
+    `<option value="${esc(s.name)}">${esc(`${s.filter} ${s.hours} h, ${s.n_frames} subs, covers ${Math.round(100 * s.overlap)} %, ${(s.created || "").slice(0, 10)}`)}</option>`).join("");
+  showSiiStack();
+}
+function showSiiStack() {
+  const sel = $('[data-key="sii_stack"]'), v = S.params?.sii_stack || "synthetic";
+  if (!sel) return;
+  if (![...sel.options].some(o => o.value === v)) sel.add(new Option(`${v} (not found)`, v));   // a stack since deleted: shown, not silently changed
+  sel.value = v;
+}
+
 function applyParamsToUI() {
   $$("#paramGroups [data-key], #optParams [data-key]").forEach(inp => {
     const v = S.params[inp.dataset.key];
     if (inp.type === "checkbox") inp.checked = !!v; else inp.value = v;
   });
+  showSiiStack();
   syncParamOutputs();
   syncRotationUI();
 }
@@ -324,7 +343,7 @@ function storedParams(folder) {
   // saved before the marks: ghs_d2 / star_stretch have no control on the page, only Auto-finish sets them, and then every value is its (the palette it
   // cannot have chosen - auto only takes the palettes of the two recorded lines - and the rotation are the user's)
   if (!auto) auto = ("ghs_d2" in changed || "star_stretch" in changed)
-    ? Object.keys(changed).filter(k => k !== "rotation" && !(k === "palette" && !["auto", "natural", "hoo", "hoo_improved", "hoo_warm", "foraxx", "nbn"].includes(changed[k]))) : [];
+    ? Object.keys(changed).filter(k => k !== "rotation" && k !== "sii_stack" && !(k === "palette" && !["auto", "natural", "hoo", "hoo_improved", "hoo_warm", "foraxx", "nbn"].includes(changed[k]))) : [];
   const stale = !rec.auto || Object.keys(now).some(k => JSON.stringify(now[k]) !== JSON.stringify(rec.base[k]));
   S.autoParams = null;
   if (auto.length && stale) {
@@ -338,7 +357,7 @@ function buildPresets() {
   const bar = $("#presets");
   bar.innerHTML = Object.keys(S.system.presets).map(n => `<button data-preset="${n}">${n}</button>`).join("");
   $$("button", bar).forEach(b => b.onclick = () => {
-    S.params = { ...currentDefaults(), ...S.system.presets[b.dataset.preset], rotation: S.params.rotation ?? 0 };   // a preset is a look: the orientation stays
+    S.params = { ...currentDefaults(), ...S.system.presets[b.dataset.preset], rotation: S.params.rotation ?? 0, sii_stack: S.params.sii_stack ?? "synthetic" };   // a preset is a look: the orientation stays
     applyParamsToUI(); saveParams(); schedulePreview(0);
     toast(`Preset: ${b.dataset.preset}`);
   });
@@ -367,7 +386,7 @@ async function openDataset(folder) {
     }
     const nb = r.status.narrowband;
     $("#datasetInfo").innerHTML = `<span>Object</span><b>${r.status.object || "–"}</b><span>Filter</span><b>${r.status.filter || "–"} ${nb ? "(dual-band → HOO)" : "(broadband RGB)"}</b>${parts.length > 1 ? `<span>Sessions</span><b>${parts.length}</b>` : ""}<span>Frames</span><b>${(r.status.exposure_groups || []).length > 1 ? r.status.exposure_groups.reduce((a, g) => a + g.n, 0) : r.status.n_files}</b>${r.status.telescope ? `<span>Telescope</span><b>${r.status.telescope}</b>` : ""}<span>Calibration</span><b class="small" title="${calibTitle(r.status.calibration)}">${r.status.calibration ? r.status.calibration.summary : "black level from header"}</b><span>Cache</span><b class="small">${r.status.workdir.split("/").slice(-2).join("/")}</b>`;
-    updateSteps(); renderFrames(); loadCalibration(); loadAutofinish();
+    updateSteps(); renderFrames(); loadCalibration(); loadAutofinish(); loadSiiStacks();
     if (r.status.stacked) schedulePreview(0); else showPlaceholder(true);
     refreshExports(); refreshDiag();
     attachActiveJob();

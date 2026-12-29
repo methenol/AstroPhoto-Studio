@@ -317,7 +317,7 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
 
     def F(extra: dict, external: bool = False):
         f = pro.Finisher(work, layers.header, {**p0, **tuned, **extra}, dual, external=external, checkpoint=checkpoint, keep_pictures=False,
-                         coverage=getattr(layers, "coverage", None), ha_leak=getattr(layers, "ha_leak", None))
+                         coverage=getattr(layers, "coverage", None), ha_leak=getattr(layers, "ha_leak", None), sii=getattr(layers, "sii", None))
         f.leak_removed = leak_removed
         return f
 

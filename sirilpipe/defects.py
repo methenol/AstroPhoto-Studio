@@ -18,6 +18,13 @@ sensor, which share of the frames saw the same patch of sky within ``STAR_RADIUS
 ``MAX_SKY_REPEAT`` (an unguided, undithered stretch of the session) a star could sit on one pixel in most frames, and nothing
 there is flagged.
 
+Sessions are judged one by one (``find_units``): a sensor changes.  Judged over all frames together until 2026-12-27, a pixel had to
+be warm in half of the whole project, and the ones a sensor had only since its later nights never were: IC 1805 (DWARF 3, 837 subs of
+12 sessions), two pixels normal in the 451 subs of October and +3900 ADU in every one of the 386 since 8 November, absent from the
+dark, drew the clusters of coloured dots in the stack; 542 such pixels stood > 25 sigma out.  Where a session cannot tell by itself
+(fewer than ``MIN_JUDGE`` subs, or its sky stood still), a pixel must be persistent in it and proven a defect elsewhere: by another
+session, or by all the frames together.  Each session's subs are corrected with its own list, so a pixel that was still good keeps its light.
+
 How it is corrected: Siril's own cosmetic correction of a pixel list (``seqcosme_cfa``: the defect replaced by the mean of its
 same-colour neighbours), the frames swapped in place, so the registration and everything after it read corrected subs."""
 from __future__ import annotations
@@ -34,6 +41,9 @@ PERSIST = 0.5                # share of frames in which it must count, in the sa
 MAX_SKY_REPEAT = 0.25        # a sensor area whose frames see the same sky patch more often than this is not judged
 STAR_RADIUS_FWHM = 2.0       # star widths: "the same sky patch"
 MAX_FRAMES = 64              # frames read (spread evenly over the session)
+UNIT_FRAMES = 32             # frames read of each session when there are several
+MIN_JUDGE = 8                # frames a session needs to call a pixel a defect on its own evidence
+WORKERS = 4                  # frames measured at once
 GRID = (12, 8)               # sensor points per side at which the registration's sky motion is measured
 
 
@@ -71,37 +81,113 @@ def sky_repeat(Hs: list, size: tuple[int, int], fwhm: float) -> np.ndarray:
     return out
 
 
-def find(paths: list[str], Hs: list, fwhm: float, progress=None) -> tuple[np.ndarray, dict]:
-    """Persistent defects of calibrated CFA frames ``paths`` (one sensor size; ``Hs`` their registration homographies, the
-    same order).  Returns (int8 map: +1 hot, -1 cold, 0 good, in the frames' array orientation; report)."""
+def _spread(n: int, most: int) -> np.ndarray:
+    """At most ``most`` of the indices 0 .. n - 1, evenly spread."""
+    return np.unique(np.linspace(0, n - 1, min(most, n)).round().astype(int))
+
+
+def _count(paths: list[str], tick=None) -> tuple[np.ndarray, np.ndarray]:
+    """In how many of the CFA frames ``paths`` each pixel stands beyond Z_LIM: (above, below)."""
+    from concurrent.futures import ThreadPoolExecutor
     from astropy.io import fits
-    idx = np.unique(np.linspace(0, len(paths) - 1, min(MAX_FRAMES, len(paths))).round().astype(int))
-    first = fits.getdata(paths[idx[0]])
-    if first.ndim != 2:
-        return np.zeros(first.shape[-2:], np.int8), {"applied": False, "why": "not CFA frames"}
-    h, w = first.shape
-    hot = np.zeros((h, w), np.int16)
-    cold = np.zeros((h, w), np.int16)
-    for n, k in enumerate(idx):
-        z = _lattice_z(fits.getdata(paths[k]).astype(np.float32))
-        hot += z > Z_LIM
-        cold += z < -Z_LIM
-        if progress:
-            progress(n + 1, len(idx), "Defects from the lights: measuring")
-    need = PERSIST * len(idx)
-    m = np.zeros((h, w), np.int8)
+
+    def one(p):
+        z = _lattice_z(fits.getdata(p, memmap=False).astype(np.float32))
+        return z > Z_LIM, z < -Z_LIM
+    hot = cold = None
+    with ThreadPoolExecutor(WORKERS) as ex:
+        for k in range(0, len(paths), WORKERS):                 # (a few at a time: the masks of all frames are never held together)
+            for a, b in ex.map(one, paths[k:k + WORKERS]):
+                if hot is None:
+                    hot, cold = np.zeros(a.shape, np.int16), np.zeros(a.shape, np.int16)
+                hot += a
+                cold += b
+                if tick:
+                    tick()
+    return hot, cold
+
+
+def _signs(hot: np.ndarray, cold: np.ndarray, need: float) -> np.ndarray:
+    m = np.zeros(hot.shape, np.int8)
     m[hot >= need] = 1
     m[cold >= need] = -1
-    rep_map = sky_repeat([Hs[k] for k in idx], (w, h), fwhm) if Hs else None
-    unsafe = None
-    if rep_map is not None:
-        import cv2
-        unsafe = cv2.resize((rep_map > MAX_SKY_REPEAT).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
-        m[unsafe] = 0
-    return m, {"frames_measured": int(len(idx)), "hot": int((m > 0).sum()), "cold": int((m < 0).sum()),
-               "fraction": round(float((m != 0).mean()), 6), "z_lim": Z_LIM, "persist": PERSIST,
-               "unjudged_fraction": round(float(unsafe.mean()), 4) if unsafe is not None else None,
-               "sky_repeat_max": round(float(rep_map.max()), 3) if rep_map is not None else None}
+    return m
+
+
+def _unsafe(rep_map: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """The pixels where the sky moved too little to tell a star from a defect."""
+    import cv2
+    return cv2.resize((rep_map > MAX_SKY_REPEAT).astype(np.uint8), shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
+
+
+def _numbers(m: np.ndarray) -> dict:
+    return {"hot": int((m > 0).sum()), "cold": int((m < 0).sum()), "fraction": round(float((m != 0).mean()), 6)}
+
+
+def find_units(paths: list[str], Hs: list, fwhm: float, units: list | None = None, progress=None) -> tuple[dict, dict]:
+    """Persistent defects of the calibrated CFA frames ``paths`` (one sensor size; ``Hs`` their registration homographies and
+    ``units`` the session each belongs to, in the same order; None = one session).  Returns ({unit: int8 map, +1 hot, -1 cold,
+    0 good, in the frames' array orientation}, report)."""
+    from astropy.io import fits
+    by: dict = {}
+    for i, u in enumerate(units if units is not None else [0] * len(paths)):
+        by.setdefault(u, []).append(i)
+    first = fits.getdata(paths[0])
+    if first.ndim != 2:
+        return {u: np.zeros(first.shape[-2:], np.int8) for u in by}, {"applied": False, "why": "not CFA frames"}
+    h, w = first.shape
+    most = MAX_FRAMES if len(by) == 1 else UNIT_FRAMES
+    pick = {u: [ii[k] for k in _spread(len(ii), most)] for u, ii in by.items()}
+    total, done = sum(len(v) for v in pick.values()), [0]
+
+    def tick():
+        done[0] += 1
+        if progress:
+            progress(done[0], total, "Defects from the lights: measuring")
+    persistent, own, reps = {}, {}, []
+    known = np.zeros((h, w), np.int8)                               # proven a defect by some session (the sign of its excess)
+    all_hot, all_cold = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
+    for u, idx in pick.items():
+        hot, cold = _count([paths[k] for k in idx], tick)
+        share = len(by[u]) / len(paths) / len(idx)                  # (a session weighs what it has frames, not what was read of them)
+        all_hot += hot * np.float32(share)
+        all_cold += cold * np.float32(share)
+        persistent[u] = m = _signs(hot, cold, PERSIST * len(idx))
+        rep_map = sky_repeat([Hs[k] for k in idx], (w, h), fwhm) if Hs else None
+        unsafe = _unsafe(rep_map, (h, w)) if rep_map is not None else np.zeros((h, w), bool)
+        if len(idx) < MIN_JUDGE and len(by) > 1:
+            unsafe[:] = True
+        own[u] = np.where(unsafe, 0, m).astype(np.int8)
+        known = np.where(known != 0, known, own[u])
+        reps.append({"unit": u, "subs": len(by[u]), "frames_measured": len(idx), "unjudged_fraction": round(float(unsafe.mean()), 4) if Hs else None,
+                     "sky_repeat_max": round(float(rep_map.max()), 3) if rep_map is not None else None})
+    if len(by) > 1:
+        # all frames together: sessions of a few subs each, or whose sky moved only from one to the next
+        idx = [ii[k] for ii in by.values() for k in _spread(len(ii), max(2, MAX_FRAMES // len(by)))]
+        m = _signs(all_hot, all_cold, PERSIST - 1e-6)
+        if Hs:
+            m[_unsafe(sky_repeat([Hs[k] for k in idx], (w, h), fwhm), (h, w))] = 0
+        if len(idx) >= MIN_JUDGE:
+            known = np.where(known != 0, known, m)
+    out = {}
+    for u, r in zip(pick, reps):
+        out[u] = np.where((own[u] != 0) | ((known != 0) & (persistent[u] == known)), persistent[u], 0).astype(np.int8)
+        r.update(_numbers(out[u]))
+    some = np.zeros((h, w), np.int8)
+    for m in out.values():
+        some = np.where(some != 0, some, m)
+    rep = {"frames_measured": total, **_numbers(some), "z_lim": Z_LIM, "persist": PERSIST,
+           "unjudged_fraction": min(r["unjudged_fraction"] for r in reps) if Hs else None,
+           "sky_repeat_max": max(r["sky_repeat_max"] for r in reps) if Hs else None}
+    if len(by) > 1:
+        rep["units"] = reps
+    return out, rep
+
+
+def find(paths: list[str], Hs: list, fwhm: float, progress=None) -> tuple[np.ndarray, dict]:
+    """``find_units`` for the frames of one session: (its map, report)."""
+    m, rep = find_units(paths, Hs, fwhm, None, progress)
+    return m[0], rep
 
 
 def write_list(m: np.ndarray, path: str) -> int:

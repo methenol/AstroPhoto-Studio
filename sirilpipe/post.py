@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 
 from . import skyref as skyref_mod, export as export_mod
-from . import finish, fitsio, gates, haleak, pro, tools
+from . import finish, fitsio, gates, haleak, pro, sii as sii_mod, tools
 from .siril import SirilError, SirilRunner
 from .tools import ToolError, ToolUnavailable
 from .util import Cancelled
@@ -84,13 +84,13 @@ IGNORED_KEYS: tuple = ()
 # Honoured but not part of the 47-key API contract (DEFAULTS): ``star_stretch`` is the Seti Astro Star Stretch amount (5 when absent), ``stretch_boost`` the
 # Statistical_Stretch.py curves boost (0 when absent), ``hdr_method`` the highlight tool (auto: the stretch's own, GHS HP / Statistical Stretch -hdr; wavescale: Seti Wavescale
 # HDR), ``ghs_d2`` the D of the second GHS pass (Siril -D scale, "small": 1), ``hubble_formula`` the formula preset of Hubble_Palette_from_Dual-Band_OSC.py (auto: Classic,
-# Improved with oiii_unmix / hoo_improved).
-EXTRA_KEYS = ("star_stretch", "stretch_boost", "hdr_method", "ghs_d2", "starnet_stride", "hubble_formula",
+# Improved with oiii_unmix / hoo_improved), ``sii_stack`` the folder name of the broadband stack the SII is measured from (sii.py; synthetic: from Ha).
+EXTRA_KEYS = ("star_stretch", "stretch_boost", "hms_color_grip", "hms_shadow_convergence", "hms_convergence", "hdr_method", "ghs_d2", "starnet_stride", "hubble_formula", "sii_stack",
               "cc_sharpen", "cc_stellar_amount", "cc_nonstellar_amount", "cc_denoise", "cc_denoise_model",
               "bxt_mode", "bxt_auto", "bxt_sharpen_stars", "bxt_sharpen_nonstellar", "bxt_halos", "bxt_psf_diameter", "bxt_overlap", "linear_denoise_auto", "linear_denoise_strength", "nxt_iterations",
               "sky_levelling", "sky_level", "sky_median_guard", "rotation")
 # Cosmic Clarity (siril-scripts CosmicClarity_Native.py) on the stretched image: off by default (an optional path); the amounts and the model are the script's defaults
-EXTRA_DEFAULTS = {"stretch_boost": 0.0, "hubble_formula": "auto", "cc_sharpen": "off", "cc_stellar_amount": 0.5, "cc_nonstellar_amount": 0.5,
+EXTRA_DEFAULTS = {"stretch_boost": 0.0, "hms_color_grip": 1.0, "hms_shadow_convergence": 0.0, "hms_convergence": 3.5, "hubble_formula": "auto", "sii_stack": sii_mod.SYNTHETIC, "cc_sharpen": "off", "cc_stellar_amount": 0.5, "cc_nonstellar_amount": 0.5,
                   "cc_denoise": False, "cc_denoise_model": "full",
                   # BlurXTerminator / the linear denoiser: auto = the strengths from the measured signal-to-noise (finish.bxt_ss / bxt_sn / nxt_dn /
                   # graxpert_strength, the published ranges); off = the values below (BXT Sharpen Stars / Sharpen Nonstellar / Adjust Star Halos; the
@@ -153,18 +153,24 @@ PARAM_SPEC: list[dict] = [
        ["hms", "statstretch", "ghs2", "autoghs", "modasinh", "autostretch"]),
     _R("Stretch", "stretch", "Background level after the stretch (Brecher 0.09-0.11) / Statistical Stretch median target for a small target", 0.04, 0.35, 0.01),
     _R("Stretch", "stretch_boost", "Statistical Stretch curves boost (the script's 0-1): lifts the midtones above the median (more boost compresses the bright parts)", 0, 1, 0.05),
+    _R("Stretch", "hms_color_grip", "HyperMetric Color grip: 1 = every pixel keeps its channel ratios (strongest, most separated colour), 0 = each channel stretched by itself (softer colour, closer to Statistical Stretch)", 0, 1, 0.05),
+    _R("Stretch", "hms_shadow_convergence", "HyperMetric Shadow convergence: releases the Color grip in the dark parts only, so faint haze and colour noise are less tinted (0 = off)", 0, 3, 0.1),
+    _R("Stretch", "hms_convergence", "HyperMetric Color convergence: how bright a part must be before its colour fades to white (lower = bright parts go pale sooner)", 1, 10, 0.1),
     _R("Stretch", "hdr", "Highlights (bright cores): 0 = off, 1 = the published values (HyperMetric Protect highlights b: 0.5 = its default 6; GHS HP < 1, Statistical Stretch -hdr 0.15, Wavescale HDR 1.5)", 0, 1.5, 0.05),
     _R("Stretch", "contrast", "GHS second pass: local intensity b (3-5, ghsastro)", 0.25, 13, 0.25),
     _B("Stretch", "auto_stretch", "Adapt the background to the object's size (frame-filling object: top of Brecher's band)"),
     _R("Stretch", "color_preservation", "Colour model of the GHS stretch (Siril ght: <0.33 independent channels, <0.66 even luminance, else human-weighted luminance = colour preserving)", 0, 1, 0.05),
     _S("Colour", "palette", "Palette (dual-band; hoo, hoo_improved: the lines as recorded, by the Hubble_Palette_from_Dual-Band_OSC.py script; Hubble-like, OIII raised to the level of Ha first: "
               "foraxx gold / red fronts and teal cavities, sho gold and blue, hso / osh / ohs / hos the other mappings, with a synthetic SII, nbn: narrowband normalisation; hoo_warm)", ["auto", "natural", "hoo", "hoo_improved", "sho", "hso", "osh", "ohs", "hos", "foraxx", "hoo_warm", "nbn"]),
-    _S("Colour", "hubble_formula", "Hubble palette formulas (auto: the lines normalised to Ha, SII = Ha^1.4; the others are the script's own presets, without normalisation): classic OIII = (G+B)/2, SII = (Ha+OIII)/2; "
+    _S("Colour", "hubble_formula", "Hubble palette formulas (auto: the lines normalised to Ha, SII = Ha^1.4; the others derive the lines with the script's own presets, normalised to Ha the same way): classic OIII = (G+B)/2, SII = (Ha+OIII)/2; "
               "improved OIII = (G+B-0.3R)/2, SII = 0.3R; advanced; nonlinear_s2 SII = 0.3 R^1.4", ["auto", "classic", "improved", "advanced", "nonlinear_s2"]),
+    # its choices are the dataset's own (GET /api/sii_stacks fills them in); only palettes with SII read it
+    {**_S("Colour", "sii_stack", "SII source of the Hubble-like palettes (synthetic: derived from Ha; or a UV/IR-cut stack of the same field from the same telescope: SII measured from the two filters where it stands above the noise, in proportion to Ha elsewhere. "
+          "Needs hours of data in both, without dew or haze; says so when there is no SII to measure)", [sii_mod.SYNTHETIC]), "choices": "sii_stacks"},
     _R("Colour", "oiii_boost", "OIII boost of the narrowband normalisation (foraxx, nbn and the Hubble-like palettes): higher = more teal / blue", 0.5, 3, 0.05),
     _R("Colour", "synthetic_luminance", "Ha as luminance (dual-band): share of the lightness taken from the Ha plane (Siril rgbcomp -lum)", 0, 1, 0.05),
     _B("Colour", "oiii_unmix", "Remove the Ha leak from OIII (palette auto: Improved OIII = (G + B - 0.3 R) / 2 instead of Classic)"),
-    _R("Colour", "saturation", "Colour strength (Siril ght -sat under the subject mask). HyperMetric Stretch: relative to the data, 1 = as colourful as the subject's own linear light; the other stretches: the picture's mean saturation x this, 1 = untouched", 1, 4, 0.05),
+    _R("Colour", "saturation", "Colour strength (Siril ght -sat under the subject mask). HyperMetric Stretch: relative to the data, 1 = as colourful as the subject's own linear light; the other stretches: the picture's mean saturation x this, 1 = untouched. Below 1 = less colour, 0 = grey", 0, 4, 0.05),
     _R("Colour", "chroma_denoise", "Colour noise reduction (NoiseXTerminator --dc, 0.9-1.0; Cosmic Clarity's colour strength)", 0, 1, 0.05),
     _R("Colour", "scnr", "SCNR (Siril rmgreen; broadband, and the dual-band palettes with Ha in green: sho, ohs)", 0, 1, 0.05),
     _B("Stars", "star_separation", "Process stars separately"),
@@ -2888,6 +2894,7 @@ class _Layers:
         self.denoised = os.path.basename(self.src) == "linear.fits" and any(
             r.get("step") == "denoise" and r.get("status") == "done" and r.get("tool") != "none" for r in rm.get("steps", []))
         self.ha_leak = haleak.of_restore(rm) if os.path.basename(self.src) == "linear.fits" else {"why": "the stack was not colour-calibrated"}
+        self.sii = sii_mod.Source(session)                                # measured only when a palette asks for it
         if max_side:
             self.fwhm_px *= min(1.0, max_side / max(self.base.shape[1:]))
             self.base = _reduce(self.base, max_side)
@@ -2969,7 +2976,7 @@ def _render(layers: _Layers, p: dict, dual: bool, external: bool, work: str, sp:
         p = {**p, "stretch_method": DEFAULTS["stretch_method"]}
     fin = pro.Finisher(work, layers.header, p, dual, external=external, progress=(steps.sub if steps else None), checkpoint=(steps.checkpoint if steps else checkpoint), tick=tick,
                        device=_device_gpu(sp), steps=steps, keep_pictures=pictures, coverage=layers.coverage, memo=memo, measure_steps=measure_steps,
-                       ha_leak=getattr(layers, "ha_leak", None))
+                       ha_leak=getattr(layers, "ha_leak", None), sii=getattr(layers, "sii", None))
     img, info = fin.run(base, stars)
     info["star_layer"] = "separate" if stars is not None else "none"
     info["palette"] = fin.palette_name() if dual else "natural"

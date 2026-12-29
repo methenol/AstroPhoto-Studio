@@ -548,9 +548,10 @@ class Session:
             for i, _ in enumerate(ex.map(workflow.deband_sub, paths)):
                 cb(i + 1, len(paths), f"Banding (sky row offsets, {i + 1}/{len(paths)})")
 
-    def _defect_map(self, seq: str, seqd, debayer: bool, progress) -> dict:
-        """Warm / cold pixels found on the calibrated subs themselves (``sirilpipe.defects``) and corrected in place by Siril's
-        ``seqcosme_cfa`` - after the registration (whose transforms tell where the sky moved under each pixel), before it is applied."""
+    def _defect_map(self, seq: str, seqd, units: list[workflow.Unit], debayer: bool, progress) -> dict:
+        """Warm / cold pixels found on the calibrated subs themselves (``sirilpipe.defects``), session by session, and corrected in place
+        by Siril's ``seqcosme_cfa`` with each session's own list - after the registration (whose transforms tell where the sky moved under
+        each pixel), before it is applied."""
         if debayer:
             return {"applied": False, "why": "debayered subs (the defects are found per Bayer lattice of CFA subs)"}
         t0 = time.time()
@@ -562,26 +563,47 @@ class Session:
         sizes = {tuple(_f.getheader(p).get(k) for k in ("NAXIS1", "NAXIS2")) for p in paths[:: max(1, len(paths) // 16)]}
         if len(sizes) > 1:
             return {"applied": False, "why": "subs of different sizes (binning): one sensor map cannot cover them"}
+        # the session (calibration unit) of every frame of the merged sequence, which holds them unit by unit
+        of = [k for k, u in enumerate(units) for _ in u.frames]
+        if len(of) != len(seqd.frames):
+            of = [0] * len(seqd.frames)
+        of_frame = {f.filenum: k for f, k in zip(seqd.frames, of)}
         try:
-            m, rep = defects.find(paths, [f.H for f in fr], float(np.median([f.fwhm for f in fr])), progress=self._cb(progress))
+            maps, rep = defects.find_units(paths, [f.H for f in fr], float(np.median([f.fwhm for f in fr])), [of_frame[f.filenum] for f in fr],
+                                           progress=self._cb(progress))
         except Exception as e:                                        # noqa: BLE001  the stack goes on without it, recorded
             log.warning("defect map not made: %s", e)
             return {"applied": False, "why": f"measurement failed: {e}"}
-        if not (m != 0).any():
+        for r in rep.get("units", []):
+            u = units[r["unit"]].frames[0]
+            r["unit"] = f"{os.path.basename(os.path.dirname(u.path))} {u.exptime} s gain {u.gain}"
+        if not any((m != 0).any() for m in maps.values()):
             return {**rep, "applied": False, "why": "no persistent defect found"}
-        lst = os.path.join(self.process, "defects_from_lights.lst")
-        defects.write_list(m, lst)
         runner = self._runner(progress)
-        runner.run(f"cd {quote(self.process)}\nseqcosme_cfa {seq} {quote(lst)} -prefix=dm_\n", "defect_map",
-                   expect=[f"dm_{seq}_.seq"], count_glob=f"dm_{seq}_[0-9]*.fit", total=len(seqd.frames),
-                   label="Correcting warm / cold pixels found on the lights")
-        for f in glob.glob(os.path.join(self.process, f"dm_{seq}_[0-9]*.fit")):
-            os.replace(f, os.path.join(self.process, os.path.basename(f)[3:]))
-        for f in glob.glob(os.path.join(self.process, f"dm_{seq}_.seq")):
-            os.remove(f)
+        several = len(set(of)) > 1
+        for k, m in maps.items():
+            if not (m != 0).any():
+                continue
+            nums = [n for n, j in of_frame.items() if j == k]
+            lst = os.path.join(self.process, f"defects_from_lights{f'_{k + 1}' if several else ''}.lst")
+            defects.write_list(m, lst)
+            # one session of the merged sequence: a sequence of links to its frames, which Siril reads and writes anew as dm_*
+            sub = f"dmu{k + 1}" if several else seq
+            if several:
+                for i, n in enumerate(nums, 1):
+                    os.symlink(f"{seq}_{n:05d}.fit", os.path.join(self.process, f"{sub}_{i:05d}.fit"))
+            try:
+                runner.run(f"cd {quote(self.process)}\nseqcosme_cfa {sub} {quote(lst)} -prefix=dm_\n", f"defect_map{f'_{k + 1}' if several else ''}",
+                           expect=[f"dm_{sub}_{i:05d}.fit" for i in ((1, len(nums)) if several else (nums[0],))],
+                           count_glob=f"dm_{sub}_[0-9]*.fit", total=len(nums), label="Correcting warm / cold pixels found on the lights")
+                for i, n in enumerate(nums, 1):
+                    os.replace(os.path.join(self.process, f"dm_{sub}_{i if several else n:05d}.fit"), os.path.join(self.process, f"{seq}_{n:05d}.fit"))
+            finally:
+                for f in glob.glob(os.path.join(self.process, f"dm_{sub}_*")) + (glob.glob(os.path.join(self.process, f"{sub}_*")) if several else []):
+                    os.remove(f)
         self._time("defect_map", time.time() - t0)
-        return {**rep, "applied": True, "command": f"seqcosme_cfa {seq} defects_from_lights.lst",
-                "method": "persistent outliers over same-colour neighbours in sensor coordinates (sirilpipe.defects)"}
+        return {**rep, "applied": True, "command": f"seqcosme_cfa {seq} defects_from_lights.lst" + (" (one list per session)" if several else ""),
+                "method": "persistent outliers over same-colour neighbours in sensor coordinates, session by session (sirilpipe.defects)"}
 
     def _bias_fits_dark(self, bias: str, dark: str, unit) -> bool:
         """A dark is the bias plus thermal signal, so a bias whose level is above the dark's is not these frames' offset (another
@@ -667,7 +689,7 @@ class Session:
                 "register": workflow.REGISTER_ARGS, "n": sum(len(u.frames) for u in units),
                 "banding": ["sky_rows", workflow.SKY_ROW_BLOCKS, workflow.SUB_SKY_SIGMAS, banding] if banding else None,
                 **({"frame_bkg": workflow.FRAME_BKG_DEGREE} if frame_bkg else {}),
-                **({"defect_map": [defects.Z_LIM, defects.PERSIST, defects.MAX_SKY_REPEAT]} if defect_map else {})}
+                **({"defect_map": [defects.Z_LIM, defects.PERSIST, defects.MAX_SKY_REPEAT, "per unit"]} if defect_map else {})}
 
     def _ordered_frames(self, units: list[workflow.Unit]) -> list[Frame]:
         return [f for u in units for f in u.frames]
@@ -766,7 +788,7 @@ class Session:
         self._time("register", time.time() - t0)
         opt_units = [u for u in units if u.dark_opt]
         seqd = parse_seq(seqfile)
-        defect_info = self._defect_map(seq, seqd, debayer, progress) if dmap else {"applied": False, "why": "defect_map = off (setting)"}
+        defect_info = self._defect_map(seq, seqd, units, debayer, progress) if dmap else {"applied": False, "why": "defect_map = off (setting)"}
         state = {"signature": sig, "seq": seq, "n": n, "debayer": debayer, "hdr": hdr, "created": time.time(), "banding_requested": band is not None,
                  "dark_opt_requested": dopt, "defect_map_requested": dmap, "defect_map": defect_info,
                  "dark_optimisation": ({"command": "calibrate -bias -dark -opt", "units": len(opt_units), "of": len(units),

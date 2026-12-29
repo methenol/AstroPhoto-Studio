@@ -179,7 +179,9 @@ def test_survey_gradient_keeps_the_sky_pedestal_and_clips_nothing(tmp_path, monk
     assert int((r.arr == 0).sum()) == 0
     sky = finish.luminance(r.arr)
     # the pedestal kept, and with it the mean of what is taken off (as GraXpert "subtract" and Siril subsky do): the level is ped + mean(g)
-    assert abs(float(np.median(sky)) / (ped + float(g.mean())) - 1) < 0.01
+    assert abs(rec["params"]["sky_level"] / (ped + float(g.mean())) - 1) < 0.01
+    # (this sky lies at 0.8 of the range: the nebula on it passes 1, and _sanitize then divides the whole picture by its maximum, here 1.04)
+    assert abs(float(np.median(sky)) / (ped + float(g.mean())) - 1) < 0.05
     assert abs(finish.lower_half_sigma(finish.sample(sky)) / noise_in - 1) < 0.1     # the noise untouched
     assert abs(float(np.median(sky[:, : w // 8])) - float(np.median(sky[:, -w // 8:]))) < 0.1 * float(g.max())      # the gradient gone
 

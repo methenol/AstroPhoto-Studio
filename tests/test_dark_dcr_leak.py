@@ -196,7 +196,7 @@ def test_leak_removal_keeps_the_sky_and_the_oiii():
     assert np.allclose(out[0], img[0]) and np.allclose(out[1], 0.02 + o, atol=1e-6) and np.allclose(out[2], 0.03 + o, atol=1e-6)
 
 
-@pytest.mark.parametrize("params,expected", [({"palette": "sho"}, True), ({"palette": "foraxx"}, True), ({"palette": "sho", "hubble_formula": "improved"}, False),
+@pytest.mark.parametrize("params,expected", [({"palette": "sho"}, True), ({"palette": "foraxx"}, True), ({"palette": "sho", "hubble_formula": "improved"}, False), ({"palette": "sho", "hubble_formula": "classic"}, True),
                                              ({"palette": "hoo_improved"}, False), ({"palette": "nbn"}, False), ({"palette": "natural"}, False)])
 def test_leak_is_removed_for_our_own_recoloured_palettes_only(tmp_path, params, expected):
     fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, **params}, True, external=False, keep_pictures=False, ha_leak={"g": 0.2, "b": 0.1})

@@ -872,3 +872,39 @@ def test_a_colour_step_does_not_drive_a_channel_to_its_ceiling():
     assert held.max() <= 0.98 + 1e-6 and held[0, 0, 0] > held[1, 0, 0] > held[2, 0, 0]
     assert np.allclose(pro.finish.luminance(held), pro.finish.luminance(out), atol=1e-5)
     assert np.array_equal(pro.hold_gamut(before, before), before)
+
+
+def test_saturation_below_one_takes_colour_out_after_every_stretch(tmp_path):
+    """IC 1848 SHO after HyperMetric Stretch (2026-12-27): too colourful, and the setting stopped at 1.  Below 1 the picture gets less, 0 is grey, and
+    the HSL lightness stays."""
+    arr = np.stack([np.full((60, 80), v, np.float32) for v in (0.6, 0.35, 0.1)])
+    light = lambda a: 0.5 * (a.max(0) + a.min(0))                      # noqa: E731
+    sat = {}
+    for own in (None, 0.6):                                           # the plain factor, and the setting relative to the data
+        for v in (0.0, 0.3, 0.6, 1.0):
+            fin = pro.Finisher(str(tmp_path), {}, {"saturation": v}, False, external=False, keep_pictures=False)
+            fin.info["own_saturation"] = own
+            if own and v == 1.0:
+                continue                                              # raises: Siril's step
+            out = fin.saturation(arr)
+            assert np.allclose(light(out), light(arr), atol=1e-5)
+            sat[(own, v)] = float(pro.hsl_saturation(out).mean())
+        assert sat[(own, 0.0)] < 1e-5 and sat[(own, 0.0)] < sat[(own, 0.3)] < sat[(own, 0.6)]
+    assert sat[(None, 0.3)] == pytest.approx(0.3 * sat[(None, 1.0)], rel=1e-3)
+
+
+def test_hypermetric_colour_controls_reach_the_script(tmp_path, monkeypatch):
+    from sirilpipe import stretch
+    seen = []
+
+    def worker(self, plane, kwargs_list, tag):
+        seen.extend(kwargs_list)
+        return [np.clip(stretch.hms_curve(plane, 10.0 ** k["log_D"], k["protect_b"]), 0, 1).astype(np.float32) for k in kwargs_list]
+    monkeypatch.setattr(stretch.SirilStretcher, "_run_worker", worker)
+    yy, xx = np.mgrid[0:200, 0:300].astype(np.float32)
+    neb = np.exp(-(((xx - 150) / 45) ** 2 + ((yy - 100) / 30) ** 2))
+    base = np.stack([0.01 + a * neb for a in (6e-3, 2e-3, 2e-3)]).astype(np.float32) + RNG.normal(0, 2e-5, (3, 200, 300)).astype(np.float32)
+    for params, want in (({}, (1.0, 0.0, 3.5)), ({"hms_color_grip": 0.4, "hms_shadow_convergence": 1.2, "hms_convergence": 2.0}, (0.4, 1.2, 2.0))):
+        seen.clear()
+        pro.Finisher(str(tmp_path), {}, {"stretch_method": "hms", **params}, False, external=False, keep_pictures=False).stretch_prepared(base)
+        assert seen and {(k["color_grip"], k["shadow_convergence"], k["convergence_power"]) for k in seen} == {want}

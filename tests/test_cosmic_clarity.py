@@ -565,7 +565,8 @@ def test_hubble_palette_runs_the_script(tmp_path, monkeypatch):
     tag, lines, out = lines_run[0]
     assert lines[0].startswith("pyscript ") and lines[0].endswith("hubble_palette_worker.py --script /scripts/Hubble_Palette_from_Dual-Band_OSC.py --palette SHO --preset Classic")
     assert out == "hp_in_result_SHO_Classic"                         # the script's own result file name
-    assert fin.records[-1]["tool"] == "siril pyscript Hubble_Palette_from_Dual-Band_OSC.py"
+    assert [r["step"] for r in fin.records][:2] == ["palette (sho)", "line normalisation"]
+    assert fin.records[0]["tool"] == "siril pyscript Hubble_Palette_from_Dual-Band_OSC.py"
 
 
 def test_hubble_palette_script_missing_is_recorded_not_replaced(tmp_path, monkeypatch):
@@ -576,6 +577,28 @@ def test_hubble_palette_script_missing_is_recorded_not_replaced(tmp_path, monkey
     x = _stack()
     out = fin.colour(x)
     assert lines_run == [] and fin.records[-1]["status"] == "failed" and np.array_equal(out, x)
+
+
+@pytest.mark.parametrize("formula", ["classic", "improved", "advanced", "nonlinear_s2"])
+def test_named_hubble_formulas_give_two_colours_not_one(tmp_path, monkeypatch, formula):
+    # IC 1805 2026-12-27: unnormalised, SHO was one hue everywhere (green for improved / advanced) whatever the lines did
+    yy, xx = np.mgrid[:256, :256]
+    blob = lambda x: np.exp(-((xx - x) ** 2 + (yy - 128) ** 2) / 900.0)                  # noqa: E731
+    h, o = 0.5 * blob(70), 0.12 * blob(185)                                               # an Ha knot and a four times fainter OIII one
+    arr = (0.1 + np.stack([h, o + 0.15 * h, o + 0.15 * h]) + np.random.default_rng(1).normal(0, 0.003, (3, 256, 256))).astype(np.float32)
+
+    def script(self, tag, a, lines, stage, **kw):                                         # what the palette script computes
+        r, g, b = a
+        oiii = (g + b) / 2 if formula in ("classic", "nonlinear_s2") else (g + b - 0.3 * r) / 2
+        s2 = {"classic": (r + oiii) / 2, "improved": 0.3 * r, "advanced": 0.6 * (0.4 * r + 0.1 * (g + b)), "nonlinear_s2": 0.3 * r ** 1.4}[formula]
+        return np.stack([s2, r, oiii]).astype(np.float32)
+    monkeypatch.setattr(pro, "_community_script", lambda rel: "/s.py")
+    monkeypatch.setattr(pro.Finisher, "siril", script)
+    out = pro.Finisher(str(tmp_path), {}, {"palette": "sho", "hubble_formula": formula, "scnr": 0.0, "synthetic_luminance": 0.0}, True, keep_pictures=False).colour(arr)
+    ha_knot, oiii_knot, sky = out[:, 120:137, 62:79].mean((1, 2)), out[:, 120:137, 177:194].mean((1, 2)), np.median(out[:, :40], axis=(1, 2))
+    assert ha_knot[0] > 1.3 * ha_knot[2] and ha_knot[1] <= ha_knot[0]                     # gold, not green
+    assert oiii_knot[2] > 1.3 * oiii_knot[0]                                              # blue
+    assert np.ptp(sky) < 0.01
 
 
 def test_scnr_after_ha_in_green_palettes_only(tmp_path, monkeypatch):
