@@ -23,7 +23,7 @@ def test_fetch_falls_back_to_the_surveys_own_hips_server_when_cds_does_not_answe
     import pytest
     with pytest.raises(RuntimeError, match="CDS hips2fits.*own HiPS server"):
         skyref.fetch(None, (16, 16))
-    assert set(skyref.HIPS_SERVICE) == {name for name, _ in skyref.SURVEYS}
+    assert set(skyref.HIPS_SERVICE) == {name for name, _ in skyref.SURVEYS + skyref.SII}
 
 
 def test_local_linear_regression_has_no_edge_bias():

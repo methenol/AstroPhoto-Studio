@@ -123,14 +123,24 @@ def black_point(img: np.ndarray) -> tuple[float, float, float]:
     return max(0.0, min(med - STF_SHADOWS * sig, (med - t) / (1.0 - t))), med, sig
 
 
+def sky_goal(sky: float) -> float:
+    """The level the finished sky is held at, from its level after the black point: SKY_TARGET at most, and a darker sky stays where the stretch put
+    it (raising it whitens the subject: M 42).  A sky that misses the ``sky_median`` gate by no more than SKY_GUARD_MARGIN, which nobody can see, goes
+    just inside it: C 49 was held at 0.0792 and every export of it failed at 0.08."""
+    lo = gates.LIMITS["sky_median"][0]
+    if abs(sky - lo) <= pro.SKY_GUARD_MARGIN:
+        return lo + pro.SKY_GUARD_MARGIN
+    return min(sky, pro.SKY_TARGET)
+
+
 def levels_for(img: np.ndarray, bp: float) -> tuple[float, float]:
     """(black point, midtones) that ``pro.Finisher.finalise`` applies with ``sky_levelling``: the black point, then the midtones taking the sky
-    (the gates' sky mask) down to SKY_TARGET - never up (see ``black_point``)."""
+    (the gates' sky mask) to ``sky_goal``."""
     x = np.clip((np.asarray(img, np.float32) - bp) / max(1.0 - bp, 1e-9), 0.0, 1.0)
     lum = finish.luminance(x)
     sm = gates.sky_mask(lum)
     sky = float(np.median(lum[sm])) if sm.sum() > 100 else float(np.median(lum))
-    y = min(pro.SKY_TARGET, sky)
+    y = sky_goal(sky)
     if not 1e-5 < sky < 0.999:
         return bp, 0.5
     return bp, float(np.clip(sky * (y - 1.0) / (2.0 * sky * y - sky - y), 0.02, 0.98))
@@ -469,9 +479,9 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
     decide("black_point", round(bp, 5), "sky_L", {"median": round(sky_med, 5), "madn": float(f"{sky_sig:.3g}")}, None,
            f"sky median {sky_med:.4f} - {STF_SHADOWS} x MADN {sky_sig:.4g} (PixInsight STF / Siril autostretch shadows clipping), measured on the stretched starless, "
            f"but no deeper than leaves the sky at {pro.SKY_TARGET}")
-    sky_to = round(float(np.clip((sky_med - bp) / max(1.0 - bp, 1e-9), 0.02, pro.SKY_TARGET)), 4)
+    sky_to = round(sky_goal(max((sky_med - bp) / max(1.0 - bp, 1e-9), 0.02)), 4)
     decide("sky_levelling", True, "sky_L", round(sky_med, 4), pro.SKY_TARGET, f"after the black point the last step's midtones hold the sky at {sky_to}")
-    decide("sky_level", sky_to, "sky_L", round(sky_med, 4), pro.SKY_TARGET, "Brecher's background level at most; a sky the stretch left darker stays (raising it whitens the subject)")
+    decide("sky_level", sky_to, "sky_L", round(sky_med, 4), pro.SKY_TARGET, "Brecher's background level at most; a sky the stretch left darker stays (raising it whitens the subject), unless it misses the sky gate by a hair: then it goes just inside")
     decide("brightness", 0.0, "sky_L", None, None, "the midtones come from sky_levelling, not from the slider")
     decide("sky_median_guard", True, "sky_L", None, None, "keeps the sky inside its gate")
 
@@ -709,7 +719,7 @@ def run(session: str, meta: dict, params: dict, progress=None, checkpoint=None) 
         # measured target, so nothing is searched ("the largest that passes" is the loudest picture, not the truest)
         k_sat = 1.0
         decide("saturation", k_sat, "own colour", None if own is None else {"own_saturation": round(own["sat"], 4), "significance": own["snr"]}, None,
-               "the subject as colourful as its own linear light over the sky (the setting is relative to the data after HyperMetric Stretch and with the remapped palettes)")
+               "the subject as colourful as its own linear light over the sky, and with a remapped palette as the palette's own light over the sky")
         fs = F({"saturation": k_sat})
         fs.info["own_colour_scale"] = own["scale"] if own else None
         fs.info["own_saturation"] = own["sat"] if own and own["significant"] else None
@@ -843,7 +853,7 @@ def _stars(layers, work, dual, p1, tuned, steps, decide, col, bp, star_info, che
         st_x = fb.stars(layers.stars)
         full = delivered(fb.halos(fb.recombine(col, st_x)), bp)
         lvl = float(pro.mtf_balance(pro.star_stretch_m(float(prm.get("star_stretch", amount_st))), 5.0 * sky_n))
-        g_ = gates.compute(full, starless=delivered(col, bp), linear_stars=layers.stars, linear_noise=sky_n, star_level=lvl, linear_base=layers.base)
+        g_ = gates.compute(full, starless=delivered(col, bp), linear_stars=layers.stars, linear_noise=sky_n, star_level=lvl, linear_base=layers.base, remapped=dual and fb.palette_name() in pro.REMAPPED_PALETTES)
         unclipped = g_["clipped"]["pass"] and g_["white"]["pass"]
         return st_x, {"saturation": g_["stars_coloured"]["value"], "off_locus": g_["stars_physical"]["value"], "clipped": g_["clipped"]["value"],
                       "ok": unclipped and all(g_[k]["pass"] for k in ("stars_coloured", "stars_physical", "stars_count")),

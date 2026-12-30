@@ -16,7 +16,7 @@ stars_count              within 20 %   of the linear star layer's 5 sigma stars,
 stars_round              <= 0.25       median ellipticity (1 - minor / major axis of the second moments) of the 300 brightest unsaturated stars
 stars_coloured           >= 0.10       median (max - min) / max of a star's three aperture fluxes, each taken above the star's own local sky (the 300
                                        brightest unsaturated peaks); colour only, never the light the star sits on
-subject_colour           >= 0.40 of the saturation the subject's bright end has in the linear data (over the sky, noise removed); None when it has none
+subject_colour           >= 0.40 of the saturation the subject's bright end has in the linear data (over the sky, noise removed); None when it has none, or a palette remapped the lines
 stars_physical           <= data + 5 % fraction of the stars measured at colour S/N >= 60 (in the linear data) whose flux colour in the picture is off the
                                        blackbody locus, at most the linear star layer's own fraction + 5 points (0.10 without the linear layer) (green above
                                        both red and blue, or below both, by more than 5 %): stars radiate nearly as blackbodies, whose sRGB colours
@@ -293,7 +293,7 @@ def display_level(stars_lin: np.ndarray, stars_disp: np.ndarray, value: float) -
 
 
 def compute(img: np.ndarray, *, starless: np.ndarray | None = None, linear_star_count: int | None = None, star_level: float | None = None,
-            linear_stars: np.ndarray | None = None, linear_noise: float | None = None, linear_base: np.ndarray | None = None) -> dict:
+            linear_stars: np.ndarray | None = None, linear_noise: float | None = None, linear_base: np.ndarray | None = None, remapped: bool = False) -> dict:
     """``linear_stars`` / ``linear_noise``: the linear star layer and the starless sky noise - then stars_count is the share of the linear layer's
     5 sigma stars the picture still shows (at their positions, above the visibility threshold), within 20 %; otherwise the count comparison."""
     """The gates of the final picture ``img`` (3, H, W).  ``starless`` = the stretched starless picture the stars were screened onto (for the star layer's measurements),
@@ -315,8 +315,9 @@ def compute(img: np.ndarray, *, starless: np.ndarray | None = None, linear_star_
     gate("sky_median", round(sky, 4), lo <= sky <= hi)
     clipped = float((img.max(0) >= CLIP_LEVEL).mean())
     gate("clipped", round(clipped, 6), clipped < LIMITS["clipped"])
-    # read on the starless picture when there is one: a star in front of the subject is not the subject's colour
-    kept_c = colour_kept(img if starless is None or starless.shape != img.shape else np.clip(starless, 0.0, 1.0), linear_base)
+    # read on the starless picture when there is one: a star in front of the subject is not the subject's colour.  ``remapped``: a palette gave the lines other
+    # colours than theirs, and how much of the data's red it shows says nothing
+    kept_c = None if remapped else colour_kept(img if starless is None or starless.shape != img.shape else np.clip(starless, 0.0, 1.0), linear_base)
     gate("subject_colour", None if kept_c is None else round(kept_c, 3), kept_c is None or kept_c >= LIMITS["subject_colour"])
     # stars: layer of the picture, footprint of the star cores
     stars = star_layer(img, starless)

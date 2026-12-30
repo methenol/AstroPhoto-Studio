@@ -440,6 +440,11 @@ def test_starnet_download_needs_licence_acceptance(tmp_path, monkeypatch):
     assert st["ok"] is False and st["licence_accepted"] is False
 
 
+def test_no_test_can_start_the_installed_rc_astro():
+    """2026-12-29: a test's ``rc-astro --json`` rewrote the live app's licence file."""
+    assert tools.RCAstro().exe() is None
+
+
 def test_tools_status_shape(monkeypatch, tmp_path):
     for k in ("SIRIL_BIN", "GRAXPERT_BIN", "RCASTRO_BIN"):
         monkeypatch.setenv(k, str(tmp_path / "missing"))

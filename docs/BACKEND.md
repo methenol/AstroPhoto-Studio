@@ -214,7 +214,7 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    `HMS_CHANNEL_ROOM` - below the data's 1 for a faint nebula, above it for a subject that fills the range (M 42) - and `hdr` is its *Protect highlights b*
    (0.5 = the script's 6). The script's colour controls are settings too: `hms_color_grip` (1; 0 = the curve on each channel by itself, softer and nearer to Statistical
    Stretch), `hms_shadow_convergence` (0) and `hms_convergence` (3.5). After it `saturation` is relative to the data: 1 = the colour of the subject's linear light over the sky (`gates.own_colour`, noise
-   removed; nothing is raised when the data hold no significant colour); below 1 it asks for less, down to grey at 0). Or **Statistical Stretch** (Seti Astro, `pyscript Statistical_Stretch.py`, median 0.10 for a small subject / 0.25 frame-filling); or the **GHS two-pass stretch** by `ght` (pass 1 SP at the histogram's left half-maximum, b 10, D raised until the background reaches 0.10; `linstretch -BP` at the histogram toe;
+   removed; nothing is raised when the data hold no significant colour); below 1 it asks for less, down to grey at 0; with a remapped palette (SHO and its kin, foraxx, NBN) 1 is the palette's own light over the sky: aiming at the dual-band data's red ran into the ceiling of x 4 on every one of them until 2026-12-29). Or **Statistical Stretch** (Seti Astro, `pyscript Statistical_Stretch.py`, median 0.10 for a small subject / 0.25 frame-filling); or the **GHS two-pass stretch** by `ght` (pass 1 SP at the histogram's left half-maximum, b 10, D raised until the background reaches 0.10; `linstretch -BP` at the histogram toe;
    pass 2 SP on the nebula mask's median, b 4, D 1, LP = background, HP < 1 when `hdr` is on) — alternatives `statstretch` (`pyscript Statistical_Stretch.py -median 0.10|0.25 -sigma 5 -linked`),
    `autoghs`, `modasinh`, `autostretch` (each after `linstretch -BP` at the histogram toe, its one parameter raised until the background is 0.10); highlights (GHS HP / Statistical Stretch `-hdr` / Wavescale HDR); NoiseXTerminator on the stretched starless
    (`--di --dn`, `--dc 0.95`; once more on the finished starless, `final_denoise`; GraXpert fallback; Cosmic Clarity Denoise instead with `cc_denoise`) — the amount is a floor, not a ceiling: the sky
@@ -230,13 +230,19 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    (`sirilpipe/haleak.py`, chain step "Ha leak (linear)"): its share of the red comes from the SPCC database's curves for the sensor, filter and white
    reference SPCC ran with (IMX678 dual-band 0.24 G + 0.15 B, IMX585 with the Seestar LP filter 0.20 + 0.12); no SPCC or no curve: 0.3 of the stretched red,
    as before, and the chain says why.  A formula chosen by name (`hubble_formula`) derives and maps the lines with the palette script itself, and OIII and SII are then brought to the level of Ha the same way: left at their own levels, one channel outshone the others and the whole nebula had one hue (IC 1805: SHO classic 100 % yellow-green, improved 99 % green). `hoo_improved` and `nbn` stay their scripts' own.
-   *Measured SII* (`sii_stack`, `sirilpipe/sii.py`; default `synthetic`): a dual-band filter blocks [SII], a UV/IR-cut stack of the same field and telescope records it in red.  Ha (with its H-beta), SII, OIII
+   *Measured SII* (`sii_stack`, `sirilpipe/sii.py`; default `synthetic`): a dual-band filter blocks [SII], a UV/IR-cut stack of the same field and telescope records it in red.  Ha (with the hydrogen and helium lines that come with it, `WITH_HA`, behind 2.5 mag of dust), SII, OIII
    and white-to-blue starlight are solved from the six channels with the curves of Siril's SPCC database; the stars of both stacks give the scale between them.  It reads `stack.fits` (the background removal takes part of the SII
-   for sky) in 20" cells away from stars and their halos.  SII = the field's SII / Ha x Ha + the departures from it that stand above the noise.
-   Broad departures (an OIII cavity poor in SII) are kept where the sky's gradient, a quadratic fitted together with the ratio, is known better than the SII (`broad`, `sky_error` < 1 in the chain); else only those smaller than about
-   an eighth of the frame, and broader differences follow Ha.  Until 2026-12-29 they always followed Ha: IC 1848's cavity got the field's mean SII and turned purple (error against the NSNS map 0.37 -> 0.23, C 49 0.38 -> 0.34, M 1 0.33 -> 0.29, IC 5070 0.51 -> 0.40).
+   for sky) in 20" cells away from stars and their halos.  SII = the field's SII / Ha x Ha + departures.
+   The sky's gradient (a quadratic) is fitted together with SII per Ha and per OIII (never above 0) and taken off (`broad`, `sky_error` < 1 in the chain); every other departure is weighted, scale by scale, by signal^2 / (signal^2 + error^2), the error being
+   what the scale holds on the cells without Ha, where there is no SII (`_weigh`).  Until 2026-12-29 the departures were judged by the pixel noise alone: haloes and glow passed for SII in faint places, and the stretch made purple patches of them that moved with the
+   IRCUT stack chosen (IC 1848: two stacks of the same nights now differ by 0.03-0.08 of the SII, 0.05-0.10 before).
    Cells under bright stars are filled from around, guided by the picture's own Ha and OIII (`_bridge`).
-   Refused with a reason (picture unchanged) when the ratio is below 3 x its error or the two filters pass SII alike.  No survey is involved in the measurement.
+   Refused with a reason (picture unchanged) when the ratio is below 3 x its error, when the two filters pass SII alike, or when a glow outweighs the SII: the fit over the nebula comes out below zero (IC 1848 with one or two nights of IRCUT).
+   That is the measurement on its own, and it is not enough: SII is 2 % of the red light, so a scale between the two stacks wrong by 1 % leaves half as much Ha in it, and in a few hours of IRCUT the weights flatten what is left (C 49, 2.6 h:
+   SII / Ha 0.73-1.39 of the mean from core to rim where it is 0.60-1.99: a violet core and brown rims).  So the broad structure (above some 3 arcmin) and the zero point come from the NSNS survey's SII map (`survey_sii`, `_anchor`; fetched like the
+   background's reference, cached as `skyref_sii.npz`), as the background removal does for Ha and OIII; the amount of SII and the finer detail are the stacks'; where Ha falls under a tenth of the nebula's the SII fades to follow it (no Ha, no SII: the two backgrounds are not the same).  Against the survey C 49 goes from 0.23 to 0.06; independent of it, five IRCUT stacks of
+   IC 1848 - one of them refused before - now differ by 0.004-0.06 of the SII (0.02-0.35 before).  `params.survey` of the "SII (measured)" step holds the significance with which the stacks show the survey's SII and the Ha taken out;
+   or why it was not used (offline, outside declination -16 to +76, less than 3 sigma), and then the measurement stands on its own as above.
    Checked against the NSNS [SII] map (2026-12-27; correlation overall / beyond what Ha explains, Ha^1.4 in brackets): M 42 0.95 / 0.43 (0.92 / 0.07), C 49 0.90 / 0.42 (0.86 / -0.19), M 1 0.90 / 0.69 (0.83 / 0.32), IC 1848
    0.86 / 0.41 (0.84 / 0.09, the night without haze), IC 5070 0.62 / 0.32 (0.58 / -0.04); no gain on Sh2-177; refused on seven shallow, faint or hazy pairs.  Haze matters more than hours: two dewy LP nights
    on IC 1848 put a glow as strong as the Ha into the stack.  Time: about 2 h of UV/IR-cut per hour of dual-band is within 5 % of the lowest SII noise.
@@ -286,6 +292,8 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    which number had been missed).  `sky_median_guard` (on) solves `m` to the edge of the window with the same
    closed form `sky_levelling` uses - recorded as `params.sky_median_clamped = {from, to, brightness}` - and touches
    nothing on a render whose sky is already inside it.  Off, the slider is delivered exactly as asked.
+   Auto-finish writes `sky_level` itself: 0.10 at most, a darker sky left where the stretch put it (raising it whitens the
+   subject), and a sky that misses the gate by 0.002 or less set just inside it (C 49 was held at 0.0792 and failed at 0.08).
 
    Statistical Stretch's **black clip** is judged the same way - on the sky, not on the picture's average.  The clip is
    a threshold at the sky minus `sigma` times the sky's own noise, so wherever the sky is locally noisier more pixels

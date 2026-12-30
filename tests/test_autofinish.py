@@ -13,7 +13,7 @@ from test_finish import synthetic_linear                      # noqa: E402
 
 import shutil
 
-from sirilpipe import autofinish as af, finish, fitsio, post, stretch   # noqa: E402
+from sirilpipe import autofinish as af, finish, fitsio, gates, post, pro, stretch   # noqa: E402
 
 
 @pytest.fixture()
@@ -135,3 +135,12 @@ def test_a_recoloured_palette_is_judged_on_the_data_it_is_delivered_from(session
     monkeypatch.setattr(pro.Finisher, "_normalise_oiii", lambda self, a, b: (seen.append(self.leak_removed), orig(self, a, b))[1])
     out = af.run(session, {"object": "NGC 1", "filter": "Duo-Band"}, {"palette": palette}, None, None)
     assert out["params"]["palette"] == ("foraxx" if palette == "auto" else "sho") and seen and all(seen)
+
+
+def test_a_sky_a_hair_under_its_gate_goes_just_inside():
+    """C 49 2026-12-29: a sky the stretch left at 0.0792 was held there and every export failed the sky gate by 0.0008."""
+    lo = gates.LIMITS["sky_median"][0]
+    img = np.random.default_rng(1).normal(lo - 0.0008, 0.002, (3, 200, 200)).astype(np.float32)
+    lum = finish.luminance(af.apply_levels(img, af.levels_for(img, 0.0)))
+    assert lo < float(np.median(lum[gates.sky_mask(lum)])) < lo + 0.004
+    assert af.sky_goal(0.05) == 0.05 and af.sky_goal(0.09) == 0.09 and af.sky_goal(0.2) == pro.SKY_TARGET

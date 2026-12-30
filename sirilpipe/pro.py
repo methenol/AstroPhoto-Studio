@@ -746,7 +746,7 @@ class Finisher:
         two versions of the red: where SII is as strong as Ha (after the factor) it is as bright as Ha, whatever tool did the stretch."""
         name, t0 = str(self.p.get("sii_stack")), time.time()
         src = ("Curves of Siril's SPCC database and the stars both stacks show (sirilpipe/sii.py): Ha, SII, OIII, H-beta and starlight solved from the six channels of the two "
-               "filters.  Weighted towards SII, not a narrowband exposure")
+               "filters; the broad structure and the zero point from the calibrated sky survey where it covers the field (``survey`` in the parameters).  Not a narrowband exposure")
         self._say("Measuring SII")
         try:
             if self.sii is None:
@@ -1724,6 +1724,14 @@ class Finisher:
             softc = np.stack([cv2.GaussianBlur(np.ascontiguousarray(c, dtype=np.float32), (0, 0), scale) for c in arr])
             soft = finish.luminance(softc)
             shown = self._subject_saturation(softc, soft)
+            if self.dual and self.palette_name() in REMAPPED_PALETTES:
+                # a remapped palette has other colours than the data: dual-band light is nearly pure red (0.5 - 0.8), three lines at one level never are, so
+                # aiming at the data ran into the ceiling (x 4) on every one of them and made violet and magenta of the smallest difference between
+                # the lines (C 49 2026-12-29).  Its own colour is the palette's light over the sky, without the grey pedestal
+                sm = finish._sky_mask(soft, edge=finish.EDGE_CROP)
+                if sm.sum() > 100:
+                    light = np.maximum(softc - np.array([np.median(c[sm]) for c in softc], np.float32)[:, None, None], 0.0)
+                    own = self._subject_saturation(light, soft)
             k = k * own / max(shown, 1e-3)
             # at 1 and above the step only adds colour (a subject shown fuller than its data keeps it); below 1 the user asks for less, down to grey at 0
             k = float(np.clip(k, 1.0 if float(self.p.get("saturation", 1.0)) >= 1.0 else 0.0, SAT_FACTOR_MAX))

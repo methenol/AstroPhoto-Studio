@@ -31,9 +31,10 @@ import numpy as np
 SURVEYS = [("halpha", "simg.de/P/NSNS/DR0_2/halpha"),
            ("oiii", "simg.de/P/NSNS/DR0_2/oiii"),
            ("continuum", "simg.de/P/NSNS/DR0_2/vc")]
+SII = [("sii", "simg.de/P/NSNS/DR0_2/sii")]     # what a measured SII is anchored to (``sii.py``); no part of the gradient's fit
 # the same HiPS on the survey's own server (its properties' hips_service_url): read directly when CDS hips2fits does not answer
 HIPS_SERVICE = {"halpha": "http://www.simg.de/nebulae3/dr0_2/halpha", "oiii": "http://www.simg.de/nebulae3/dr0_2/oiii",
-                "continuum": "http://www.simg.de/nebulae3/dr0_2/vc"}
+                "continuum": "http://www.simg.de/nebulae3/dr0_2/vc", "sii": "http://www.simg.de/nebulae3/dr0_2/sii"}
 HIPS_ORDER_MAX = 6       # the survey's hips_order (tiles), 512 px tiles: pixel order 15
 DIRECT_RETRY_PAUSE = 10.0  # s before the one retry of the survey's own server after a network failure
 NAME = "NSNS DR0.2"
@@ -62,25 +63,25 @@ def reduced_wcs(wcs, factor: int):
     return w
 
 
-def fetch(wcs, shape, factor: int = FACTOR, timeout: float = 120.0) -> tuple[np.ndarray, str]:
-    """(maps, source): the survey's maps on the stack's grid reduced by ``factor`` - (h, w, len(SURVEYS)) float32, NaN outside the survey's
+def fetch(wcs, shape, factor: int = FACTOR, timeout: float = 120.0, surveys=None) -> tuple[np.ndarray, str]:
+    """(maps, source): the survey's maps (``surveys``, default SURVEYS) on the stack's grid reduced by ``factor`` - (h, w, maps) float32, NaN outside the survey's
     coverage - and where they came from.  CDS hips2fits first; when it does not answer, the same HiPS read from the survey's own server and
     reprojected here (``fetch_direct``).  Raises when neither source answers."""
     try:
-        return fetch_hips2fits(wcs, shape, factor, timeout), "CDS hips2fits"
+        return fetch_hips2fits(wcs, shape, factor, timeout, surveys), "CDS hips2fits"
     except Exception as e:                                             # noqa: BLE001  CDS unreachable / timed out
         try:
             try:
-                return fetch_direct(wcs, shape, factor), "the survey's own HiPS server (simg.de)"
+                return fetch_direct(wcs, shape, factor, surveys), "the survey's own HiPS server (simg.de)"
             except OSError:                                            # a transient network / name-lookup failure: once more after a pause
                 import time
                 time.sleep(DIRECT_RETRY_PAUSE)
-                return fetch_direct(wcs, shape, factor), "the survey's own HiPS server (simg.de)"
+                return fetch_direct(wcs, shape, factor, surveys), "the survey's own HiPS server (simg.de)"
         except Exception as e2:                                        # noqa: BLE001
             raise RuntimeError(f"CDS hips2fits: {type(e).__name__}: {str(e)[:120]}; the survey's own HiPS server: {type(e2).__name__}: {str(e2)[:120]}") from e2
 
 
-def fetch_direct(wcs, shape, factor: int = FACTOR) -> np.ndarray:
+def fetch_direct(wcs, shape, factor: int = FACTOR, surveys=None) -> np.ndarray:
     """``fetch`` from the survey's own HiPS (HIPS_SERVICE): the tiles covering the field at the coarsest order whose pixels still resolve the
     reduced grid, as one tile-aligned cutout of the HPX image (``reproject.hips.hips_as_dask_array``; a cutout that splits a tile comes back
     as whole tiles, so the cut follows the tile grid), reprojected onto the reduced TAN grid bilinearly (hips2fits' own sampling), NaN outside
@@ -98,7 +99,7 @@ def fetch_direct(wcs, shape, factor: int = FACTOR) -> np.ndarray:
     xs, ys = np.r_[xx.ravel(), 0, w - 1, 0, w - 1], np.r_[yy.ravel(), 0, 0, h - 1, h - 1]
     sky = out_wcs.pixel_to_world(xs, ys)
     out = []
-    for name, _ in SURVEYS:
+    for name, _ in surveys or SURVEYS:
         arr, hw = hips_as_dask_array(HIPS_SERVICE[name], level=level)
         px, py = hw.world_to_pixel(sky)
         T = int(arr.chunksize[0])
@@ -111,7 +112,7 @@ def fetch_direct(wcs, shape, factor: int = FACTOR) -> np.ndarray:
     return np.stack(out, -1)
 
 
-def fetch_hips2fits(wcs, shape, factor: int = FACTOR, timeout: float = 120.0) -> np.ndarray:
+def fetch_hips2fits(wcs, shape, factor: int = FACTOR, timeout: float = 120.0, surveys=None) -> np.ndarray:
     """``fetch`` from CDS hips2fits."""
     from astropy.io import fits
     H, W = shape[:2]
@@ -120,7 +121,7 @@ def fetch_hips2fits(wcs, shape, factor: int = FACTOR, timeout: float = 120.0) ->
     d = {k: hdr[k] for k in hdr}
     d.update(NAXIS=2, NAXIS1=w, NAXIS2=h)
     out = []
-    for _, hips in SURVEYS:
+    for _, hips in surveys or SURVEYS:
         url = HIPS2FITS + "?" + urllib.parse.urlencode({"hips": hips, "wcs": json.dumps(d), "format": "fits"})
         req = urllib.request.Request(url, headers={"User-Agent": "AstroPhoto-Studio"})
         data = urllib.request.urlopen(req, timeout=timeout).read()

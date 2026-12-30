@@ -10,6 +10,10 @@ from astropy.io import fits
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
+# No test may start the installed rc-astro: even its local query (``rc-astro --json``) rewrites the licence file under $HOME for the computer it runs on.
+# With the container's home as HOME that took the licence away from the live app (2026-12-29).  Tests that need one put a stand-in here themselves.
+os.environ["RCASTRO_BIN"] = os.path.join(os.sep, "nonexistent", "rc-astro")
+
 
 def load(name: str) -> dict:
     with open(os.path.join(FIX, name), encoding="utf-8") as f:

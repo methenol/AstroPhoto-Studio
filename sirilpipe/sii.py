@@ -2,7 +2,7 @@
 
 A dual-band filter blocks the [SII] doublet (671.6 / 673.1 nm); a UV/IR cut filter records it in red, with Ha, OIII, H-beta and starlight.  With
 both stacks every place has six numbers (R, G, B through two filters), and what each feature adds to each number follows from the sensor's and the
-filters' curves (Siril's SPCC database, ``haleak.response``): Ha with its H-beta, SII, OIII, and starlight between white and blue (dust scatters blue
+filters' curves (Siril's SPCC database, ``haleak.response``): Ha with the other lines of hydrogen and helium, SII, OIII, and starlight between white and blue (dust scatters blue
 light: with white starlight only, M 42's SII came out negative).
 
 The scale between the two stacks (exposure, aperture, air) comes from the stars of both: SPCC leaves a star of the white reference's colour equal
@@ -11,11 +11,19 @@ light per pixel does: stacks made at another scale are brought together by the p
 
 The six numbers are read from ``stack.fits``, before the background removal: that knows nothing of SII and takes part of it for sky (IC 1848: the red of
 the broadband stack kept 0.35 of its SII).  The sky's own gradients are therefore still in, and SII is a small rest of large numbers, so the plane is
-SII = (SII / Ha of the field) x Ha + departures, a departure only where it stands above its noise.  The ratio comes from structure of middling size (no sky
-level, no gradient); a field whose ratio is not itself significant has no measured SII (``SiiError``).  The broad departures are most of what SII has to say
-(IC 1848: SII / Ha is 0.3 of the field's mean in the OIII cavity, 1.7 on the rims): the sky's gradient, a quadratic, is fitted together with the ratio and
-taken off, and they are kept where that gradient is known better than the SII (``_sky_gradient``).  Else only departures smaller than about an eighth of the
-frame are.
+SII = (SII / Ha of the field) x Ha + departures.  The ratio's significance comes from structure of middling size (no sky level, no gradient); a field whose
+ratio is not itself significant has no measured SII (``SiiError``).  The broad departures are most of what SII has to say (IC 1848: SII / Ha is 0.3 of the
+field's mean in the OIII cavity, 1.7 on the rims): the sky's gradient, a quadratic, is fitted together with SII per Ha and per OIII and taken off
+(``_sky_gradient``).  Every other departure counts for as much as it stands above the error, and the error is what the same scales hold where there is no Ha, hence
+no SII (``_weigh``): judged by the pixel noise alone, haloes and glow passed for SII in faint places and the stretch made purple patches of them, others with
+every broadband stack.  A stack whose glow outweighs the SII is refused.  Near bright stars nothing is measured (the haloes of the two filters differ:
+measured closer, the error grew from 0.22 to 0.62 of the SII); the holes are filled from around (``_bridge``).
+
+Two filters cannot say all of it.  SII is 2 % of the red light: a scale between the stacks wrong by 1 % leaves half as much Ha in it, a glow in either night is as
+broad as the nebula, and in a few hours of broadband the noise forces the departures to so little that rims and cavity come out alike (C 49: SII / Ha 0.73 - 1.39 of the mean where
+it is 0.60 - 1.99, a violet core and brown rims).  So, as the background removal does with Ha and OIII, the broad structure is taken from the calibrated sky survey
+(``skyref``: NSNS, its SII map): it says how much Ha and glow are in the plane (``_anchor``) and what the SII is above SURVEY_FROM; its amount and
+the finer detail are the two stacks'.  Without the survey (offline, field not covered, SII not found in the stacks) the measurement stands on its own as above.
 
 Both stacks must come from the same telescope: filters are combined here, not devices (``device``).
 """
@@ -28,25 +36,37 @@ import threading
 import cv2
 import numpy as np
 
-from . import finish, fitsio, haleak, photonorm
+from . import finish, fitsio, haleak, photonorm, skyref
 from .dataset import is_dualband
 
 SYNTHETIC = "synthetic"                       # the setting's value for "no measured SII"
 # features and their lines {nm: share of the flux}; the doublet ratio is the low-density limit (1.4 : 1, Osterbrock & Ferland 2006), OIII is 3 : 1 by its transition rates
-LINES = {"Ha": {656.28: 1.0}, "SII": {671.64: 0.58, 673.08: 0.42}, "OIII": {500.68: 0.75, 495.89: 0.25}, "Hb": {486.13: 1.0}}
+LINES = {"Ha": {656.28: 1.0}, "SII": {671.64: 0.58, 673.08: 0.42}, "OIII": {500.68: 0.75, 495.89: 0.25}}
 MIN_STARS = 20
 MIN_OVERLAP = 0.5                             # of the picture that the broadband stack must cover
 MAX_CHANNEL_SPREAD = 1.25                     # the three channels' scales must agree: they do not when a stack's colours are not calibrated
 GRID_PX = 16
-# H-beta that comes with Ha: case B recombination, 10^4 K (1 / 2.86, Osterbrock & Ferland 2006), behind the dust of a typical galactic HII region, 1.5 mag in V
-# (A(Hb) - A(Ha) = 0.346 A_V, Cardelli, Clayton & Mathis 1989).  The dust-free ratio put Ha into the SII
-HB_PER_HA = 10 ** (-0.4 * 0.346 * 1.5) / 2.86
+# What ionised hydrogen and helium shine besides Ha, {nm: (flux per Ha without dust, A(line) - A(Ha) in A(V))}: H-beta, H-gamma, H-delta, H-epsilon and He I 587.6 / 667.8 /
+# 447.1 / 706.5: case B recombination, 10^4 K (Osterbrock & Ferland 2006), helium singly ionised at 0.09 of the hydrogen, extinction of Cardelli, Clayton & Mathis 1989.
+# The broadband filter passes them all and the dual-band one only H-beta, as with SII: H-gamma alone put 0.05 x Ha into the SII, a third of what C 49 has, everywhere,
+# and its OIII core turned purple (2026-12-29).
+WITH_HA = {486.13: (0.350, 0.346), 434.05: (0.164, 0.529), 410.17: (0.0906, 0.614), 397.01: (0.0556, 0.656),
+           587.56: (0.0448, 0.110), 667.82: (0.0126, -0.018), 447.15: (0.0157, 0.481), 706.52: (0.0070, -0.078)}
+# The dust before it, magnitudes in V: it differs from place to place and the six channels do not tell it, so it is one value for all.  2.5 (E(B-V) = 0.8) gave the least error against the NSNS
+# maps over eleven pairs of stacks of C 49, IC 1848, IC 5070 and M 1; between 2 and 3 it hardly matters, with 1.5 the correction is too large for IC 1848
+DUST_AV = 2.5
 BLUE_K = 20000.0                              # the blue end of the starlight, K; the white end is SPCC's reference
 CELL_ARCSEC = 20.0                            # the six numbers are averaged over cells of this size
 STAR_SIGMA = 20.0                             # a star layer brighter than this x the pixel noise: the cell average leaves the pixel out ...
 HALO_SIGMA, HALO_FWHM = 400.0, 5.5            # ... and round the brightest ones a disc of this diameter, in star widths, growing with the
                                               # root of their brightness: the halo (optics, haze) falls as 1 / r^2 (King 1971), and differs between two filters
 SIGNIFICANT = 3.0
+SURVEY_FROM = 3                               # layers of detail (``_scales``) that the stacks give; what is broader (some 3 arcmin across) is the survey's.  Finer than this the survey's own
+                                              # noise and star residues would show, broader the glow of the nights does
+FADES_BELOW = 0.1                             # of the nebula's median Ha: fainter than this the SII goes over to follow Ha
+SURVEY_COVERAGE = 0.95                        # of the picture
+SURVEY_TIMEOUT = 60.0                         # s
+O_SMOOTH = 1.0                                # cells: the part of SII that goes with OIII, without its noise
 
 
 class SiiError(ValueError):
@@ -182,7 +202,7 @@ def star_scale(own: np.ndarray, other: np.ndarray, own_stars: np.ndarray, other_
 
 
 def design(args_other: list[str], args_own: list[str]) -> np.ndarray:
-    """(6, 5): what R, G, B of the broadband stack and R, G, B of the dual-band one record of Ha (with its H-beta), SII, OIII, white and blue
+    """(6, 5): what R, G, B of the broadband stack and R, G, B of the dual-band one record of Ha (with the hydrogen and helium lines that come with it), SII, OIII, white and blue
     starlight, on the stars' scale; the lines in units of the red response of the broadband stack to Ha."""
     both = lambda f, x: np.concatenate([f(args_other, x), f(args_own, x)])                       # noqa: E731
     line = {k: both(haleak.response, v) for k, v in LINES.items()}
@@ -192,7 +212,8 @@ def design(args_other: list[str], args_own: list[str]) -> np.ndarray:
     if line["SII"][0] / unit < 0.5:
         raise SiiError("the chosen stack's filter does not pass SII")
     blue = both(haleak.continuum, BLUE_K)
-    return np.stack([(line["Ha"] + HB_PER_HA * line["Hb"]) / unit, line["SII"] / unit, line["OIII"] / unit, np.ones(6), blue / blue[1]], 1)
+    ha = line["Ha"] + both(haleak.response, {nm: v * 10 ** (-0.4 * a * DUST_AV) for nm, (v, a) in WITH_HA.items()})
+    return np.stack([ha / unit, line["SII"] / unit, line["OIII"] / unit, np.ones(6), blue / blue[1]], 1)
 
 
 def _near(a: np.ndarray, sigma: float) -> np.ndarray:
@@ -213,29 +234,81 @@ def _scales(a: np.ndarray, n: int) -> list[np.ndarray]:
     return out + [c]
 
 
-def _sky_gradient(s: np.ndarray, r: np.ndarray, use: np.ndarray, part: np.ndarray) -> tuple[float, np.ndarray, float]:
-    """(SII / Ha, the sky's gradient in ``s``, its error over the SII): s = ratio x r + a quadratic over the frame, clipped at 3 sigma so that a region
-    whose SII departs does not bend it.  The error is the jackknife over ``part`` (median over the field), in units of the SII that the ratio gives the
-    field's range of Ha: above 1 the gradient cannot be told from broad SII."""
+def _sky_gradient(s: np.ndarray, r: np.ndarray, o: np.ndarray | None, use: np.ndarray, part: np.ndarray) -> tuple[float, float, np.ndarray, float, float]:
+    """(SII per Ha, SII per OIII, the sky's gradient in ``s``, its error over the SII, SII per Ha with no OIII in the fit): s = a x r + b x o + a quadratic over the frame, clipped at 3 sigma so
+    that a region whose SII departs does not bend it.  b is never above 0: where oxygen is doubly ionised sulphur is too, so SII gives way to OIII, and a fit
+    that says otherwise has taken a glow of the two filters for it.  The error is the jackknife over ``part`` (median over the field), in units of the
+    SII that the ratio gives the field's range of Ha: above 1 the gradient cannot be told from broad SII."""
     h, w = s.shape
     y, x = np.mgrid[:h, :w] / (0.5 * max(h, w))
     x, y = x - x.mean(), y - y.mean()
     sky = np.stack([np.ones_like(x), x, y, x * x, x * y, y * y], -1)
 
-    def solve(q):
-        A, b = np.concatenate([r[q][:, None], sky[q]], 1), s[q]
-        keep = np.ones(len(b), bool)
+    def solve(q, lines):
+        A, b = np.concatenate([np.stack([v[q] for v in lines], 1), sky[q]], 1), s[q]
+        size = np.maximum(np.abs(A).max(0), 1e-30)
+        A, keep = A / size, np.ones(len(b), bool)
         for _ in range(8):
             p = np.linalg.lstsq(A[keep], b[keep], rcond=None)[0]
             d = b - A @ p
             keep = np.abs(d) < 3.0 * 1.4826 * np.median(np.abs(d[keep] - np.median(d[keep]))) + 1e-30
-        return p
+        return p / size
+    lines, p = [r], solve(use, [r])
+    alone = float(p[0])
+    if o is not None:
+        q = solve(use, [r, o])
+        if q[1] <= 0:
+            lines, p = [r, o], q
+    n = len(lines)
+    fits = np.array([sky @ solve(use & (part != i), lines)[n:] for i in range(36) if (use & (part == i)).sum() > 20])
+    span = alone * float(np.subtract(*np.percentile(r[use], [99, 10])))
+    error = float("inf") if len(fits) < 4 or span <= 0 else float(np.median(np.sqrt((len(fits) - 1) * fits.var(0))[use])) / span
+    return float(p[0]), float(p[1]) if n == 2 else 0.0, sky @ p[n:], error, alone
+
+
+def _anchor(s: np.ndarray, r: np.ndarray, survey: np.ndarray, use: np.ndarray, part: np.ndarray) -> tuple[float, float, float, np.ndarray]:
+    """(units of ``s`` per unit of the survey's SII, its error, the Ha left in ``s`` per unit of ``r``, the sky's gradient): s = a x survey + b x r + a quadratic, clipped
+    at 3 sigma of the noise and half of the SII expected; the error is the jackknife over ``part``."""
+    h, w = s.shape
+    y, x = np.mgrid[:h, :w] / (0.5 * max(h, w))
+    x, y = x - x.mean(), y - y.mean()
+    A = np.stack([survey, r, np.ones_like(x), x, y, x * x, x * y, y * y], -1)
+    size = np.maximum(np.abs(A[use]).max(0), 1e-30)
+    level = float(np.median(survey[use])) / size[0]
+
+    def solve(q):
+        a, b = A[q] / size, s[q]
+        keep = np.ones(len(b), bool)
+        for _ in range(8):
+            p = np.linalg.lstsq(a[keep], b[keep], rcond=None)[0]
+            d = b - a @ p
+            # (a place full of SII is no outlier for being half of it off: clipped at the noise alone, a compact bright front was thrown out, and the SII with it)
+            keep = np.abs(d) < 3.0 * 1.4826 * np.median(np.abs(d[keep])) + 0.5 * np.abs(p[0] * (a[:, 0] - level)) + 1e-30
+        return p / size
     p = solve(use)
-    fits = np.array([sky @ solve(use & (part != i))[1:] for i in range(36) if (use & (part == i)).sum() > 20])
-    span = p[0] * float(np.subtract(*np.percentile(r[use], [99, 10])))
-    if len(fits) < 4 or span <= 0:
-        return float(p[0]), sky @ p[1:], float("inf")
-    return float(p[0]), sky @ p[1:], float(np.median(np.sqrt((len(fits) - 1) * fits.var(0))[use])) / span
+    parts = [solve(use & (part != i))[0] for i in range(36) if (use & (part == i)).sum() > 20]
+    error = float(np.sqrt((len(parts) - 1) * np.var(parts))) if len(parts) > 3 else float("inf")
+    return float(p[0]), error, float(p[1]), A[..., 2:] @ p[2:]
+
+
+def _weigh(a: np.ndarray, ha: np.ndarray, use: np.ndarray, n: int) -> tuple[list[np.ndarray], list[float]]:
+    """``a`` (cells) as its ``n`` layers of detail and the smooth rest, each weighted by what it is worth: signal^2 / (signal^2 + error^2), and those weights
+    on the bright cells.  Where there is no Ha there is no SII either, so what a layer holds on the faintest cells is its error, everything counted (noise,
+    haloes, glow of either night); the rest of its power on the bright cells is signal, which goes with Ha.  The error is the same all over
+    the frame and the signal is not: faint places, where the stretch makes a strong colour of a small error, keep least of it."""
+    ha = np.maximum(cv2.GaussianBlur(ha, (0, 0), 1.0), 0.0)
+    faint, bright = use & (ha <= np.percentile(ha[use], 30)), use & (ha >= np.percentile(ha[use], 60))
+    layers = _scales(a, n)
+    # a bright place has more photon noise than the sky: by how much shows the finest layer, single cells, which no nebula fills
+    more = max(1.0, float((layers[0][bright] ** 2).mean()) / max(float((layers[0][faint] ** 2).mean()), 1e-30))
+    out, weights = [], []
+    for layer in layers:
+        error = more * float((layer[faint] ** 2).mean())
+        signal = max(0.0, float((layer[bright] ** 2).mean()) - error) / max(float((ha[bright] ** 2).mean()), 1e-30) * ha ** 2
+        w = signal / np.maximum(signal + error, 1e-30)
+        out.append(w * layer)
+        weights.append(float(w[bright].mean()))
+    return out, weights
 
 
 def _bridge(a: np.ndarray, good: np.ndarray, guide: np.ndarray | None) -> np.ndarray:
@@ -263,9 +336,10 @@ def _bridge(a: np.ndarray, good: np.ndarray, guide: np.ndarray | None) -> np.nda
     return np.where(good, a, model + out)
 
 
-def combine(sii: np.ndarray, ha: np.ndarray, good: np.ndarray, guide: np.ndarray | None = None) -> tuple[float, float, np.ndarray, float, dict]:
+def combine(sii: np.ndarray, ha: np.ndarray, good: np.ndarray, guide: np.ndarray | None = None, survey: np.ndarray | None = None) -> tuple[float, float, np.ndarray, float, dict]:
     """(k, the error of the field's SII / Ha, the departures: SII = k x Ha + departures, the share of the field that departs, {"broad": the broad
-    departures are in, "sky_error": see ``_sky_gradient``, "ratio": the field's SII / Ha, which the error belongs to and k is unless "broad"}): cells, ``good`` = measured, ``guide``: see ``_bridge``.  The error is a jackknife over
+    departures are in, "sky_error": see ``_sky_gradient``, "ratio": the field's SII / Ha, which the error belongs to and k is unless "broad", "glow": the broad SII
+    is below zero, "survey": how the plane was anchored, None = it was not}): cells, ``good`` = measured, ``guide``: see ``_bridge``, ``survey``: the sky survey's SII.  The error is a jackknife over
     6 x 6 parts of the field, so it holds what noise alone does not explain."""
     h, w = sii.shape
     fill = lambda a: np.where(good, a, np.nan_to_num(_near(np.where(good, a, np.nan), 3.0), nan=float(np.median(a[good]))))      # noqa: E731
@@ -274,6 +348,15 @@ def combine(sii: np.ndarray, ha: np.ndarray, good: np.ndarray, guide: np.ndarray
     e = min(6, min(h, w) // 8)
     use[:e] = use[h - e:] = use[:, :e] = use[:, w - e:] = False
     n = max(3, int(np.log2(max(h, w) / 8)) - 1)
+    part = (np.arange(h) * 6 // h)[:, None] * 6 + np.arange(w) * 6 // w
+    own = r if guide is None else guide[0]                            # (the starless picture's Ha: no star in it)
+    own = own - np.percentile(own[use], 10)
+    anchor = None
+    if survey is not None:
+        amount, amount_error, left, glow_of_night = _anchor(s, own, survey, use, part)
+        if amount > SIGNIFICANT * amount_error:                       # (the stacks do hold the SII the survey shows)
+            s = s - left * own - glow_of_night
+            anchor = {"sigma": round(amount / max(amount_error, 1e-30), 1), "ha_left": left}
     ds, dh = (sum(_scales(a, n)[min(2, n - 1):n]) for a in (s, r))
 
     def slope(q):
@@ -284,24 +367,32 @@ def combine(sii: np.ndarray, ha: np.ndarray, good: np.ndarray, guide: np.ndarray
             q = q & (d < 3.0 * 1.4826 * np.median(d[use]))
         return k
     ratio = slope(use)
-    part = (np.arange(h) * 6 // h)[:, None] * 6 + np.arange(w) * 6 // w
     ks = [slope(use & (part != i)) for i in range(36) if (use & (part == i)).sum() > 20]
     error = float(np.sqrt((len(ks) - 1) * np.var(ks))) if len(ks) > 3 else float("inf")
-    slope_, gradient, sky_error = _sky_gradient(s, r, use, part)
-    broad = bool(sky_error < 1.0)
-    rest = _bridge(s - gradient - slope_ * r if broad else s - ratio * r, good, guide)
-    layers = _scales(rest, n)
-    unit = [float(np.std(a)) for a in _scales(np.random.default_rng(0).normal(size=s.shape), n)]
-    noise = 1.4826 * float(np.median(np.abs(layers[0][use]))) / unit[0]
-    out, departs = np.zeros_like(s), 0.0
-    for j in range(n):
-        power = cv2.GaussianBlur(layers[j] ** 2, (0, 0), 1.5 * 2 ** j)
-        gain = np.clip(1.0 - SIGNIFICANT * (noise * unit[j]) ** 2 / np.maximum(power, 1e-30), 0.0, 1.0)
-        out += gain * layers[j]
-        departs = max(departs, float(gain[use].mean()))
-    if broad:                                                         # the smooth rest too
-        out += layers[n]
-    return (slope_ if broad else ratio), error, out, departs, {"broad": broad, "sky_error": round(float(sky_error), 2) if np.isfinite(sky_error) else None, "ratio": ratio}
+    o = None if guide is None else np.clip(guide[1], guide[1][good].min(), guide[1][good].max())         # (as in ``_bridge``: no further than it was measured)
+    o = None if o is None else o - np.median(o[use])
+    if anchor:
+        # the survey tells how SII goes with Ha and OIII, free of this data's noise; the stacks' own detail is what they show beyond that
+        known = amount * survey
+        per_ha, per_o, _, sky_error, alone = _sky_gradient(known, own, o, use, part)
+        if alone > 0:
+            lines = cv2.GaussianBlur((per_ha - alone) * own + per_o * o, (0, 0), O_SMOOTH) if per_o else np.zeros_like(s)
+            layers, weights = _weigh(_bridge(s - alone * own - lines, good, guide), own, use, n)
+            out = sum(layers[:SURVEY_FROM]) + sum(_scales(known - alone * own - lines, n)[SURVEY_FROM:]) + lines
+            # no Ha, no SII: what the survey's sky holds beyond this picture's (its background is another one) would tint the empty sky, 5 % of the nebula on C 49
+            shown = cv2.GaussianBlur(own - np.median(own[use & (own <= np.percentile(own[use], 25))]), (0, 0), 2.0)
+            out = out * np.clip(shown / max(FADES_BELOW * float(np.median(own[use & (own >= np.percentile(own[use], 65))])), 1e-30), 0.0, 1.0)
+            return alone, error, out, max(weights[:SURVEY_FROM]), {"broad": True, "sky_error": round(float(sky_error), 2) if np.isfinite(sky_error) else None, "ratio": ratio, "glow": False, "survey": anchor}
+    per_ha, per_o, gradient, sky_error, alone = _sky_gradient(s, own, o, use, part)
+    # a glow of either night is as broad as the nebula and can outweigh its SII: the fit then has the nebula take SII away, which no nebula does, while the
+    # details, which no glow reaches, still show it (IC 1848, one night of broadband: -0.020 x Ha against 0.027 +- 0.005; six nights: 0.024 against 0.027)
+    glow, broad = bool(alone <= 0.0), bool(sky_error < 1.0)
+    # what the cells do not resolve follows Ha with the field's own ratio: with the steeper one that goes with the OIII term, whose detail is no finer than a cell,
+    # every knot of Ha got too much SII (C 49: purple speckles)
+    k, lines = (alone, cv2.GaussianBlur((per_ha - alone) * own + per_o * o, (0, 0), O_SMOOTH) if per_o else 0.0) if broad else (ratio, 0.0)
+    layers, weights = _weigh(_bridge(s - (k * own + lines + gradient if broad else k * r), good, guide), own, use, n)
+    out = sum(layers if broad else layers[:n])                        # (the smooth rest only where the sky's gradient is known)
+    return k, error, out + lines, max(weights if broad else weights[:n]), {"broad": broad, "sky_error": round(float(sky_error), 2) if np.isfinite(sky_error) else None, "ratio": ratio, "glow": glow, "survey": None}
 
 
 def _raw(session: str, linear: np.ndarray, starless: np.ndarray, w_linear, fwhm: float) -> tuple[np.ndarray, np.ndarray]:
@@ -338,6 +429,34 @@ def _raw(session: str, linear: np.ndarray, starless: np.ndarray, w_linear, fwhm:
         lit |= away < 0.5 * HALO_FWHM * fwhm * np.sqrt(level / HALO_SIGMA)
         level *= 2.0
     return raw, lit
+
+
+def survey_sii(session: str, wcs, shape: tuple[int, int], n: int) -> tuple[np.ndarray, str]:
+    """(the sky survey's SII on the cells of ``n`` pixels, where it came from), without the aureoles of bright stars; kept beside the stack like ``skyref.npz``.
+    Raises when neither of its servers answers or it covers less than SURVEY_COVERAGE of the picture."""
+    path = os.path.join(session, "skyref_sii.npz")
+    key = json.dumps([wcs.to_header_string()[:4000], list(shape), skyref.SII, n, skyref.FETCH_VERSION])
+    a, source = None, ""
+    try:
+        with np.load(path) as z:
+            if str(z["key"]) == key:
+                a, source = z["sii"], str(z["source"])
+    except (OSError, KeyError, ValueError):
+        pass
+    if a is None:
+        a, source = skyref.fetch(wcs, shape, n, SURVEY_TIMEOUT, skyref.SII)
+        try:
+            tmp = path + ".part.npz"
+            np.savez_compressed(tmp, key=key, sii=a, source=source)
+            os.replace(tmp, path)
+        except OSError:                                               # (a folder that cannot be written: fetched again next time)
+            pass
+    h, w = shape[0] // n, shape[1] // n
+    if np.isfinite(a[:h, :w]).mean() < SURVEY_COVERAGE:
+        raise SiiError(f"{skyref.NAME} covers {100 * float(np.isfinite(a[:h, :w]).mean()):.0f} % of the picture")
+    a, _ = skyref.remove_star_halos(a, skyref.bright_stars(wcs, shape, n))
+    a = np.where(np.isfinite(a), a, np.nanmedian(a)).astype(np.float32)[:h, :w, 0]
+    return cv2.medianBlur(a, 3).astype(np.float64), source            # (what its star removal left behind)
 
 
 def measure(session: str, name: str) -> dict:
@@ -414,10 +533,19 @@ def measure(session: str, name: str) -> dict:
     if np.abs(row @ M - np.eye(5)[1]).max() > 0.01:
         raise SiiError("the curves of the two filters do not tell SII from the other light: both pass it alike")
     known = np.stack([total(own[0]), total(own[1]) + total(own[2])]) / (n * n)     # the starless picture has no holes
-    k, error, departs, share, sky_fit = combine(np.tensordot(row, np.nan_to_num(cells), 1), np.nan_to_num(cells[3]), good, known)
-    field = sky_fit.pop("ratio")
-    if not field > SIGNIFICANT * error:
+    try:
+        reference, source = survey_sii(session, w0, shape, n)
+        why = f"the stacks do not show the SII of {skyref.NAME}"
+    except Exception as e:                                            # noqa: BLE001  no network, not covered: the two stacks alone
+        reference, source, why = None, "", str(e)[:200]
+    k, error, departs, share, sky_fit = combine(np.tensordot(row, np.nan_to_num(cells), 1), np.nan_to_num(cells[3]), good, known, reference)
+    field, anchor = sky_fit.pop("ratio"), sky_fit.pop("survey")
+    if anchor:
+        anchor = {"name": skyref.NAME, "source": source, "sigma": anchor["sigma"], "ha_left": round(anchor["ha_left"] * float(M[3, 0]), 3), "credit": skyref.CREDIT}
+    if not anchor and not field > SIGNIFICANT * error:
         raise SiiError(f"no SII above its error in these two stacks (SII / Ha = {field * M[3, 0]:.2f} +- {error * M[3, 0]:.2f}): it takes deeper data, or nights without haze")
+    if sky_fit.pop("glow"):
+        raise SiiError("a glow in one of the two stacks (haze, moonlight, dew) hides the SII: over the whole nebula it is not what its details show.  Choose a stack with more nights")
     departs[total(covered) <= 0.99 * n * n] = 0.0
     x, y = ((np.arange(m, dtype=np.float32) + 0.5) / n - 0.5 for m in (shape[1], shape[0]))
     up = cv2.remap(departs.astype(np.float32), *np.meshgrid(x, y), cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
@@ -429,7 +557,7 @@ def measure(session: str, name: str) -> dict:
     s2 -= np.float32(np.median(s2[sky]))                              # (the broad departures have a level of their own)
     s2[~covered] = 0.0
     info = {"stack": name, "filter": m1.get("filter"), "n_frames": m1.get("n_frames"), "covered": round(float(covered.mean()), 4), "star_scale": star,
-            "sii_per_ha": round(field * float(M[3, 0]), 3), "sii_per_ha_error": round(error * float(M[3, 0]), 3), "departs": round(share, 3), **sky_fit, "cell_px": n,
+            "sii_per_ha": round(field * float(M[3, 0]), 3), "sii_per_ha_error": round(error * float(M[3, 0]), 3), "departs": round(share, 3), **sky_fit, "survey": anchor or f"not used: {why}", "cell_px": n,
             "pixel_arcsec": [round(px0, 3), round(px1, 3)], "sb_scale": round(scale, 4),
             "weights": {k_: [round(float(v), 3) for v in row[i:i + 3]] for k_, i in (("broadband RGB", 0), ("dual-band RGB", 3))}}
     return {"sii": s2.astype(np.float32), "ha": ha, "covered": covered, "ha_in_red": float(M[3, 0]), "info": info}

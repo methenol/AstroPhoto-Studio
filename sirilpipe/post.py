@@ -165,12 +165,12 @@ PARAM_SPEC: list[dict] = [
     _S("Colour", "hubble_formula", "Hubble palette formulas (auto: the lines normalised to Ha, SII = Ha^1.4; the others derive the lines with the script's own presets, normalised to Ha the same way): classic OIII = (G+B)/2, SII = (Ha+OIII)/2; "
               "improved OIII = (G+B-0.3R)/2, SII = 0.3R; advanced; nonlinear_s2 SII = 0.3 R^1.4", ["auto", "classic", "improved", "advanced", "nonlinear_s2"]),
     # its choices are the dataset's own (GET /api/sii_stacks fills them in); only palettes with SII read it
-    {**_S("Colour", "sii_stack", "SII source of the Hubble-like palettes (synthetic: derived from Ha; or a UV/IR-cut stack of the same field from the same telescope: SII measured from the two filters where it stands above the noise, in proportion to Ha elsewhere. "
+    {**_S("Colour", "sii_stack", "SII source of the Hubble-like palettes (synthetic: derived from Ha; or a UV/IR-cut stack of the same field from the same telescope: SII measured from the two filters; its broad structure is set by the NSNS sky survey, as for the background, its detail by your stacks. "
           "Needs hours of data in both, without dew or haze; says so when there is no SII to measure)", [sii_mod.SYNTHETIC]), "choices": "sii_stacks"},
     _R("Colour", "oiii_boost", "OIII boost of the narrowband normalisation (foraxx, nbn and the Hubble-like palettes): higher = more teal / blue", 0.5, 3, 0.05),
     _R("Colour", "synthetic_luminance", "Ha as luminance (dual-band): share of the lightness taken from the Ha plane (Siril rgbcomp -lum)", 0, 1, 0.05),
     _B("Colour", "oiii_unmix", "Remove the Ha leak from OIII (palette auto: Improved OIII = (G + B - 0.3 R) / 2 instead of Classic)"),
-    _R("Colour", "saturation", "Colour strength (Siril ght -sat under the subject mask). HyperMetric Stretch: relative to the data, 1 = as colourful as the subject's own linear light; the other stretches: the picture's mean saturation x this, 1 = untouched. Below 1 = less colour, 0 = grey", 0, 4, 0.05),
+    _R("Colour", "saturation", "Colour strength (Siril ght -sat under the subject mask). HyperMetric Stretch: relative to the data, 1 = as colourful as the subject's own linear light; SHO-like palettes, foraxx and NBN: relative to the palette, 1 = its own colours, 1.5 - 2 = vivid; the other stretches: the picture's mean saturation x this, 1 = untouched. Below 1 = less colour, 0 = grey", 0, 4, 0.05),
     _R("Colour", "chroma_denoise", "Colour noise reduction (NoiseXTerminator --dc, 0.9-1.0; Cosmic Clarity's colour strength)", 0, 1, 0.05),
     _R("Colour", "scnr", "SCNR (Siril rmgreen; broadband, and the dual-band palettes with Ha in green: sho, ohs)", 0, 1, 0.05),
     _B("Stars", "star_separation", "Process stars separately"),
@@ -3056,7 +3056,7 @@ def export(session_dir: str, stack_meta: dict, params: dict, export_opts: dict |
             sl_gate = info.get("starless_delivered", info.get("starless"))           # in the picture's own levels (pro.Finisher.delivered_starless)
             gate_report = gates.compute(img, starless=sl_gate if layers.stars is not None and p["star_reduction"] < 1.0 else None,
                                         linear_star_count=lin_n, star_level=level, linear_stars=layers.stars, linear_noise=sm.get("sky_noise"),
-                                        linear_base=layers.base)
+                                        linear_base=layers.base, remapped=dual and info["palette"] in pro.REMAPPED_PALETTES)
             print(gates.format_gates(gate_report), flush=True)
             fitsio.write_rgb(_p(work, "finish.fits"), img, layers.header)
         except Exception as e:                                           # noqa: BLE001  the gates never stop an export

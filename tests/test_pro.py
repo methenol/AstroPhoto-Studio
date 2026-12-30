@@ -799,6 +799,25 @@ def test_saturation_after_hms_is_relative_to_the_data(tmp_path, monkeypatch):
     assert len(seen) == 1 and abs(fin.records[-1]["params"]["factor"] - 2.0) < 0.05
 
 
+def test_a_remapped_palette_keeps_its_own_colours(tmp_path, monkeypatch):
+    """C 49 SHO 2026-12-29: the target was the dual-band data's red (0.62), the step ran into its ceiling (x 4) and an OIII core of a soft blue came out violet."""
+    seen = []
+    monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **k: seen.append(lines) or arr)
+    img = np.clip(_colour_field(ratio=(0.6, 0.8, 1.0), peak=0.5) + 0.09, 0, 1)              # over the sky: (1 - 0.6) / (1 + 0.6)
+    shown = pro.Finisher._subject_saturation(img, finish.luminance(img))
+    factor = {}
+    for pal in ("sho", "hoo"):
+        fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "saturation": 1.0, "palette": pal}, True, external=False, keep_pictures=False)
+        fin.info["own_saturation"] = 0.62
+        fin.saturation(img)
+        factor[pal] = fin.records[-1]["params"]["factor"]
+    assert factor["sho"] == pytest.approx(0.25 / shown, rel=0.05) and factor["sho"] < 1.6
+    assert factor["hoo"] == pytest.approx(0.62 / shown, rel=0.05)                       # Ha red, OIII cyan: the data's own colours still
+    lin = _colour_field()
+    grey = np.repeat(finish.luminance(img)[None], 3, 0)
+    assert "subject_colour" in gates.compute(grey, linear_base=lin)["failed"] and "subject_colour" not in gates.compute(grey, linear_base=lin, remapped=True)["failed"]
+
+
 def test_the_colour_preserving_star_stretch_clips_no_channel(tmp_path, monkeypatch):
     monkeypatch.setattr(pro.Finisher, "siril", lambda self, tag, arr, lines, stage, **k: np.zeros_like(arr))
     fin = pro.Finisher(str(tmp_path), {}, {**post.DEFAULTS, "star_color_preservation": 1.0}, False, external=False, keep_pictures=False)
