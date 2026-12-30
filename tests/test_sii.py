@@ -347,6 +347,74 @@ def test_the_measured_sii_has_no_edges_of_its_own(pair, tmp_path):
     assert np.allclose(got, s, atol=1e-6)
 
 
+class _Session:
+    """A broadband session whose stages only leave their files."""
+
+    def __init__(self, d, subs, filt="IRCUT"):
+        from types import SimpleNamespace
+        self.dir, self.subs, self.filt, self.ran, self.sp = str(d), subs, filt, [], None
+        d.mkdir()
+        self.fs = None
+        self._ns = SimpleNamespace
+
+    def _p(self, *n):
+        import os
+        return os.path.join(self.dir, *n)
+
+    @property
+    def meta(self):
+        return sii._json(self._p("stack_meta.json"))
+
+    def _write(self, name, v):
+        with open(self._p(name), "w") as f:
+            json.dump(v, f)
+
+    def _load_rows(self):
+        try:
+            return json.load(open(self._p("frames.json")))
+        except OSError:
+            return None
+
+    def scan(self, progress=None):
+        self.fs = self._ns(frames=[self._ns(path=p) for p in self.subs], exposure_groups=[], is_dualband=self.filt == "LP", filter=self.filt)
+
+    def run_analysis(self, sensitivity, progress, sp):
+        self._write("frames.json", [{"path": p} for p in self.subs])
+
+    def run_stack(self, sp, progress):
+        self.ran.append("stack")
+        self.sp = sp
+        self._write("stack.fits", 1)
+        self._write("stack_meta.json", {"n_total": len(self.subs)})
+
+    def plate_solve(self, progress):
+        pass
+
+    def run_denoise(self, sp, progress, params):
+        self.ran.append("restore")
+        self._write("linear.fits", 1)
+        self._write("restore_meta.json", {"spcc": {"args": ["x"]}})
+        self._write("stack_meta.json", {k: v for k, v in self.meta.items() if k != "roi"})
+
+    def train_star_remover(self, params, sp, progress):
+        self.ran.append("stars")
+        self._write("starless.fits", 1)
+
+
+def test_the_broadband_stack_is_made_once_and_again_when_it_is_old(tmp_path):
+    s = _Session(tmp_path / "b", ["a", "b"])
+    sp = {"roi_crop_arcmin": 30, "sii_folders": ["b"], "star_remover": False, "autofinish": True, "scale": 1.0}
+    assert sii.prepare(s, sp) == {"name": "b", "stages": ["stack", "restore", "stars"]} and s.ran == ["stack", "restore", "stars"]
+    assert s.sp == {"scale": 1.0, "star_remover": True, "autofinish": False, "hypertune": False}      # whole, not finished
+    assert sii.prepare(s, sp)["stages"] == []
+    s.subs = ["a", "b", "c"]                                           # another night
+    assert sii.prepare(s, sp)["stages"][0] == "stack" and sii.prepare(s, sp)["stages"] == []
+    s._write("stack_meta.json", {**s.meta, "roi": {"percent": 40}})     # cropped in the web UI
+    assert sii.prepare(s, sp)["stages"] == ["restore", "stars"]
+    with pytest.raises(sii.SiiError, match="dual-band"):
+        sii.prepare(_Session(tmp_path / "lp", ["a"], "LP"), sp)
+
+
 def test_the_page_is_offered_the_stacks_that_fit(pair, monkeypatch):
     from types import SimpleNamespace
 

@@ -243,6 +243,8 @@ RC-Astro's published guidance; the sources are cited next to each constant in `s
    background's reference, cached as `skyref_sii.npz`), as the background removal does for Ha and OIII; the amount of SII and the finer detail are the stacks'; where Ha falls under a tenth of the nebula's the SII fades to follow it (no Ha, no SII: the two backgrounds are not the same).  Against the survey C 49 goes from 0.23 to 0.06; independent of it, five IRCUT stacks of
    IC 1848 - one of them refused before - now differ by 0.004-0.06 of the SII (0.02-0.35 before).  `params.survey` of the "SII (measured)" step holds the significance with which the stacks show the survey's SII and the Ha taken out;
    or why it was not used (offline, outside declination -16 to +76, less than 3 sigma), and then the measurement stands on its own as above.
+   An API job with `sii_paths` (`stack_params.sii_folders`) makes the broadband stack itself (`sii.prepare`: stack, restoration and star removal, only what is missing or older than the subs) and measures
+   the SII before the finishing: without SII the job fails with the reason.
    Checked against the NSNS [SII] map (2026-12-27; correlation overall / beyond what Ha explains, Ha^1.4 in brackets): M 42 0.95 / 0.43 (0.92 / 0.07), C 49 0.90 / 0.42 (0.86 / -0.19), M 1 0.90 / 0.69 (0.83 / 0.32), IC 1848
    0.86 / 0.41 (0.84 / 0.09, the night without haze), IC 5070 0.62 / 0.32 (0.58 / -0.04); no gain on Sh2-177; refused on seven shallow, faint or hazy pairs.  Haze matters more than hours: two dewy LP nights
    on IC 1848 put a glow as strong as the Ha into the stack.  Time: about 2 h of UV/IR-cut per hour of dual-band is within 5 % of the lowest SII noise.

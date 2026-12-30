@@ -1200,6 +1200,72 @@ def test_mosaic_refusals(env):
     assert env.client.post("/api/v1/mosaics", json=gone).status_code == 404
 
 
+def _night(env, name, filt):
+    from astropy.io import fits
+    d = os.path.join(env.images, "M 42", name)
+    os.makedirs(d)
+    for i in range(3):
+        h = fits.Header()
+        h["OBJECT"], h["FILTER"], h["EXPTIME"], h["TELESCOP"], h["DATE-OBS"], h["BAYERPAT"] = "M 42", filt, 60.0, "DWARF 3", f"2026-10-13T22:0{i}:00", "RGGB"
+        fits.PrimaryHDU(np.zeros((8, 8), np.float32), header=h).writeto(os.path.join(d, f"sub_{i:04d}.fits"))
+
+
+def _fake_sii(monkeypatch, refuse=None):
+    from sirilpipe import sii
+    seen = {}
+
+    def prepare(s, sp, params=None, progress=None):
+        seen.update(folders=s.folders, sp=sp)
+        progress(1, 1, "Broadband for SII: Stacking")
+        return {"name": os.path.basename(s.dir), "stages": ["stack"]}
+
+    def measure(session, name):
+        seen["measured"] = name
+        if refuse:
+            raise sii.SiiError(refuse)
+        return {}
+    monkeypatch.setattr(sii, "prepare", prepare)
+    monkeypatch.setattr(sii, "measure", measure)
+    return seen
+
+
+def test_sii_paths_stack_the_broadband_and_choose_it(env, monkeypatch):
+    seen = _fake_sii(monkeypatch)
+    _night(env, "duo", "Duo-Band")
+    assert "sii_paths" in env.client.get("/api/v1/health").json()["features"]
+    j = submit(env, path="M 42/duo", sii_paths=["M 42/night1", "M 42/night2"], params={"saturation": 1.2}, profile="n2n-network", roi_crop_percent=40)
+    assert "SII from broadband" in j["kind_label"]
+    done = wait_state(env.client, j["id"])
+    assert done["state"] == "done", done.get("traceback")
+    assert [os.path.basename(f) for f in seen["folders"]] == ["night1", "night2"]
+    main = next(s for s in FakeSession.instances if s.folders[0].endswith("duo"))
+    assert "stars" in main.calls
+    p = next(c for c in main.calls if c[0] == "export")[1]
+    assert p["palette"] == "sho" and p["sii_stack"] == seen["measured"] == done["sii_stack"]["name"] and p["saturation"] == 1.2
+    # run again: the same broadband
+    again = env.client.post(f"/api/jobs/{j['id']}/rerun").json()
+    assert wait_state(env.client, again["id"])["sii_stack"] == done["sii_stack"]
+
+
+def test_a_job_without_sii_to_measure_fails_with_the_reason(env, monkeypatch):
+    _fake_sii(monkeypatch, refuse="a glow outweighs it")
+    _night(env, "duo", "Duo-Band")
+    done = wait_state(env.client, submit(env, path="M 42/duo", sii_paths=["M 42/night1"])["id"])
+    assert done["state"] == "error" and "a glow outweighs it" in done["message"] and not done["outputs"]
+
+
+def test_sii_paths_refusals(env):
+    _night(env, "duo", "Duo-Band")
+    _night(env, "duo2", "Duo-Band")
+    post = lambda **b: env.client.post("/api/v1/jobs", json=b).status_code        # noqa: E731
+    assert post(path="M 42/duo", sii_paths=["M 42/duo2"]) == 422
+    assert post(path="M 42/night1", sii_paths=["M 42/night2"]) == 422
+    assert post(path="M 42/duo", sii_paths=["M 42/none"]) == 404
+    assert post(path="M 42/duo", sii_paths=["M 42/duo"]) == 400
+    assert post(path="M 42/duo", sii_paths=["M 42/night1"], params={"palette": "hoo"}) == 400
+    assert post(path="M 42/duo", sii_paths=["M 42/night1"], kind="stack") == 400
+
+
 def test_datasets_cache_without_gain_is_read_again(env, monkeypatch):
     """A library cache written before ``gain`` was part of the summary is read again once (the session tree groups by
     gain), then served from the cache."""

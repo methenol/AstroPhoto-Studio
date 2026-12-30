@@ -161,6 +161,43 @@ def candidates(session: str) -> list[dict]:
     return sorted(out, key=lambda c: (-c["hours"], c["name"]))
 
 
+def stack_is_current(s) -> bool:
+    """Whether the scanned session's stack was made from the subs its folders hold now (a night added, or subs that arrived late, make it old)."""
+    rows = s._load_rows()
+    if not os.path.exists(s._p("stack.fits")) or not rows or len(rows) != s.meta.get("n_total"):
+        return False
+    return {r["path"] for r in rows} == {f.path for f in s.fs.frames + [f for g in s.fs.exposure_groups for f in g.frames]}
+
+
+def prepare(s, stack_params: dict, params: dict | None = None, progress=None) -> dict:
+    """Bring the broadband session ``s`` to the stage SII is measured from (stack, restored linear image, star removal), doing only what is missing or old:
+    {"name": what ``sii_stack`` takes, "stages": what ran}.  The stack is a normal one, there to be finished in the web UI as well; it stays whole
+    (no region of interest: the dual-band picture must lie inside it) and is not exported."""
+    sp = {k: v for k, v in stack_params.items() if k not in ("roi_crop_percent", "roi_crop_arcmin", "roi_target", "mosaic", "sii_folders")}
+    sp.update(star_remover=True, autofinish=False, hypertune=False)
+    p = {k: v for k, v in (params or {}).items() if k not in ("palette", "sii_stack")}
+    ran = []
+
+    def prog(i, n, msg):
+        if progress:
+            progress(i, n, f"Broadband for SII: {msg}")
+    s.scan(prog)
+    if s.fs.is_dualband:
+        raise SiiError(f"the broadband subs were taken through a dual-band filter ({s.fs.filter}): they hold no SII")
+    if not stack_is_current(s):
+        s.run_analysis(float(sp.get("sensitivity", 1.0) or 1.0), prog, sp)
+        s.run_stack(sp, prog)
+        s.plate_solve(prog)
+        ran.append("stack")
+    if not os.path.exists(s._p("linear.fits")) or not (_json(s._p("restore_meta.json")).get("spcc") or {}).get("args") or s.meta.get("roi"):
+        s.run_denoise(sp, prog, p)
+        ran.append("restore")
+    if ran or not os.path.exists(s._p("starless.fits")):
+        s.train_star_remover(p, sp, prog)
+        ran.append("stars")
+    return {"name": os.path.basename(s.dir), "stages": ran}
+
+
 def star_scale(own: np.ndarray, other: np.ndarray, own_stars: np.ndarray, other_stars: np.ndarray, w_own, w_other, px_own: float, px_other: float, fwhm_own: float, fwhm_other: float) -> dict:
     """The broadband stack's flux over the dual-band one's for a star of the white reference's colour, from the stars of both (linear, SPCC-calibrated).
     They are found on the images and measured on the star layers (image - starless): a bright nebula's curvature inside the aperture is as large as

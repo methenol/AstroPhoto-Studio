@@ -162,6 +162,12 @@ curl -X POST http://server:8000/api/v1/jobs -H 'content-type: application/json' 
   profile. `GET /api/v1/profiles` lists them with their settings. A profile saved in the web UI can be named here too.
 - **client_ref** makes a submission idempotent: sending it again returns the job already queued
   or finished, so a client can safely retry after a lost reply.
+- **sii_paths** makes a Hubble-palette picture with measured SII in one job: `paths` are the dual-band
+  sessions (Ha and OIII), `sii_paths` the broadband (UV/IR cut) sessions of the same field and telescope.
+  The broadband subs are stacked first, unless their stack is there and holds the same subs, and the SII is
+  measured from it (*SII source* in the web UI). The palette is `sho` unless `params` names another one with
+  SII. A job that finds no SII to measure fails and says why, instead of delivering a derived one. Servers that
+  know the field list `sii_paths` in `features` (`GET /api/v1/health`).
 - Uploaded sessions keep their layout, so a DWARF `CALI_FRAME` uploaded beside the session folders
   is found as usual.
 

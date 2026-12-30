@@ -747,7 +747,7 @@ def _load_jobs():
     for j in st.get("jobs", []):
         if j.get("state") in ACTIVE:
             if j.get("started") is not None and j.get("kind") not in ("tools", "agent") and j.get("folder"):
-                interrupted.append(j["folder"])
+                interrupted += _job_folders(j)
             j["state"] = "interrupted"
             j["message"] = "Interrupted: the server stopped while this job was " + ("waiting" if j.get("started") is None else "running")
             j["ended"] = j.get("ended") or j.get("updated") or time.time()
@@ -808,7 +808,7 @@ def _job_view(j: dict) -> dict:
     rate of progress, and an estimate of the whole job from earlier runs."""
     now = time.time()
     v = {k: val for k, val in j.items() if k not in ("params", "stack_params", "export_opts")}
-    v["label"] = JOB_KINDS.get(j["kind"], j["kind"]) + (" (hyper-tuned)" if j.get("variant") == "hypertune" else "")
+    v["label"] = JOB_KINDS.get(j["kind"], j["kind"]) + {"hypertune": " (hyper-tuned)", "sii": " (SII from broadband subs)"}.get(j.get("variant"), "")
     v["elapsed"] = round(((j.get("ended") or now) - j["started"]) if j.get("started") else 0.0, 1)
     v["active"] = round(_active_seconds(j, now), 1)
     if j["state"] in ("running", "paused") and j.get("stage_started"):
@@ -843,6 +843,16 @@ def _set_flag(s, name: str, on: bool):
         ev.set() if on else ev.clear()
     else:
         setattr(s, f"{name}_requested", on)
+
+
+def _sii_folder(j: dict) -> str:
+    """The broadband subs a job takes its SII from (stack parameter ``sii_folders``), as a dataset's folder; "" without any."""
+    return os.pathsep.join((j.get("stack_params") or {}).get("sii_folders") or [])
+
+
+def _job_folders(j: dict) -> list[str]:
+    """The datasets a job works on."""
+    return [f for f in (j.get("folder"), _sii_folder(j)) if f]
 
 
 def _norm_autofinish(res) -> dict:
@@ -898,6 +908,42 @@ def _failed_steps(s: Session, since: float) -> list[str]:
             out.append(f"star photometry ({who}): the stars kept {v.get('median')} of their light (p10 {v.get('p10')}, "
                        f"tolerance ±{v.get('tolerance')}) - every star changed")
     return out
+
+
+def _failed_sii(result) -> list[str]:
+    """The SII that a job with ``sii_folders`` could not measure while it rendered, from the export's sidecar: the picture then has no SII palette."""
+    side = _read_json(result["json"]) if isinstance(result, dict) and isinstance(result.get("json"), str) else None
+    found: list[str] = []
+
+    def walk(v):
+        if isinstance(v, dict):
+            if v.get("step") == "SII (measured)" and v.get("status") == "failed":
+                found.append(f"SII (measured): {(v.get('note') or 'failed')[:300]}")
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+    walk(side)
+    return list(dict.fromkeys(found))
+
+
+def _broadband_for_sii(job: dict, progress, params: dict, stack_params: dict) -> tuple[dict, dict]:
+    """The job's broadband subs stacked, unless they are already, and chosen as the SII source: the (params, stack_params) of the picture."""
+    from sirilpipe import sii
+    b = get_session(_sii_folder(job))
+    _set_flag(b, "cancel", False)
+    _set_flag(b, "pause", False)
+    sp = {**stock_defaults()["stack_params"], **stack_params}
+    ended = False
+    try:
+        with b.local_copy(progress):
+            job["sii_stack"] = sii.prepare(b, sp, params, progress)
+        ended = True
+    finally:
+        _cleanup_after("all", b, stack_params, job, ended=ended)
+    # (the starless picture is what SII is measured on)
+    return {**params, "sii_stack": job["sii_stack"]["name"]}, {**stack_params, "star_remover": True}
 
 
 def _run_session_job(kind: str, s: Session, progress, params: dict, stack_params: dict, export_opts: dict):
@@ -957,6 +1003,13 @@ def _run_session_job(kind: str, s: Session, progress, params: dict, stack_params
         _call(s.run_denoise, sp, progress, params=params)
         if sp["star_remover"]:
             s.train_star_remover(params, sp, progress)
+        if sp.get("sii_folders"):                # no SII, no SHO: said now, not after a picture without it
+            from sirilpipe import sii
+            progress(0, 1, "Measuring SII")
+            try:
+                sii.measure(s.dir, params["sii_stack"])
+            except sii.SiiError as e:
+                raise RuntimeError(f"no SII from the broadband stack {params['sii_stack']}: {e}") from None
         fin = None
         if sp["autofinish"]:                     # the tuned settings are the ones exported
             fin = _norm_autofinish(s.autofinish(params, progress))
@@ -1053,9 +1106,11 @@ def _run_job(job_id: str):
             else:
                 # ASTROPHOTO_LOCAL_COPY: the copy folder is cleared, and the subs are read from a local copy
                 # (made when a stage first reads them, deleted when the job ends)
+                if _sii_folder(job):
+                    params, stack_params = _broadband_for_sii(job, progress, params, stack_params)
                 with s.local_copy(progress):
                     job["result"] = _run_session_job(kind, s, progress, params, stack_params, export_opts)
-                job["warnings"] = _failed_steps(s, job["started"])
+                job["warnings"] = _failed_steps(s, job["started"]) + (_failed_sii(job["result"]) if _sii_folder(job) else [])
                 _cleanup_after(kind, s, stack_params, job)
             job["progress"] = 1.0
             job["message"] = (f"Finished with {len(job['warnings'])} failed step{'s' if len(job['warnings']) > 1 else ''}"
@@ -1139,7 +1194,7 @@ def _sweep_at_start(folders: list[str]) -> None:
             try:
                 s = get_session(folder)
                 with JOB_LOCK, s.lock:
-                    if any(j.get("folder") == folder and j.get("state") in ACTIVE for j in list(JOBS.values())):
+                    if any(folder in _job_folders(j) and j.get("state") in ACTIVE for j in list(JOBS.values())):
                         continue                                       # run again meanwhile: it cleans after itself
                     freed = cleanup.session_calibrated(s.dir)
                 if freed:
@@ -1210,6 +1265,8 @@ def start_job(body: dict = Body(...)):
                     "params": params, "stack_params": stack_params, "export_opts": export_opts}
     if kind == "all" and stack_params.get("hypertune"):
         JOBS[job_id]["variant"] = "hypertune"          # its own label, and its own history for the time estimate (hours, not minutes)
+    elif _sii_folder(JOBS[job_id]):
+        JOBS[job_id]["variant"] = "sii"                # (two stacks)
     # set by /api/v1 (webui/api.py): who submitted it, which profile, the client's own reference
     for k in ("origin", "profile", "client_ref", "label", "agent_task"):
         if body.get(k):
@@ -1248,8 +1305,8 @@ def job_status(job_id: str):
     return JSONResponse(clean_json(_job_view(JOBS[job_id])))
 
 
-def _job_session(j: dict):
-    return get_session(j["folder"]) if j.get("folder") else None
+def _job_sessions(j: dict) -> list[Session]:
+    return [get_session(f) for f in _job_folders(j)]
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -1264,8 +1321,7 @@ def cancel_job(job_id: str):
         j.update(state="cancelled", message="Removed from the queue", ended=time.time())
     elif j["state"] in ("running", "paused"):
         CANCELLED.add(job_id)
-        s = _job_session(j)
-        if s is not None:
+        for s in _job_sessions(j):
             _set_flag(s, "cancel", True)
             _set_flag(s, "pause", False)
         j["message"] = "Cancelling at the next checkpoint"
@@ -1281,8 +1337,7 @@ def pause_job(job_id: str):
     if not j or j["state"] != "running":
         raise HTTPException(409, "Only a running job can be paused")
     CONTROL.setdefault(job_id, threading.Event()).set()
-    s = _job_session(j)
-    if s is not None:
+    for s in _job_sessions(j):
         _set_flag(s, "pause", True)
     j["state"] = "paused"
     j["pause_started"] = time.time()
@@ -1302,8 +1357,7 @@ def resume_job(job_id: str):
     j["state"] = "running"
     if job_id in CONTROL:
         CONTROL[job_id].clear()
-    s = _job_session(j)
-    if s is not None:
+    for s in _job_sessions(j):
         _set_flag(s, "pause", False)
     _save_jobs(force=True)
     return {"ok": True}

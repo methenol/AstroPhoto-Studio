@@ -42,6 +42,9 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 API_VERSION = 1
+# what this server can do beyond the first v1, for clients that must not send a request an older server would half understand
+FEATURES = ["sii_paths"]
+SII_PALETTES = ("sho", "hso", "osh", "ohs", "hos")
 FITS_EXT = ("*.fit", "*.fits", "*.fts", "*.FIT", "*.FITS", "*.FTS")
 
 router = APIRouter(prefix="/api/v1", tags=["api"])
@@ -184,6 +187,31 @@ def _roi_centring(body: dict) -> dict:
     return out
 
 
+def _sii_source(body: dict, kind: str, main: list[str], seen: dict) -> list[str]:
+    """The light folders of a request's ``sii_paths``: the broadband sessions its SII is measured from; [] without the field."""
+    from sirilpipe.dataset import is_dualband
+    paths = body.get("sii_paths")
+    if not paths:
+        return []
+    if not isinstance(paths, list):
+        raise HTTPException(400, "sii_paths must be a list of session folders")
+    if kind != "all":
+        raise HTTPException(400, f"sii_paths goes with kind 'all', not {kind!r}")
+    folders = _dataset({"paths": paths, "source": body.get("source")})
+    if set(folders) & set(main):
+        raise HTTPException(400, "a session is in both paths and sii_paths")
+    broad = _describe(folders)
+    if not broad["exists"]:
+        raise HTTPException(404, f"folder not found on the server: {', '.join(f for f in folders if not os.path.isdir(f))}")
+    if not broad["n_fits"]:
+        raise HTTPException(422, f"no FITS subs in {', '.join(folders)}")
+    if seen.get("filter") and not is_dualband(seen["filter"]):
+        raise HTTPException(422, f"SII is measured for a dual-band picture; paths were taken through {seen['filter']}")
+    if is_dualband(broad.get("filter") or ""):
+        raise HTTPException(422, f"sii_paths must be broadband (UV/IR cut) sessions, not {broad['filter']}: a dual-band filter blocks SII")
+    return folders
+
+
 def _outputs(j: dict) -> list[dict]:
     res = j.get("result") if isinstance(j.get("result"), dict) else {}
     out = []
@@ -240,7 +268,7 @@ def _profiles() -> dict:
 @router.get("/health")
 def health():
     running = [j for j in list(srv.JOBS.values()) if j["state"] in ("running", "paused")]
-    return {"ok": True, "api": API_VERSION, "version": srv.__version__, "busy": bool(running),
+    return {"ok": True, "api": API_VERSION, "version": srv.__version__, "features": FEATURES, "busy": bool(running),
             "queued": len(srv.QUEUE), "time": time.time()}
 
 
@@ -250,7 +278,7 @@ def info():
     dev = srv.device_info()
     srv._load_jobs()
     return srv.clean_json({
-        "name": "AstroPhoto Studio", "api": API_VERSION, "version": srv.__version__, "devices": dev,
+        "name": "AstroPhoto Studio", "api": API_VERSION, "version": srv.__version__, "features": FEATURES, "devices": dev,
         "images_root": srv.CONFIG["images"], "uploads_root": _uploads_root(), "workdir": srv.CONFIG["workdir"],
         "job_kinds": srv.JOB_KINDS, "default_kind": "all", "default_profile": "default",
         "profiles": _profiles(), "presets": srv.PRESETS, "stack_defaults": STACK_DEFAULTS,
@@ -340,7 +368,9 @@ def submit(body: dict = Body(...)):
     short side; wins over the percentage, which is then the fallback for an image without a pixel scale), roi_center (target, the default: centred on the plate-solved position of the
     dataset's object | frame: the frame's centre), roi_target (the target when not the dataset's object: a catalogue name or
     "ra,dec" in degrees), client_ref (the client's id for this job: submitting it again returns the job
-    already queued or done instead of a second one), label (shown in the Jobs panel)."""
+    already queued or done instead of a second one), label (shown in the Jobs panel), sii_paths (sessions of the same field and telescope
+    through a broadband filter, for dual-band paths: they are stacked first, unless their stack is there and up to date, and the palette's
+    SII is measured from that stack; the palette is sho unless params names another one with SII.  With no SII to measure the job fails, saying why)."""
     PROFILES = _all_profiles()
     srv._load_jobs()
     ref = body.get("client_ref")
@@ -368,11 +398,19 @@ def submit(body: dict = Body(...)):
         raise HTTPException(422, f"no FITS subs in {', '.join(folders)}")
     prof = PROFILES[profile]
     roi, roi_size = _roi_percent(body), _roi_arcmin(body)
+    params = {**srv.PRESETS.get(preset or "", {}), **prof.get("params", {}), **(body.get("params") or {})}
+    sii = _sii_source(body, kind, folders, seen)
+    if sii:
+        asked = (body.get("params") or {}).get("palette")
+        if asked and asked not in SII_PALETTES:
+            raise HTTPException(400, f"the palette {asked!r} has no SII; with sii_paths it is one of {', '.join(SII_PALETTES)}")
+        if params.get("palette") not in SII_PALETTES:
+            params["palette"] = "sho"
     job = srv.start_job({
         "kind": kind, "folder": os.pathsep.join(folders),
         "stack_params": {**prof.get("stack_params", {}), **(body.get("stack_params") or {}), **({"roi_crop_percent": roi} if roi else {}),
-                         **({"roi_crop_arcmin": roi_size} if roi_size else {}), **_roi_centring(body)},
-        "params": {**srv.PRESETS.get(preset or "", {}), **prof.get("params", {}), **(body.get("params") or {})},
+                         **({"roi_crop_arcmin": roi_size} if roi_size else {}), **_roi_centring(body), **({"sii_folders": sii} if sii else {})},
+        "params": params,
         "export": {**prof.get("export", {}), **(body.get("export") or {})},
         "origin": body.get("origin") or "api", "profile": profile, "client_ref": ref,
         "label": body.get("label")})
